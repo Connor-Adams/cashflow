@@ -193,6 +193,29 @@ export function isBalanceStale(balanceDate: number | null, now: Date): boolean {
 }
 
 /**
+ * True for SimpleFIN's date-range advisory ("Requested date range exceeds
+ * recommended range of 45 days…"), which arrives in the payload's `errors`
+ * beside the institution failures but describes the request, not a bank.
+ *
+ * It must not hold `lastSyncedAt`. An outage that holds the cursor for a month
+ * stretches the window past 45 days by itself, so counting the advisory as a
+ * failure kept the cursor held and the window long after the banks were fixed.
+ * Matched narrowly: any message this does not recognise stays a failure.
+ */
+export function isRangeAdvisory(message: string): boolean {
+  return /^requested date range exceeds/i.test(message.trim());
+}
+
+/** The feed's `errors` minus the date-range advisory, which is logged instead. */
+function withoutRangeAdvisory(integrationId: number, feedErrors: string[]): string[] {
+  const institutionErrors = feedErrors.filter((m) => !isRangeAdvisory(m));
+  if (institutionErrors.length < feedErrors.length) {
+    logger.info({ integrationId }, 'simplefin_sync_range_advisory');
+  }
+  return institutionErrors;
+}
+
+/**
  * The `statusReason` for a fetch whose institutions need attention, or null
  * when every institution is healthy.
  *
@@ -363,9 +386,9 @@ export async function syncIntegration(
   }
 
   let remoteAccounts: SimplefinAccountWithTransactions[];
-  let institutionErrors: string[];
+  let feedErrors: string[];
   try {
-    ({ accounts: remoteAccounts, errors: institutionErrors } = await fetchTransactions(
+    ({ accounts: remoteAccounts, errors: feedErrors } = await fetchTransactions(
       accessUrl,
       startDateEpoch(integration.lastSyncedAt, now),
     ));
@@ -376,6 +399,7 @@ export async function syncIntegration(
     }
     throw e;
   }
+  const institutionErrors = withoutRangeAdvisory(integration.id, feedErrors);
 
   // Explicit links for THIS integration are the single source of truth (#813).
   const links = await SimplefinAccountLink.findAll({
