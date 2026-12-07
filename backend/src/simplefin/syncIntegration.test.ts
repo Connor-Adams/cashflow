@@ -172,3 +172,43 @@ test('payload errors[] hold lastSyncedAt and reach statusReason', async () => {
   assert.match(integration.statusReason ?? '', /CIBC: Auth required/);
   assert.deepEqual(result.institutionErrors, ['CIBC: Auth required']);
 });
+
+// SimpleFIN puts a non-institution advisory in the same `errors` array once the
+// requested window passes 45 days. An outage that holds `lastSyncedAt` for a
+// month pushes the window past that on its own, so treating the advisory as an
+// institution failure kept the cursor held, and the window over 45 days, for
+// good: the integration could not leave `error` after the banks were repaired.
+const RANGE_ADVISORY =
+  'Requested date range exceeds recommended range of 45 days. In the future, this may be capped.';
+
+test('the date-range advisory alone does not hold lastSyncedAt or flag the integration', async () => {
+  const { integration } = await seedTwoLinkedAccounts();
+  payload = {
+    errors: [RANGE_ADVISORY],
+    accounts: [remote('ACT-AMEX', 'TRN-1'), remote('ACT-CIBC', 'TRN-2')],
+  };
+
+  const result = await syncIntegration(integration, NOW);
+
+  await integration.reload();
+  assert.equal(integration.status, 'connected');
+  assert.equal(integration.statusReason, null);
+  assert.equal(integration.lastSyncedAt?.toISOString(), NOW.toISOString());
+  assert.deepEqual(result.institutionErrors, []);
+});
+
+test('the date-range advisory is left out of a real institution failure', async () => {
+  const { integration } = await seedTwoLinkedAccounts();
+  payload = {
+    errors: [RANGE_ADVISORY, 'CIBC: Auth required'],
+    accounts: [remote('ACT-AMEX', 'TRN-1'), remote('ACT-CIBC', 'TRN-2')],
+  };
+
+  const result = await syncIntegration(integration, NOW);
+
+  await integration.reload();
+  assert.equal(integration.status, 'error');
+  assert.equal(integration.lastSyncedAt?.toISOString(), PRIOR_SYNC.toISOString());
+  assert.deepEqual(result.institutionErrors, ['CIBC: Auth required']);
+  assert.doesNotMatch(integration.statusReason ?? '', /date range/i);
+});
