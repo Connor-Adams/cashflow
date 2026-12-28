@@ -213,9 +213,8 @@ export async function loadBudgetSpend(args: {
   maxLookbackPeriods?: number;
   /**
    * Count only the transactions this user may see: shared ones and their own.
-   * For output addressed to one member, such as the weekly digest. A
-   * 'personal', 'partner' or 'business' budget otherwise sums every member's
-   * private rows.
+   * A 'personal', 'partner' or 'business' budget otherwise sums every member's
+   * private rows, so leave it out only for a superadmin.
    */
   viewerUserId?: number;
 }): Promise<BudgetSpendResult> {
