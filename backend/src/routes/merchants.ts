@@ -213,8 +213,8 @@ async function resolveClusterCurrency(
 /**
  * GET /api/merchants/clusters?currency=CAD
  *
- * One entry per distinct non-blank merchant_clean for the caller's
- * household, scoped to a single currency, sorted by total spend descending.
+ * One entry per distinct non-blank merchant_clean among the transactions the
+ * caller may see, scoped to a single currency, sorted by total spend descending.
  */
 router.get('/clusters', aiSuggestLimiter, async (req, res, next) => {
   try {
@@ -223,8 +223,9 @@ router.get('/clusters', aiSuggestLimiter, async (req, res, next) => {
       res.status(400).json({ error: 'unknown currency' });
       return;
     }
-    const householdId = isSuperadmin(req) ? null : currentAuth(req).household.id;
-    const clusters = await listMerchantClusters(householdId, resolved.currency);
+    const { household, user } = currentAuth(req);
+    const viewer = isSuperadmin(req) ? null : { householdId: household.id, userId: user.id };
+    const clusters = await listMerchantClusters(viewer, resolved.currency);
     res.json({ clusters });
   } catch (e) {
     next(e);

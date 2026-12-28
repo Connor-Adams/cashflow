@@ -17,6 +17,7 @@ import {
   transactionIdsForOrder,
   recomputeTransactionsReviewFromItems,
 } from '../import/enrichment/recomputeTransactionReviewFromItems';
+import { addAnd } from '../util/addAnd';
 import {
   buildLast4Map,
   classifyCardOwnership,
@@ -608,10 +609,7 @@ router.get('/items', async (req, res, next) => {
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
     const cursor = decodeCursor(typeof req.query.cursor === 'string' ? req.query.cursor : undefined);
     if (cursor) {
-      (itemWhere as Record<string, unknown>)[Op.and as never] = [
-        ...(((itemWhere as Record<symbol, unknown>)[Op.and] as unknown[]) ?? []),
-        { id: { [Op.gt]: cursor.itemId } },
-      ];
+      addAnd(itemWhere, { id: { [Op.gt]: cursor.itemId } });
     }
 
     const orderWhere: WhereOptions = { householdId: household.id };
@@ -744,24 +742,15 @@ router.get('/items/:id/allocation', async (req, res, next) => {
     const categoryBucket = item.categoryOverride ?? item.inferredCategory ?? null;
 
     const receipts = await Receipt.findAll({ where: { externalOrderId: order.id } });
-    const linkedTxnIds = receipts.map((r) => r.transactionId).filter((v) => v != null);
+    // The order is household data; the charges it is attached to may not be.
+    const visibleTxns = await Transaction.findAll({
+      where: { id: { [Op.in]: receipts.map((r) => r.transactionId) }, ...visibleTransactionWhere(req) },
+      attributes: ['id', 'amount', 'finalCategory'],
+    });
+    const visibleById = new Map(visibleTxns.map((t) => [t.id, t]));
+    const linkedTxnIds = receipts.map((r) => r.transactionId).filter((id) => visibleById.has(id));
+    const txn = visibleById.get(linkedTxnIds[0]);
 
-    if (linkedTxnIds.length === 0) {
-      res.json({
-        itemId: item.id,
-        itemTotal,
-        allocatedTotal: null,
-        categoryBucket,
-        txnId: null,
-        txnAmount: null,
-        percentOfTxn: null,
-        linkedTxnIds: [],
-      });
-      return;
-    }
-
-    const txnId = linkedTxnIds[0];
-    const txn = await Transaction.findByPk(txnId);
     if (!txn) {
       res.json({
         itemId: item.id,
@@ -771,7 +760,7 @@ router.get('/items/:id/allocation', async (req, res, next) => {
         txnId: null,
         txnAmount: null,
         percentOfTxn: null,
-        linkedTxnIds,
+        linkedTxnIds: [],
       });
       return;
     }
