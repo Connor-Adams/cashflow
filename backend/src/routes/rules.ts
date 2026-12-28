@@ -1,9 +1,9 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { Op, QueryTypes } from 'sequelize';
 import crypto from 'crypto';
 import { Rule, Transaction, Label, sequelize } from '../models';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere, isSuperadmin, visibleTransactionWhere } from '../auth/scope';
+import { householdWhere, isSuperadmin, viewerOf, visibleTransactionWhere } from '../auth/scope';
 import { scheduleInternalBackfill } from '../import/backfillCoordinator';
 import {
   findAutoRuleSuggestions,
@@ -465,7 +465,7 @@ router.patch('/:id', async (req, res, next) => {
 router.get('/auto-suggestions', aiSuggestLimiter, async (req, res, next) => {
   try {
     const householdId = isSuperadmin(req) ? null : currentAuth(req).household.id;
-    const suggestions = await findAutoRuleSuggestions(householdId);
+    const suggestions = await findAutoRuleSuggestions(householdId, viewerOf(req));
     res.json({ suggestions });
   } catch (e) {
     next(e);
@@ -688,6 +688,7 @@ router.get('/suggestions', async (req, res, next) => {
   try {
     const suggestions = await findRuleProposals(
       isSuperadmin(req) ? null : currentAuth(req).household.id,
+      viewerOf(req),
     );
     res.json({ suggestions });
   } catch (e) {
@@ -702,10 +703,11 @@ router.get('/suggestions', async (req, res, next) => {
  * should respond with 404.
  */
 async function findAutoSuggestionById(
-  householdId: number | null,
+  req: Request,
   id: string,
 ): Promise<AutoRuleSuggestion | null> {
-  const all = await findAutoRuleSuggestions(householdId);
+  const householdId = isSuperadmin(req) ? null : currentAuth(req).household.id;
+  const all = await findAutoRuleSuggestions(householdId, viewerOf(req));
   return all.find((s) => s.id === id) ?? null;
 }
 
@@ -713,10 +715,7 @@ router.post('/auto-suggestions/:id/accept', aiSuggestLimiter, async (req, res, n
   try {
     const { user, household } = currentAuth(req);
     const id = req.params.id;
-    const suggestion = await findAutoSuggestionById(
-      isSuperadmin(req) ? null : household.id,
-      id,
-    );
+    const suggestion = await findAutoSuggestionById(req, id);
     if (!suggestion) {
       res.status(404).json({ error: 'Auto-rule suggestion not found' });
       return;
@@ -770,10 +769,7 @@ router.post('/auto-suggestions/:id/accept', aiSuggestLimiter, async (req, res, n
 router.post('/auto-suggestions/:id/dismiss', aiSuggestLimiter, async (req, res, next) => {
   try {
     const id = req.params.id;
-    const suggestion = await findAutoSuggestionById(
-      isSuperadmin(req) ? null : currentAuth(req).household.id,
-      id,
-    );
+    const suggestion = await findAutoSuggestionById(req, id);
     if (!suggestion) {
       res.status(404).json({ error: 'Auto-rule suggestion not found' });
       return;

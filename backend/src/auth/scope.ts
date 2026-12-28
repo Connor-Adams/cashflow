@@ -61,6 +61,20 @@ export function visibleToViewer(
   } as WhereOptions;
 }
 
+/**
+ * {@link visibleToViewer} for raw SQL over `transactions`, as a condition to
+ * AND in. `table` is the name or alias the query gives the table. The viewer id
+ * is written into the SQL, so the condition fits a query with named, positional
+ * or no replacements.
+ */
+export function visibleTransactionSql(
+  viewerUserId: number | undefined,
+  table = 'transactions',
+): string {
+  if (viewerUserId === undefined) return '1 = 1';
+  return `(${table}.visibility = 'shared' OR ${table}.created_by_user_id = ${Number(viewerUserId)})`;
+}
+
 /** {@link visibleToViewer} for the member making the request, in their household. */
 export function sharedOrOwnedWhere(req: Request, ownerColumn: OwnerColumn): WhereOptions {
   return { ...householdWhere(req), ...visibleToViewer(viewerOf(req), ownerColumn) } as WhereOptions;

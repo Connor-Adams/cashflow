@@ -6,12 +6,18 @@ import { getOpenAiConfig } from '../config/openai';
 import { isDemoUserRequest } from '../demo/aiAccess';
 import { rejectDemoAiRequest } from '../demo/aiAccess';
 import { currentAuth } from '../auth/middleware';
-import { isSuperadmin, visibleTransactionWhere } from '../auth/scope';
+import {
+  isSuperadmin,
+  viewerOf,
+  visibleTransactionSql,
+  visibleTransactionWhere,
+} from '../auth/scope';
 import { loadCategoryHints, suggestTransactionFieldsTracked } from '../ai/suggestTransaction';
 import {
   aiSuggestionWhere,
   applyTransactionSuggestion,
   createTrackedSuggestion,
+  serializeSuggestion,
 } from '../ai/suggestionStore';
 import { findRuleProposals, merchantPatternFor } from '../ai/ruleProposals';
 import {
@@ -68,7 +74,7 @@ router.post('/transactions/suggest', aiSuggestLimiter, async (req, res, next) =>
         res.status(404).json({ error: `Transaction ${id} not found` });
         return;
       }
-      const tracked = await suggestTransactionFieldsTracked(txn, hints);
+      const tracked = await suggestTransactionFieldsTracked(txn, hints, viewerOf(req));
       const row = await createTrackedSuggestion({
         req,
         transactionId: txn.id,
@@ -128,6 +134,7 @@ router.post('/transactions/audit', aiSuggestLimiter, async (req, res, next) => {
     const audit = await auditTransactionsForMislabels(
       txns.filter((txn): txn is Transaction => txn != null),
       hints,
+      viewerOf(req),
     );
     const row = await createTrackedSuggestion({
       req,
@@ -157,7 +164,7 @@ router.get('/suggestions', async (req, res, next) => {
       order: [['createdAt', 'DESC']],
       limit: Math.min(100, Math.max(1, Number(req.query.limit) || 50)),
     });
-    res.json({ suggestions: rows });
+    res.json({ suggestions: rows.map((row) => serializeSuggestion(req, row)) });
   } catch (e) {
     next(e);
   }
@@ -190,7 +197,7 @@ router.post('/suggestions/:id/reject', async (req, res, next) => {
       return;
     }
     await row.update({ status: 'rejected' });
-    res.json({ suggestion: row });
+    res.json({ suggestion: serializeSuggestion(req, row) });
   } catch (e) {
     next(e);
   }
@@ -226,6 +233,7 @@ router.get('/rule-proposals', async (req, res, next) => {
   try {
     const proposals = await findRuleProposals(
       isSuperadmin(req) ? null : currentAuth(req).household.id,
+      viewerOf(req),
     );
     res.json({ proposals });
   } catch (e) {
@@ -357,6 +365,7 @@ router.get('/import-cleanup', async (req, res, next) => {
       `SELECT import_batch AS "importBatch", COUNT(*) AS count
        FROM transactions
        WHERE ${isSuperadmin(req) ? '1=1' : 'household_id = ?'}
+         AND ${visibleTransactionSql(viewerOf(req))}
        GROUP BY import_batch
        ORDER BY MAX(date) DESC
        LIMIT 20`,
@@ -447,8 +456,8 @@ router.get('/inbox', async (req, res, next) => {
           order: [['id', 'DESC']],
           limit,
         }),
-        findRuleProposals(householdId),
-        findCounterpartyPromotions(householdId),
+        findRuleProposals(householdId, viewerOf(req)),
+        findCounterpartyPromotions(householdId, { viewerUserId: viewerOf(req) }),
       ]);
     const persistedItems: InboxItem[] = [];
     for (const row of rows) {
@@ -558,6 +567,7 @@ router.get('/counterparty-promotions', async (req, res, next) => {
   try {
     const promotions = await findCounterpartyPromotions(
       isSuperadmin(req) ? null : currentAuth(req).household.id,
+      { viewerUserId: viewerOf(req) },
     );
     res.json({ promotions });
   } catch (e) {

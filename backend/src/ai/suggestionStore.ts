@@ -1,8 +1,13 @@
 import type { Request } from 'express';
-import type { Transaction as SqlTransaction, WhereOptions } from 'sequelize';
+import { literal, Op, type Transaction as SqlTransaction, type WhereOptions } from 'sequelize';
 import { AiSuggestion, Transaction } from '../models';
 import { currentAuth } from '../auth/middleware';
-import { isSuperadmin, visibleTransactionWhere } from '../auth/scope';
+import {
+  isSuperadmin,
+  viewerOf,
+  visibleTransactionSql,
+  visibleTransactionWhere,
+} from '../auth/scope';
 import { recomputeTransactionAmounts } from '../import/calculateShares';
 import { serializeTransaction } from '../util/serializeTransaction';
 import { withRevisionContext } from '../util/transactionRevisions';
@@ -68,9 +73,40 @@ export async function createTrackedSuggestion(params: {
   );
 }
 
+/**
+ * The suggestions the caller may see. A suggestion quotes the transaction it is
+ * about, so it is visible exactly when that transaction is. One that points at
+ * no single transaction (an audit of several, a dismissal, Amazon item
+ * categories) may quote anything its author could see, so it is theirs alone.
+ */
 export function aiSuggestionWhere(req: Request): WhereOptions {
   if (isSuperadmin(req)) return {};
-  return { householdId: currentAuth(req).household.id };
+  const { user, household } = currentAuth(req);
+  const visibleTransactions = literal(
+    `(SELECT id FROM transactions WHERE ${visibleTransactionSql(user.id)})`,
+  );
+  return {
+    householdId: household.id,
+    [Op.and]: [
+      {
+        [Op.or]: [
+          { transactionId: { [Op.in]: visibleTransactions } },
+          { transactionId: null, userId: user.id },
+        ],
+      },
+    ],
+  } as WhereOptions;
+}
+
+/**
+ * A suggestion as the caller may read it. `inputSnapshot` holds what the model
+ * was shown, including similar transactions only the author can see, so on
+ * somebody else's suggestion it is left out.
+ */
+export function serializeSuggestion(req: Request, row: AiSuggestion): Record<string, unknown> {
+  const json = row.toJSON() as unknown as Record<string, unknown>;
+  const viewer = viewerOf(req);
+  return viewer === undefined || row.userId === viewer ? json : { ...json, inputSnapshot: null };
 }
 
 export async function markTransactionSuggestionOutcome(

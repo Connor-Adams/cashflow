@@ -42,7 +42,7 @@ import {
   recordFinanceEvent,
 } from '../events/financeEvents';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere, isSuperadmin, visibleTransactionWhere } from '../auth/scope';
+import { householdWhere, isSuperadmin, viewerOf, visibleTransactionWhere } from '../auth/scope';
 import { rejectDemoAiRequest } from '../demo/aiAccess';
 import { logger } from '../observability/logger';
 import { runBackfill } from '../import/runEnrichmentBackfill';
@@ -835,7 +835,7 @@ router.post('/bulk-ai-suggest', aiSuggestLimiter, async (req, res, next) => {
         res.status(404).json({ error: `Transaction ${id} not found` });
         return;
       }
-      const tracked = await suggestTransactionFieldsTracked(txn, hints);
+      const tracked = await suggestTransactionFieldsTracked(txn, hints, viewerOf(req));
       const row = await createTrackedSuggestion({
         req,
         transactionId: txn.id,
@@ -1353,7 +1353,7 @@ router.post('/:id/ai-suggest', aiSuggestLimiter, async (req, res, next) => {
     const hints = await loadCategoryHints(
       isSuperadmin(req) ? null : currentAuth(req).household.id
     );
-    const tracked = await suggestTransactionFieldsTracked(txn, hints);
+    const tracked = await suggestTransactionFieldsTracked(txn, hints, viewerOf(req));
     const row = await createTrackedSuggestion({
       req,
       transactionId: txn.id,
