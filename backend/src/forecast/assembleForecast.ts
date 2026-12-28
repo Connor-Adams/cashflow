@@ -40,14 +40,14 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 // not transaction cash-flow, so they're excluded from "money available".
 const FORECAST_EXCLUDED_TYPES = new Set(['investment']);
 
+// How far past the window to look for the next date of a recurring planned
+// event. Covers anything that repeats at least yearly.
+const PLANNED_LOOKAHEAD_DAYS = 366;
+
 // Recurring detector tuning — only project txns that looked recurring over the
 // last 180 days with at least three occurrences. Weaker signals are too noisy.
 const RECURRING_LOOKBACK_DAYS = 180;
 const RECURRING_MIN_OCCURRENCES = 3;
-
-// How far past the window to look for the next date of a recurring planned
-// event. Covers anything that repeats at least yearly.
-const PLANNED_LOOKAHEAD_DAYS = 366;
 
 function addDaysIso(iso: string, days: number): string {
   const [y, m, d] = iso.split('-').map((p) => parseInt(p, 10));

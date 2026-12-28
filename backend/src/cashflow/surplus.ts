@@ -18,40 +18,17 @@ import {
   MAX_ANNUAL_RETURN_RATE,
 } from './opportunityCost';
 import { interestAvoidedByLumpSum, type PayoffDebtInput } from '../debt/payoffPlan';
+import type {
+  Surplus,
+  SurplusPayoffVsInvest,
+  SurplusRecommendation,
+  SurplusTopGoal,
+} from '@cashflow/shared';
 
 /** Default assumed annual return when no `assumedAnnualReturnRate` is set. */
 export const DEFAULT_ASSUMED_ANNUAL_RETURN_RATE = 0.05;
 /** Default invest horizon for the payoff-vs-invest comparison, in years. */
 export const DEFAULT_SURPLUS_HORIZON_YEARS = 10;
-
-export type SurplusTopGoal = {
-  id: number;
-  name: string;
-  currency: string;
-};
-
-export type SurplusRecommendation = 'payoff' | 'invest' | 'tie';
-
-export type SurplusPayoffVsInvest = {
-  /** The money both sides are about: the surplus, up to what is owed. */
-  amount: number;
-  /** Interest avoided over the horizon by paying `amount` off the debts today. */
-  interestSaved: number;
-  /** Growth from investing `amount` once over the same horizon. */
-  investGain: number;
-  assumedAnnualReturnRate: number;
-  horizonYears: number;
-  recommendation: SurplusRecommendation;
-};
-
-export type Surplus = {
-  /** max(0, safeToSpend.value). */
-  amount: number;
-  /** The buffer already deducted from safe-to-spend (breakdown.minimumBuffer). */
-  buffer: number;
-  topGoal: SurplusTopGoal | null;
-  payoffVsInvest: SurplusPayoffVsInvest | null;
-};
 
 export type ComposeSurplusInput = {
   /** Final safe-to-spend number (already net of the buffer). May be negative. */

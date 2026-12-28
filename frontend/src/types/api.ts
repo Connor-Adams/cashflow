@@ -127,7 +127,10 @@ export type {
   CardPaymentPlannedEvent,
   CardSafeToSpendImpact,
   CreditCardPaymentResponse,
+  SurplusPayoffVsInvest,
+  Surplus,
 } from '@cashflow/shared'
+import type { Surplus } from '@cashflow/shared'
 
 /** Response item from GET /api/recurring — one detected recurring merchant. */
 export type RecurringItem = {
@@ -1604,41 +1607,6 @@ export type SafeToSpendBreakdown = {
    */
   staleCreditCardStatements: string[];
   minimumBuffer: number;
-};
-
-/** #654 — the top active goal the surplus could be put toward, or null. */
-export type SurplusTopGoal = {
-  id: number;
-  name: string;
-  currency: string;
-};
-
-/** #654 — recommendation from the payoff-vs-invest comparison. */
-export type SurplusRecommendation = 'payoff' | 'invest' | 'tie';
-
-/** #654 — static "pay off debt vs. invest the surplus" comparison. */
-export type SurplusPayoffVsInvest = {
-  /** The money both sides are about: the surplus, up to what is owed. */
-  amount: number;
-  /** Interest avoided over the horizon by paying `amount` off the debts today. */
-  interestSaved: number;
-  /** Growth from investing `amount` once over the same horizon. */
-  investGain: number;
-  assumedAnnualReturnRate: number;
-  horizonYears: number;
-  recommendation: SurplusRecommendation;
-};
-
-/**
- * #654 — the actionable surplus block. Safe-to-spend is already net of the
- * minimum buffer, so `amount` (max(0, value)) is genuinely spendable beyond it.
- */
-export type Surplus = {
-  amount: number;
-  buffer: number;
-  topGoal: SurplusTopGoal | null;
-  /** null without a surplus, or without a debt that has an interest rate, in this currency. */
-  payoffVsInvest: SurplusPayoffVsInvest | null;
 };
 
 /** Response shape for GET /api/forecast/safe-to-spend. */

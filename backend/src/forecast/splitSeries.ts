@@ -4,7 +4,7 @@
  *
  * Pure: no DB, no clock.
  */
-import { expandRecurrence as expandForCalendar } from '../calendar/expandRecurrence';
+import { expandCalendarRecurrence } from '../calendar/expandRecurrence';
 import { expandRecurrence } from './expandRecurrence';
 
 export type SeriesPart = { expectedDate: string; recurrenceRule: string | null };
@@ -56,7 +56,7 @@ export function splitSeriesAt(
       from,
       to,
     ).map((o) => o.date);
-    return [...new Set([...forecast, ...expandForCalendar(rule, expectedDate, from, to)])].sort();
+    return [...new Set([...forecast, ...expandCalendarRecurrence(rule, expectedDate, from, to)])].sort();
   };
 
   if (datesBetween(date, date).length === 0) return null;

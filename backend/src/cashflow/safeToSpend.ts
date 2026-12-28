@@ -39,8 +39,8 @@ import {
   selectTopGoal,
   DEFAULT_ASSUMED_ANNUAL_RETURN_RATE,
   DEFAULT_SURPLUS_HORIZON_YEARS,
-  type Surplus,
 } from './surplus';
+import type { Surplus } from '@cashflow/shared';
 import {
   gatherPlannedOccurrences,
   resolveForecastCurrency,
