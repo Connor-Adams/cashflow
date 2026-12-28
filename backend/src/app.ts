@@ -4,6 +4,7 @@ import helmet from 'helmet';
 import * as env from './config/env';
 
 import { mountRoutes, captureCors } from './routeRegistry';
+import { jsonBody } from './http/jsonBody';
 import { noStore } from './http/noStore';
 import { attachAuth } from './auth/middleware';
 import { csrfGuard } from './auth/csrf';
@@ -85,7 +86,7 @@ app.use(requestLogger);
 // request is turned away before its payload is read; it self-exempts safe
 // methods and any request without the session cookie (token-authed flows).
 app.use('/api', csrfGuard);
-app.use(express.json({ limit: '2mb' }));
+app.use(jsonBody);
 app.use(attachAuth);
 app.use((req: Request, _res: Response, next: NextFunction) => {
   if (req.auth) {

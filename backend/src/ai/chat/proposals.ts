@@ -5,7 +5,8 @@
  * persists a `ChatProposal` row with `status='pending'` and returns the
  * proposal id + a preview shape the UI can render. The user clicks Apply
  * in the UI, which hits `POST /api/chat/proposals/:id/apply` (Task 12)
- * and ultimately calls `applyProposal()` here.
+ * and ultimately calls `applyProposal()` here. Both steps check every value
+ * with `patches.ts` and `transactionFilter.ts`.
  *
  * Visibility scoping: every Transaction lookup mirrors
  * `visibleTransactionWhere` from `src/auth/scope.ts` — household-scoped
@@ -13,101 +14,29 @@
  * private rows from being visible to the chat tools. Rules and proposals
  * are household-scoped only (no per-row visibility).
  */
-import { Op } from 'sequelize';
+import { Op, type WhereOptions } from 'sequelize';
 import {
   ChatProposal,
-  ChatMessage,
   Transaction,
   Rule,
 } from '../../models';
 import type { ChatProposalStatus } from '../../models/ChatProposal';
 import { sequelize } from '../../db';
 import { getChatConfig } from '../../config/chat';
-import { caseInsensitiveLikeOp } from './_common';
 import { recomputeTransactionAmounts } from '../../import/calculateShares';
-
-const PATCH_WHITELIST = new Set([
-  'split_override',
-  'pct_me_override',
-  'pct_partner_override',
-  'category_override',
-  'business_override',
-  'notes',
-  'review_flag',
-]);
-
-const PATCH_FIELD_MAP: Record<string, string> = {
-  split_override: 'splitOverride',
-  pct_me_override: 'pctMeOverride',
-  pct_partner_override: 'pctPartnerOverride',
-  category_override: 'categoryOverride',
-  business_override: 'businessOverride',
-  notes: 'notes',
-  review_flag: 'reviewFlag',
-};
-
-/**
- * Whitelist of rule fields the LLM may patch via propose_rule_update.
- * Mirrors the explicit allowlist in routes/rules.ts PATCH /:id (the
- * authoritative route) so the chat path can't escalate by setting
- * household_id, id, created_by_user_id, or other forged columns.
- *
- * Keys are snake_case as emitted by the LLM; PATCH_RULE_FIELD_MAP
- * translates to camelCase Sequelize attributes.
- */
-const RULE_PATCH_WHITELIST = new Set([
-  'merchant_pattern',
-  'match_kind',
-  'priority',
-  'category',
-  'is_business',
-  'split_type',
-  'pct_me',
-  'pct_partner',
-  'effective_from',
-  'effective_to',
-]);
-
-const RULE_PATCH_FIELD_MAP: Record<string, string> = {
-  merchant_pattern: 'merchantPattern',
-  match_kind: 'matchKind',
-  priority: 'priority',
-  category: 'category',
-  is_business: 'isBusiness',
-  split_type: 'splitType',
-  pct_me: 'pctMe',
-  pct_partner: 'pctPartner',
-  effective_from: 'effectiveFrom',
-  effective_to: 'effectiveTo',
-};
-
-type RuleWhitelistOk = { ok: true; value: Record<string, unknown> };
-type RuleWhitelistErr = { ok: false; error: string };
-
-function whitelistRulePatch(
-  patch: unknown
-): RuleWhitelistOk | RuleWhitelistErr {
-  if (patch == null || typeof patch !== 'object') {
-    return { ok: false, error: 'patch must be an object' };
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(patch as Record<string, unknown>)) {
-    if (!RULE_PATCH_WHITELIST.has(k)) {
-      return {
-        ok: false,
-        error: `field "${k}" is not in the rule patch whitelist`,
-      };
-    }
-    out[k] = v;
-  }
-  if (Object.keys(out).length === 0) {
-    return {
-      ok: false,
-      error: 'patch must include at least one whitelisted field',
-    };
-  }
-  return { ok: true, value: out };
-}
+import { addAnd } from '../../util/addAnd';
+import { deriveActionsFromScalars, preserveNonScalarActions } from '../../rules/actions';
+import { caseInsensitiveLikeOp } from './_common';
+import { InvalidArgument } from './fields';
+import { recordOutcome } from './history';
+import {
+  parseNewRule,
+  parseRulePatch,
+  parseTransactionPatch,
+  type ParsedPatch,
+  type RuleState,
+} from './patches';
+import { transactionWhere, visibleTransactions } from './transactionFilter';
 
 /**
  * Maximum rows a single `propose_bulk_patch` may target. Settable via the
@@ -139,31 +68,26 @@ export interface BuildError {
 }
 export type BuildReturn = BuildResult | BuildError;
 
-type WhitelistOk = { ok: true; value: Record<string, unknown> };
-type WhitelistErr = { ok: false; error: string };
-
-function whitelistPatch(patch: unknown): WhitelistOk | WhitelistErr {
-  if (patch == null || typeof patch !== 'object') {
-    return { ok: false, error: 'patch must be an object' };
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(patch as Record<string, unknown>)) {
-    if (!PATCH_WHITELIST.has(k)) {
-      return { ok: false, error: `field "${k}" is not in the patch whitelist` };
+/**
+ * A builder that throws InvalidArgument for a value the model got wrong. The
+ * message goes back as the tool result, so the model can correct the call.
+ */
+function reportingInvalid<A extends unknown[]>(
+  build: (...args: A) => Promise<BuildResult>,
+): (...args: A) => Promise<BuildReturn> {
+  return async (...args) => {
+    try {
+      return await build(...args);
+    } catch (e) {
+      if (e instanceof InvalidArgument) return { error: e.message };
+      throw e;
     }
-    out[k] = v;
-  }
-  if (Object.keys(out).length === 0) {
-    return { ok: false, error: 'patch must include at least one whitelisted field' };
-  }
-  return { ok: true, value: out };
+  };
 }
 
-function applyPatchToTxn(txn: Transaction, snakePatch: Record<string, unknown>) {
-  for (const [snake, value] of Object.entries(snakePatch)) {
-    const camel = PATCH_FIELD_MAP[snake];
-    if (camel) txn.set(camel as keyof Transaction['_attributes'], value as never);
-  }
+/** Tell the model, and through it the user, when Apply will add a category. */
+function categoryNote({ createsCategory }: ParsedPatch): Record<string, unknown> {
+  return createsCategory ? { creates_category: createsCategory } : {};
 }
 
 function expiresAt(): Date {
@@ -171,45 +95,26 @@ function expiresAt(): Date {
   return new Date(Date.now() + hours * 3600 * 1000);
 }
 
-/**
- * Build the visibility-OR clause that mirrors visibleTransactionWhere from
- * src/auth/scope.ts. Keeps cross-member private rows out of every transaction
- * lookup made by the proposal builders or applyProposal.
- */
-function visibilityOr(ctx: ProposalContext): Array<Record<string, unknown>> {
-  return [{ visibility: 'shared' }, { createdByUserId: ctx.userId }];
-}
-
 // ============================================================================
 // transaction_edit
 // ============================================================================
-export async function buildTransactionEditPreview(
+export const buildTransactionEditPreview = reportingInvalid(async (
   transactionId: number,
-  patch: Record<string, unknown>,
+  patch: unknown,
   ctx: ProposalContext
-): Promise<BuildReturn> {
-  const cleaned = whitelistPatch(patch);
-  if (!cleaned.ok) return { error: cleaned.error };
-  const where: Record<string, unknown> = {
-    id: transactionId,
-    householdId: ctx.householdId,
-    [Op.or]: visibilityOr(ctx),
-  };
-  const txn = await Transaction.findOne({ where });
-  if (!txn) return { error: `transaction ${transactionId} not visible to user` };
+) => {
+  const parsed = await parseTransactionPatch(patch, ctx);
+  const txn = await Transaction.findOne({
+    where: { id: transactionId, ...visibleTransactions(ctx) },
+  });
+  if (!txn) throw new InvalidArgument(`transaction ${transactionId} not visible to user`);
   const before = txn.toJSON();
-  // Simulate the patch on a clone to compute "after" without mutating the row.
-  const afterMock = txn.toJSON() as Record<string, unknown>;
-  for (const [snake, value] of Object.entries(cleaned.value)) {
-    const camel = PATCH_FIELD_MAP[snake];
-    if (camel) afterMock[camel] = value;
-  }
-  const preview = { before, after: afterMock };
+  const preview = { before, after: { ...before, ...parsed.attributes }, ...categoryNote(parsed) };
   const proposal = await ChatProposal.create({
     threadId: ctx.threadId,
     messageId: ctx.messageId,
     kind: 'transaction_edit',
-    payload: { transaction_id: transactionId, patch: cleaned.value },
+    payload: { transaction_id: transactionId, patch: parsed.patch },
     preview,
     status: 'pending',
     expiresAt: expiresAt(),
@@ -217,25 +122,24 @@ export async function buildTransactionEditPreview(
     appliedResult: null,
   });
   return { proposal_id: proposal.id, preview };
-}
+});
 
 // ============================================================================
 // bulk_patch
 // ============================================================================
-export async function buildBulkPatchPreview(
+export const buildBulkPatchPreview = reportingInvalid(async (
   filter: Record<string, unknown>,
-  patch: Record<string, unknown>,
+  patch: unknown,
   ctx: ProposalContext
-): Promise<BuildReturn> {
-  const cleaned = whitelistPatch(patch);
-  if (!cleaned.ok) return { error: cleaned.error };
-  const where = buildBulkFilterWhere(filter, ctx);
+) => {
+  const parsed = await parseTransactionPatch(patch, ctx);
+  const where = transactionWhere(filter, ctx);
   const matchedCount = await Transaction.count({ where });
   const limit = getBulkPatchLimit();
   if (matchedCount > limit) {
-    return {
-      error: `filter_too_broad: ${matchedCount} rows match; reduce the scope (max ${limit}).`,
-    };
+    throw new InvalidArgument(
+      `filter_too_broad: ${matchedCount} rows match; reduce the scope (max ${limit}).`,
+    );
   }
   const sample = await Transaction.findAll({
     where,
@@ -247,23 +151,19 @@ export async function buildBulkPatchPreview(
   });
   const sampleWithDiff = sample.map((r) => {
     const before = r.toJSON();
-    const after = { ...before } as Record<string, unknown>;
-    for (const [snake, value] of Object.entries(cleaned.value)) {
-      const camel = PATCH_FIELD_MAP[snake];
-      if (camel) after[camel] = value;
-    }
-    return { before, after };
+    return { before, after: { ...before, ...parsed.attributes } };
   });
   const preview = {
     matched_count: matchedCount,
     filter_summary: summarizeFilter(filter),
     sample: sampleWithDiff,
+    ...categoryNote(parsed),
   };
   const proposal = await ChatProposal.create({
     threadId: ctx.threadId,
     messageId: ctx.messageId,
     kind: 'bulk_patch',
-    payload: { filter, patch: cleaned.value },
+    payload: { filter, patch: parsed.patch },
     preview,
     status: 'pending',
     expiresAt: expiresAt(),
@@ -271,31 +171,7 @@ export async function buildBulkPatchPreview(
     appliedResult: null,
   });
   return { proposal_id: proposal.id, preview };
-}
-
-function buildBulkFilterWhere(
-  filter: Record<string, unknown>,
-  ctx: ProposalContext
-): Record<string, unknown> {
-  const where: Record<string, unknown> = {
-    householdId: ctx.householdId,
-    [Op.or]: visibilityOr(ctx),
-  };
-  if (typeof filter.merchant_pattern === 'string') {
-    where.merchantClean = {
-      [caseInsensitiveLikeOp()]: `%${filter.merchant_pattern}%`,
-    };
-  }
-  if (typeof filter.category === 'string') where.finalCategory = filter.category;
-  if (typeof filter.currency === 'string') where.currency = filter.currency;
-  if (typeof filter.account_id === 'number') where.accountId = filter.account_id;
-  if (typeof filter.split_type === 'string') where.finalSplitType = filter.split_type;
-  const dateRange: Record<string, unknown> = {};
-  if (typeof filter.date_from === 'string') dateRange[Op.gte as unknown as string] = filter.date_from;
-  if (typeof filter.date_to === 'string') dateRange[Op.lte as unknown as string] = filter.date_to;
-  if (Object.getOwnPropertySymbols(dateRange).length > 0) where.date = dateRange;
-  return where;
-}
+});
 
 function summarizeFilter(filter: Record<string, unknown>): string {
   const parts: string[] = [];
@@ -308,38 +184,49 @@ function summarizeFilter(filter: Record<string, unknown>): string {
 // ============================================================================
 // rule_create / update / delete
 // ============================================================================
-export async function buildRuleCreatePreview(
-  body: Record<string, unknown>,
+
+/**
+ * How many EXISTING transactions a rule matches in its effective window.
+ * Visibility-scoped so a member can't probe the existence of cross-member
+ * private rows via the would_affect count. Null for a regex, which SQL LIKE
+ * cannot answer: the card then leaves the line out.
+ */
+async function countRuleMatches(rule: RuleState, ctx: ProposalContext): Promise<number | null> {
+  if (rule.matchKind === 'regex') return null;
+  const and: WhereOptions[] = [
+    { merchantClean: { [caseInsensitiveLikeOp()]: `%${rule.merchantPattern}%` } },
+  ];
+  if (rule.effectiveFrom != null) and.push({ date: { [Op.gte]: rule.effectiveFrom } });
+  if (rule.effectiveTo != null) and.push({ date: { [Op.lt]: rule.effectiveTo } });
+  const where = visibleTransactions(ctx);
+  addAnd(where, ...and);
+  return Transaction.count({ where: where as WhereOptions });
+}
+
+function findRule(
+  id: number,
+  ctx: ProposalContext,
+  transaction?: import('sequelize').Transaction,
+): Promise<Rule | null> {
+  return Rule.findOne({ where: { id, householdId: ctx.householdId }, transaction });
+}
+
+export const buildRuleCreatePreview = reportingInvalid(async (
+  body: unknown,
   ctx: ProposalContext
-): Promise<BuildReturn> {
-  // Minimal validation; the actual Rule.create at apply-time will enforce more.
-  if (!body.merchant_pattern || typeof body.merchant_pattern !== 'string') {
-    return { error: 'merchant_pattern is required' };
-  }
-  // Estimate how many EXISTING transactions in the effective window would match.
-  // Visibility-scoped so a member can't probe the existence of cross-member
-  // private rows via the would_affect count.
-  const where: Record<string, unknown> = {
-    householdId: ctx.householdId,
-    [Op.or]: visibilityOr(ctx),
-    merchantClean: {
-      [caseInsensitiveLikeOp()]: `%${body.merchant_pattern as string}%`,
-    },
-  };
-  const dateRange: Record<string, unknown> = {};
-  if (typeof body.effective_from === 'string') dateRange[Op.gte as unknown as string] = body.effective_from;
-  if (typeof body.effective_to === 'string') dateRange[Op.lt as unknown as string] = body.effective_to;
-  if (Object.getOwnPropertySymbols(dateRange).length > 0) where.date = dateRange;
-  const wouldAffect = await Transaction.count({ where });
+) => {
+  const parsed = await parseNewRule(body, ctx);
+  const rule = Rule.build(parsed.attributes as never);
   const preview = {
-    rule_preview: body,
-    would_affect_existing_count: wouldAffect,
+    rule_preview: parsed.patch,
+    would_affect_existing_count: await countRuleMatches(rule, ctx),
+    ...categoryNote(parsed),
   };
   const proposal = await ChatProposal.create({
     threadId: ctx.threadId,
     messageId: ctx.messageId,
     kind: 'rule_create',
-    payload: body,
+    payload: parsed.patch,
     preview,
     status: 'pending',
     expiresAt: expiresAt(),
@@ -347,41 +234,29 @@ export async function buildRuleCreatePreview(
     appliedResult: null,
   });
   return { proposal_id: proposal.id, preview };
-}
+});
 
-export async function buildRuleUpdatePreview(
+export const buildRuleUpdatePreview = reportingInvalid(async (
   ruleId: number,
-  patch: Record<string, unknown>,
+  patch: unknown,
   ctx: ProposalContext
-): Promise<BuildReturn> {
-  const cleaned = whitelistRulePatch(patch);
-  if (!cleaned.ok) return { error: cleaned.error };
-  const where: Record<string, unknown> = { id: ruleId, householdId: ctx.householdId };
-  const rule = await Rule.findOne({ where });
-  if (!rule) return { error: `rule ${ruleId} not visible to user` };
+) => {
+  const rule = await findRule(ruleId, ctx);
+  if (!rule) throw new InvalidArgument(`rule ${ruleId} not visible to user`);
+  const parsed = await parseRulePatch(patch, rule, ctx);
   const before = rule.toJSON();
-  // Build the "after" preview using camelCase field names so it diffs cleanly
-  // against `before` (which is already in camelCase from rule.toJSON()).
-  const after = { ...before } as Record<string, unknown>;
-  for (const [snake, value] of Object.entries(cleaned.value)) {
-    const camel = RULE_PATCH_FIELD_MAP[snake];
-    if (camel) after[camel] = value;
-  }
-  const mergedPattern = String(after.merchantPattern ?? '');
-  const txWhere: Record<string, unknown> = {
-    householdId: ctx.householdId,
-    [Op.or]: visibilityOr(ctx),
-    merchantClean: {
-      [caseInsensitiveLikeOp()]: `%${mergedPattern}%`,
-    },
+  const after = { ...before, ...parsed.attributes };
+  const preview = {
+    before,
+    after,
+    would_affect_existing_count: await countRuleMatches(after, ctx),
+    ...categoryNote(parsed),
   };
-  const wouldAffect = await Transaction.count({ where: txWhere });
-  const preview = { before, after, would_affect_existing_count: wouldAffect };
   const proposal = await ChatProposal.create({
     threadId: ctx.threadId,
     messageId: ctx.messageId,
     kind: 'rule_update',
-    payload: { rule_id: ruleId, patch: cleaned.value },
+    payload: { rule_id: ruleId, patch: parsed.patch },
     preview,
     status: 'pending',
     expiresAt: expiresAt(),
@@ -389,15 +264,14 @@ export async function buildRuleUpdatePreview(
     appliedResult: null,
   });
   return { proposal_id: proposal.id, preview };
-}
+});
 
-export async function buildRuleDeletePreview(
+export const buildRuleDeletePreview = reportingInvalid(async (
   ruleId: number,
   ctx: ProposalContext
-): Promise<BuildReturn> {
-  const where: Record<string, unknown> = { id: ruleId, householdId: ctx.householdId };
-  const rule = await Rule.findOne({ where });
-  if (!rule) return { error: `rule ${ruleId} not visible to user` };
+) => {
+  const rule = await findRule(ruleId, ctx);
+  if (!rule) throw new InvalidArgument(`rule ${ruleId} not visible to user`);
   const preview = { rule_summary: rule.toJSON() };
   const proposal = await ChatProposal.create({
     threadId: ctx.threadId,
@@ -411,7 +285,7 @@ export async function buildRuleDeletePreview(
     appliedResult: null,
   });
   return { proposal_id: proposal.id, preview };
-}
+});
 
 // ============================================================================
 // applyProposal — used by /api/chat/proposals/:id/apply (Task 12)
@@ -423,12 +297,29 @@ export interface ApplyResult {
 }
 export interface ApplyError {
   ok: false;
-  code: 'not_pending' | 'expired' | 'count_drifted' | 'not_found';
+  code: 'not_pending' | 'expired' | 'count_drifted' | 'not_found' | 'invalid';
   message: string;
   extra?: Record<string, unknown>;
 }
 
 export async function applyProposal(
+  proposalId: number,
+  ctx: ProposalContext
+): Promise<ApplyResult | ApplyError> {
+  try {
+    return await applyPending(proposalId, ctx);
+  } catch (e) {
+    // Every value is checked again before it is written: the proposal may have
+    // been stored by an older version that let anything through. The SQL
+    // transaction has rolled back, so the proposal is still pending.
+    if (e instanceof InvalidArgument) {
+      return { ok: false, code: 'invalid', message: e.message };
+    }
+    throw e;
+  }
+}
+
+function applyPending(
   proposalId: number,
   ctx: ProposalContext
 ): Promise<ApplyResult | ApplyError> {
@@ -507,24 +398,8 @@ export async function applyProposal(
     proposal.set('appliedResult', result);
     await proposal.save({ transaction: t });
 
-    // Append a role=tool message describing what happened (so the LLM sees it
-    // on the next user turn).
-    await ChatMessage.create(
-      {
-        threadId: ctx.threadId,
-        role: 'tool',
-        contentText: JSON.stringify({ applied: proposal.kind, result }),
-        toolCalls: null,
-        toolCallId: `proposal_${proposalId}`,
-        toolName: `apply_${proposal.kind}`,
-        model: null,
-        promptTokens: null,
-        completionTokens: null,
-        latencyMs: null,
-        providerRequestId: null,
-      },
-      { transaction: t }
-    );
+    // The thread shows what happened, and the model hears it on the next turn.
+    await recordOutcome(proposal, 'apply', { applied: proposal.kind, result }, t);
 
     return { ok: true as const, status: 'applied', result };
   });
@@ -539,14 +414,13 @@ async function applyTransactionEdit(
     transaction_id: number;
     patch: Record<string, unknown>;
   };
-  const where: Record<string, unknown> = {
-    id: payload.transaction_id,
-    householdId: ctx.householdId,
-    [Op.or]: visibilityOr(ctx),
-  };
-  const txn = await Transaction.findOne({ where, transaction: t });
+  const { attributes } = await parseTransactionPatch(payload.patch, { ...ctx, transaction: t });
+  const txn = await Transaction.findOne({
+    where: { id: payload.transaction_id, ...visibleTransactions(ctx) },
+    transaction: t,
+  });
   if (!txn) throw new Error(`transaction ${payload.transaction_id} disappeared`);
-  applyPatchToTxn(txn, payload.patch);
+  txn.set(attributes);
   // Override columns drive finals: recompute final_* + *_share_amount so
   // get_summary and the UI reflect the edit immediately. Without this the
   // row's categoryOverride changes but finalCategory stays stale.
@@ -561,7 +435,7 @@ async function checkBulkDrift(
   t: import('sequelize').Transaction
 ): Promise<ApplyError | { code: 'ok' }> {
   const payload = proposal.payload as { filter: Record<string, unknown> };
-  const where = buildBulkFilterWhere(payload.filter, ctx);
+  const where = transactionWhere(payload.filter, ctx);
   const currentCount = await Transaction.count({ where, transaction: t });
   const previewCount =
     (proposal.preview as { matched_count?: number }).matched_count ?? 0;
@@ -588,10 +462,11 @@ async function applyBulkPatch(
     filter: Record<string, unknown>;
     patch: Record<string, unknown>;
   };
-  const where = buildBulkFilterWhere(payload.filter, ctx);
+  const where = transactionWhere(payload.filter, ctx);
+  const { attributes } = await parseTransactionPatch(payload.patch, { ...ctx, transaction: t });
   const matched = await Transaction.findAll({ where, transaction: t });
   for (const txn of matched) {
-    applyPatchToTxn(txn, payload.patch);
+    txn.set(attributes);
     // Same reason as applyTransactionEdit: keep finals + share columns in
     // sync with the override columns we just mutated.
     recomputeTransactionAmounts(txn);
@@ -605,27 +480,33 @@ async function applyRuleCreate(
   ctx: ProposalContext,
   t: import('sequelize').Transaction
 ): Promise<Record<string, unknown>> {
-  const body = proposal.payload as Record<string, unknown>;
-  const row = await Rule.create(
-    {
-      merchantPattern: String(body.merchant_pattern),
-      matchKind: typeof body.match_kind === 'string' ? body.match_kind : 'substring',
-      priority: typeof body.priority === 'number' ? body.priority : 0,
-      category: typeof body.category === 'string' ? body.category : null,
-      isBusiness: Boolean(body.is_business),
-      splitType: typeof body.split_type === 'string' ? body.split_type : 'me',
-      pctMe: body.pct_me != null ? String(body.pct_me) : null,
-      pctPartner: body.pct_partner != null ? String(body.pct_partner) : null,
-      effectiveFrom:
-        typeof body.effective_from === 'string' ? body.effective_from : null,
-      effectiveTo:
-        typeof body.effective_to === 'string' ? body.effective_to : null,
-      householdId: ctx.householdId,
-      createdByUserId: ctx.userId,
-    },
-    { transaction: t }
-  );
-  return { rule_id: row.id };
+  const { attributes } = await parseNewRule(proposal.payload, { ...ctx, transaction: t });
+  const rule = Rule.build({
+    ...attributes,
+    householdId: ctx.householdId,
+    createdByUserId: ctx.userId,
+  } as never);
+  syncRuleActions(rule);
+  await rule.save({ transaction: t });
+  return { rule_id: rule.id };
+}
+
+/**
+ * Rebuild the actions that mirror the rule's columns and keep the others, as
+ * PATCH /api/rules/:id does. Rule export reads the actions, not the columns.
+ */
+function syncRuleActions(rule: Rule): void {
+  const effects = {
+    category: rule.category ?? null,
+    isBusiness: Boolean(rule.isBusiness),
+    splitType: rule.splitType || 'me',
+    pctMe: rule.pctMe != null ? String(rule.pctMe) : null,
+    pctPartner: rule.pctPartner != null ? String(rule.pctPartner) : null,
+  };
+  rule.set('actions', [
+    ...deriveActionsFromScalars(effects),
+    ...preserveNonScalarActions(rule.actions ?? []),
+  ]);
 }
 
 async function applyRuleUpdate(
@@ -637,23 +518,11 @@ async function applyRuleUpdate(
     rule_id: number;
     patch: Record<string, unknown>;
   };
-  // Defense-in-depth: even though buildRuleUpdatePreview rejects unknown keys,
-  // re-validate before mutating the row in case a malformed payload was ever
-  // persisted (e.g. older proposals from a buggy build, manual DB edit).
-  const cleaned = whitelistRulePatch(payload.patch);
-  if (!cleaned.ok) {
-    throw new Error(`rule patch validation failed: ${cleaned.error}`);
-  }
-  const where: Record<string, unknown> = {
-    id: payload.rule_id,
-    householdId: ctx.householdId,
-  };
-  const rule = await Rule.findOne({ where, transaction: t });
+  const rule = await findRule(payload.rule_id, ctx, t);
   if (!rule) throw new Error(`rule ${payload.rule_id} disappeared`);
-  for (const [snake, value] of Object.entries(cleaned.value)) {
-    const camel = RULE_PATCH_FIELD_MAP[snake];
-    if (camel) rule.set(camel as keyof Rule['_attributes'], value as never);
-  }
+  const { attributes } = await parseRulePatch(payload.patch, rule, { ...ctx, transaction: t });
+  rule.set(attributes);
+  syncRuleActions(rule);
   await rule.save({ transaction: t });
   return { rule_id: payload.rule_id };
 }
@@ -664,11 +533,7 @@ async function applyRuleDelete(
   t: import('sequelize').Transaction
 ): Promise<Record<string, unknown>> {
   const payload = proposal.payload as { rule_id: number };
-  const where: Record<string, unknown> = {
-    id: payload.rule_id,
-    householdId: ctx.householdId,
-  };
-  const rule = await Rule.findOne({ where, transaction: t });
+  const rule = await findRule(payload.rule_id, ctx, t);
   if (!rule) throw new Error(`rule ${payload.rule_id} disappeared`);
   await rule.destroy({ transaction: t });
   return { deleted_rule_id: payload.rule_id };

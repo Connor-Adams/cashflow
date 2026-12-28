@@ -6,7 +6,15 @@ import {
 } from '../../models';
 import { sequelize } from '../../db';
 import type { ChatToolDefinition } from './openaiClient';
-import { caseInsensitiveLikeOp } from './_common';
+import { InvalidArgument, schemaOf } from './fields';
+import { RULE_PATCH, TRANSACTION_PATCH } from './patches';
+import { SUMMARY_SCOPES } from './summary';
+import {
+  FILTER_FIELDS,
+  PERIOD_FIELDS,
+  transactionWhere,
+  visibleTransactions,
+} from './transactionFilter';
 import {
   buildTransactionEditPreview,
   buildBulkPatchPreview,
@@ -39,6 +47,9 @@ interface ToolImpl {
 
 const tools: Record<string, ToolImpl> = {};
 
+const CATEGORY_NOTE =
+  'When the preview has creates_category, no category has that name yet and Apply will add it: tell the user.';
+
 export function registerTool(name: string, impl: ToolImpl) {
   tools[name] = impl;
 }
@@ -63,6 +74,7 @@ export async function dispatchTool(
   try {
     return await t.execute(parsed, ctx);
   } catch (e) {
+    if (e instanceof InvalidArgument) return { ok: false, error: e.message };
     return {
       ok: false,
       error: `tool execution failed: ${(e as Error).message}`,
@@ -83,56 +95,17 @@ registerTool('query_transactions', {
       parameters: {
         type: 'object',
         properties: {
-          merchant_pattern: {
-            type: 'string',
-            description:
-              'Case-insensitive substring applied to merchant_clean. Call the tool multiple times if you need alternation (`grocer` then `loblaws`).',
-          },
-          category: { type: 'string' },
-          currency: { type: 'string' },
-          date_from: { type: 'string', description: 'YYYY-MM-DD inclusive' },
-          date_to: { type: 'string', description: 'YYYY-MM-DD inclusive' },
-          account_id: { type: 'integer' },
-          split_type: {
-            type: 'string',
-            enum: ['me', 'partner', 'shared', 'business'],
-          },
-          review_flag: { type: 'boolean' },
-          min_amount: { type: 'number' },
-          max_amount: { type: 'number' },
+          ...schemaOf(FILTER_FIELDS),
           limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
         },
       },
     },
   },
   async execute(args, ctx) {
-    const a = (args as Record<string, unknown>) ?? {};
-    const filters: Record<string, unknown> = { householdId: ctx.householdId };
-    if (typeof a.merchant_pattern === 'string')
-      filters.merchantClean = { [caseInsensitiveLikeOp()]: `%${a.merchant_pattern}%` };
-    if (typeof a.category === 'string') filters.finalCategory = a.category;
-    if (typeof a.currency === 'string') filters.currency = a.currency;
-    if (typeof a.account_id === 'number') filters.accountId = a.account_id;
-    if (typeof a.split_type === 'string') filters.finalSplitType = a.split_type;
-    if (typeof a.review_flag === 'boolean') filters.reviewFlag = a.review_flag;
-    const dateRange: Record<string, unknown> = {};
-    if (typeof a.date_from === 'string') dateRange[Op.gte as unknown as string] = a.date_from;
-    if (typeof a.date_to === 'string') dateRange[Op.lte as unknown as string] = a.date_to;
-    if (Object.getOwnPropertySymbols(dateRange).length > 0) filters.date = dateRange;
-    const amountRange: Record<string, unknown> = {};
-    if (typeof a.min_amount === 'number') amountRange[Op.gte as unknown as string] = a.min_amount;
-    if (typeof a.max_amount === 'number') amountRange[Op.lte as unknown as string] = a.max_amount;
-    if (Object.getOwnPropertySymbols(amountRange).length > 0) filters.amount = amountRange;
-
-    // Mirror visibleTransactionWhere from src/auth/scope.ts: restrict to rows
-    // the user is allowed to see within their household.
-    const where = {
-      ...filters,
-      [Op.or]: [{ visibility: 'shared' }, { createdByUserId: ctx.userId }],
-    };
-
+    const { limit: rawLimit, ...filter } = (args as Record<string, unknown>) ?? {};
+    const where = transactionWhere(filter, ctx);
     const limit = Math.min(
-      Math.max(typeof a.limit === 'number' ? Math.floor(a.limit) : 20, 1),
+      Math.max(typeof rawLimit === 'number' ? Math.floor(rawLimit) : 20, 1),
       50
     );
     const matchedCount = await Transaction.count({ where });
@@ -156,6 +129,7 @@ registerTool('query_transactions', {
             merchant_clean: j.merchantClean,
             amount: j.amount,
             currency: j.currency,
+            txn_type: j.txnType,
             final_category: j.finalCategory,
             final_business: j.finalBusiness,
             final_split_type: j.finalSplitType,
@@ -178,107 +152,26 @@ registerTool('get_summary', {
     function: {
       name: 'get_summary',
       description:
-        'Aggregated totals. Wraps the existing /api/summary endpoints. Pick scope based on what the user is asking — dashboard for overall spend, partner for partner-split totals, business for business spend, monthly for a month-by-month breakdown.',
+        'The totals the app shows, as positive amounts per currency; never add currencies together. Use this for any question about spending or income rather than adding up transactions. net_spend (total_spend minus refunds and other credits) is what "how much did I spend" means; income and card payments are listed apart, and transfers are left out. Scopes: dashboard for a whole period, monthly for the same month by month, business for business expenses, partner for who owes whom.',
       parameters: {
         type: 'object',
         required: ['scope'],
         properties: {
-          scope: { type: 'string', enum: ['dashboard', 'partner', 'business', 'monthly'] },
-          currency: { type: 'string' },
-          date_from: { type: 'string', description: 'YYYY-MM-DD inclusive' },
-          date_to: { type: 'string', description: 'YYYY-MM-DD inclusive' },
+          scope: { type: 'string', enum: Object.keys(SUMMARY_SCOPES) },
+          ...schemaOf(PERIOD_FIELDS),
         },
       },
     },
   },
   async execute(args, ctx) {
-    const a = (args as Record<string, unknown>) ?? {};
-    if (typeof a.scope !== 'string') {
+    const { scope, ...period } = (args as Record<string, unknown>) ?? {};
+    if (typeof scope !== 'string') {
       return { ok: false, error: 'scope is required' };
     }
-    const filters: Record<string, unknown> = { householdId: ctx.householdId };
-    if (typeof a.currency === 'string') filters.currency = a.currency;
-    const dateRange: Record<string, unknown> = {};
-    if (typeof a.date_from === 'string') dateRange[Op.gte as unknown as string] = a.date_from;
-    if (typeof a.date_to === 'string') dateRange[Op.lte as unknown as string] = a.date_to;
-    if (Object.getOwnPropertySymbols(dateRange).length > 0) filters.date = dateRange;
-    // Mirror visibleTransactionWhere from src/auth/scope.ts: restrict to rows
-    // the user is allowed to see within their household.
-    const where = {
-      ...filters,
-      [Op.or]: [{ visibility: 'shared' }, { createdByUserId: ctx.userId }],
-    };
-
-    if (a.scope === 'dashboard') {
-      const [count, sumRow] = await Promise.all([
-        Transaction.count({ where }),
-        Transaction.findOne({
-          where,
-          attributes: [
-            [sequelize.fn('SUM', sequelize.col('amount')), 'total_amount'],
-            [sequelize.fn('SUM', sequelize.col('my_share_amount')), 'total_my_share'],
-            [
-              sequelize.fn('SUM', sequelize.col('partner_share_amount')),
-              'total_partner_share',
-            ],
-            [sequelize.fn('SUM', sequelize.col('business_amount')), 'total_business'],
-          ],
-          raw: true,
-        }),
-      ]);
-      return {
-        ok: true,
-        data: { count, ...(sumRow as unknown as Record<string, unknown>) },
-      };
+    if (!Object.hasOwn(SUMMARY_SCOPES, scope)) {
+      return { ok: false, error: `unknown scope: ${scope}` };
     }
-    if (a.scope === 'partner') {
-      const grouped = await Transaction.findAll({
-        where,
-        attributes: [
-          'finalSplitType',
-          [sequelize.fn('SUM', sequelize.col('my_share_amount')), 'my_share'],
-          [
-            sequelize.fn('SUM', sequelize.col('partner_share_amount')),
-            'partner_share',
-          ],
-          [sequelize.fn('COUNT', sequelize.col('id')), 'count'],
-        ],
-        group: ['finalSplitType'],
-        raw: true,
-      });
-      return { ok: true, data: { by_split_type: grouped } };
-    }
-    if (a.scope === 'business') {
-      const total = await Transaction.findOne({
-        where: { ...where, finalBusiness: true },
-        attributes: [
-          [sequelize.fn('SUM', sequelize.col('amount')), 'total_amount'],
-          [sequelize.fn('COUNT', sequelize.col('id')), 'count'],
-        ],
-        raw: true,
-      });
-      return { ok: true, data: total };
-    }
-    if (a.scope === 'monthly') {
-      const dialect = sequelize.getDialect();
-      const monthExpr =
-        dialect === 'postgres'
-          ? sequelize.fn('to_char', sequelize.col('date'), 'YYYY-MM')
-          : sequelize.fn('strftime', '%Y-%m', sequelize.col('date'));
-      const grouped = await Transaction.findAll({
-        where,
-        attributes: [
-          [monthExpr, 'month'],
-          [sequelize.fn('SUM', sequelize.col('amount')), 'total'],
-          [sequelize.fn('COUNT', sequelize.col('id')), 'count'],
-        ],
-        group: ['month'],
-        order: [[sequelize.literal('month'), 'ASC']],
-        raw: true,
-      });
-      return { ok: true, data: { by_month: grouped } };
-    }
-    return { ok: false, error: `unknown scope: ${a.scope}` };
+    return { ok: true, data: await SUMMARY_SCOPES[scope](period, ctx) };
   },
 });
 
@@ -363,14 +256,9 @@ registerTool('get_categories', {
     },
   },
   async execute(_args, ctx) {
-    // Mirror visibleTransactionWhere from src/auth/scope.ts: restrict to rows
-    // the user is allowed to see within their household. Otherwise this leaks
-    // category names from other household members' private transactions.
-    const tWhere: Record<string, unknown> = {
-      householdId: ctx.householdId,
-      finalCategory: { [Op.ne]: null },
-      [Op.or]: [{ visibility: 'shared' }, { createdByUserId: ctx.userId }],
-    };
+    // Only rows the user may see. Otherwise this leaks category names from
+    // other household members' private transactions.
+    const tWhere = { ...visibleTransactions(ctx), finalCategory: { [Op.ne]: null } };
     const txnRows = await Transaction.findAll({
       where: tWhere,
       attributes: [
@@ -409,17 +297,13 @@ registerTool('propose_transaction_edit', {
     function: {
       name: 'propose_transaction_edit',
       description:
-        'Stage a per-row edit. Returns a proposal_id + before/after preview. Apply happens when the user clicks Apply.',
+        `Stage a per-row edit. Returns a proposal_id + before/after preview. Apply happens when the user clicks Apply. ${CATEGORY_NOTE}`,
       parameters: {
         type: 'object',
         required: ['transaction_id', 'patch'],
         properties: {
           transaction_id: { type: 'integer' },
-          patch: {
-            type: 'object',
-            description:
-              'Whitelisted fields: split_override, pct_me_override, pct_partner_override, category_override, business_override, notes, review_flag.',
-          },
+          patch: { type: 'object', properties: schemaOf(TRANSACTION_PATCH) },
         },
       },
     },
@@ -447,17 +331,13 @@ registerTool('propose_bulk_patch', {
     function: {
       name: 'propose_bulk_patch',
       description:
-        'Stage a bulk edit by filter. Returns matched_count + sample (≤10 before/after rows). If matched_count is too high, you get a filter_too_broad error — refine and retry.',
+        `Stage a bulk edit by filter. Returns matched_count + sample (≤10 before/after rows). If matched_count is too high, you get a filter_too_broad error — refine and retry. ${CATEGORY_NOTE}`,
       parameters: {
         type: 'object',
         required: ['filter', 'patch'],
         properties: {
-          filter: {
-            type: 'object',
-            description:
-              'Same filter shape as query_transactions: merchant_pattern, category, currency, date_from, date_to, account_id, split_type.',
-          },
-          patch: { type: 'object' },
+          filter: { type: 'object', properties: schemaOf(FILTER_FIELDS) },
+          patch: { type: 'object', properties: schemaOf(TRANSACTION_PATCH) },
         },
       },
     },
@@ -481,25 +361,11 @@ registerTool('propose_rule_create', {
     type: 'function',
     function: {
       name: 'propose_rule_create',
-      description: 'Stage creating a new rule, optionally date-scoped.',
+      description: `Stage creating a new rule, optionally date-scoped. ${CATEGORY_NOTE}`,
       parameters: {
         type: 'object',
         required: ['merchant_pattern'],
-        properties: {
-          merchant_pattern: { type: 'string' },
-          match_kind: { type: 'string', enum: ['substring', 'regex'] },
-          priority: { type: 'integer' },
-          category: { type: 'string' },
-          is_business: { type: 'boolean' },
-          split_type: {
-            type: 'string',
-            enum: ['me', 'partner', 'shared', 'business'],
-          },
-          pct_me: { type: 'number', minimum: 0, maximum: 1 },
-          pct_partner: { type: 'number', minimum: 0, maximum: 1 },
-          effective_from: { type: 'string', description: 'YYYY-MM-DD' },
-          effective_to: { type: 'string', description: 'YYYY-MM-DD' },
-        },
+        properties: schemaOf(RULE_PATCH),
       },
     },
   },
@@ -520,13 +386,13 @@ registerTool('propose_rule_update', {
     type: 'function',
     function: {
       name: 'propose_rule_update',
-      description: 'Stage updating an existing rule.',
+      description: `Stage updating an existing rule. ${CATEGORY_NOTE}`,
       parameters: {
         type: 'object',
         required: ['rule_id', 'patch'],
         properties: {
           rule_id: { type: 'integer' },
-          patch: { type: 'object' },
+          patch: { type: 'object', properties: schemaOf(RULE_PATCH) },
         },
       },
     },

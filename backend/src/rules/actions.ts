@@ -129,7 +129,9 @@ export interface RuleScalarEffects {
   pctPartner: string | null;
 }
 
-const VALID_SPLIT_TYPES = new Set(['me', 'partner', 'shared']);
+/** The split types `splitAmount` knows. Anything else falls through to 50/50 there. */
+export const SPLIT_TYPES = ['me', 'partner', 'shared'] as const;
+const VALID_SPLIT_TYPES: ReadonlySet<string> = new Set(SPLIT_TYPES);
 
 /**
  * Build the `actions` array from a rule's scalar columns — the exact mapping
