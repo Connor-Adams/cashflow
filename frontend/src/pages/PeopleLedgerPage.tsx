@@ -831,8 +831,9 @@ export function PeopleLedgerPage() {
   }, [])
 
   useEffect(() => {
+    const requests = loadAllRequestRef
     void loadAll()
-    return () => { loadAllRequestRef.current++ }
+    return () => { requests.current++ }
   }, [loadAll])
 
   // ── Load drill-in ledger ──────────────────────────────────────────────────
