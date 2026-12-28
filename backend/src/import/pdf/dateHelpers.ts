@@ -1,9 +1,10 @@
 /**
- * Shared date-parsing helpers used by multiple PDF parsers (CIBC, RBC).
+ * Shared date-parsing helpers used by the PDF statement parsers.
  *
- * The RBC and CIBC statement layouts both use `Mon DD` (3-letter month +
- * day, no year) for transaction-row dates. The year is inferred from the
- * statement period bracketing the row.
+ * Several statement layouts (Amex, CIBC, RBC, Wealthsimple) print
+ * transaction-row dates as a 3-letter month and a day, with no year. The year is
+ * inferred from the statement period; use the helpers here rather than a local
+ * copy, because a charge can post weeks late and belong to the year before.
  */
 
 export const MONTHS_SHORT: Record<string, number> = {

@@ -1,10 +1,6 @@
 import type { PdfLine, PdfParser, PdfParseResult } from './types';
 import { normalizeMerchant } from '../normalizeMerchant';
-
-const MONTHS: Record<string, number> = {
-  Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
-  Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11,
-};
+import { monthDayToIso, parseLongDate, parsePeriod, type Period } from './dateHelpers';
 
 export type CibcCostcoHeader = {
   statementDate: string;     // YYYY-MM-DD
@@ -12,55 +8,6 @@ export type CibcCostcoHeader = {
   periodEnd: string;         // YYYY-MM-DD
   accountLast4: string;      // e.g. "3114"
 };
-
-function toIso(year: number, monthZeroBased: number, day: number): string {
-  const m = String(monthZeroBased + 1).padStart(2, '0');
-  const d = String(day).padStart(2, '0');
-  return `${year}-${m}-${d}`;
-}
-
-/** Parse "January 12, 2026" → ISO. Returns null on failure. */
-function parseLongDate(s: string): string | null {
-  const m = /(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})/.exec(s);
-  if (!m) return null;
-  const monthName = m[1].slice(0, 3) as keyof typeof MONTHS;
-  const month = MONTHS[monthName];
-  if (month === undefined) return null;
-  return toIso(Number(m[3]), month, Number(m[2]));
-}
-
-/**
- * Parse the "<Mon DD> to <Mon DD, YYYY>" or "<Mon DD, YYYY> to <Mon DD, YYYY>" period.
- * Both forms appear in CIBC statements:
- *   "November 13 to December 12, 2025"          (same year, abbreviated start)
- *   "December 13, 2025 to January 12, 2026"     (year boundary, fully qualified start)
- */
-function parsePeriod(s: string): { start: string; end: string } | null {
-  const both = /([A-Z][a-z]+)\s+(\d{1,2}),\s+(\d{4})\s+to\s+([A-Z][a-z]+)\s+(\d{1,2}),\s+(\d{4})/.exec(s);
-  if (both) {
-    const startMonth = MONTHS[both[1].slice(0, 3)];
-    const endMonth = MONTHS[both[4].slice(0, 3)];
-    if (startMonth === undefined || endMonth === undefined) return null;
-    return {
-      start: toIso(Number(both[3]), startMonth, Number(both[2])),
-      end: toIso(Number(both[6]), endMonth, Number(both[5])),
-    };
-  }
-  const abbrev = /([A-Z][a-z]+)\s+(\d{1,2})\s+to\s+([A-Z][a-z]+)\s+(\d{1,2}),\s+(\d{4})/.exec(s);
-  if (abbrev) {
-    const startMonth = MONTHS[abbrev[1].slice(0, 3)];
-    const endMonth = MONTHS[abbrev[3].slice(0, 3)];
-    if (startMonth === undefined || endMonth === undefined) return null;
-    const year = Number(abbrev[5]);
-    const start = toIso(year, startMonth, Number(abbrev[2]));
-    const end = toIso(year, endMonth, Number(abbrev[4]));
-    return {
-      start: start > end ? toIso(year - 1, startMonth, Number(abbrev[2])) : start,
-      end,
-    };
-  }
-  return null;
-}
 
 function findStatementDate(page1: PdfLine[]): string | null {
   for (let i = 0; i < page1.length; i++) {
@@ -74,7 +21,7 @@ function findStatementDate(page1: PdfLine[]): string | null {
   return null;
 }
 
-function findPeriodFromHeader(page1: PdfLine[]): { start: string; end: string } | null {
+function findPeriodFromHeader(page1: PdfLine[]): Period | null {
   for (let i = 0; i < page1.length; i++) {
     if (!/statement period/i.test(page1[i].text)) continue;
     const found = parsePeriod(page1[i].text) || parsePeriod(page1[i + 1]?.text ?? '');
@@ -83,7 +30,7 @@ function findPeriodFromHeader(page1: PdfLine[]): { start: string; end: string } 
   return null;
 }
 
-function findPeriodFromTransactionsHeader(lines: PdfLine[]): { start: string; end: string } | null {
+function findPeriodFromTransactionsHeader(lines: PdfLine[]): Period | null {
   for (const l of lines) {
     const m = /Transactions from\s+(.+)/.exec(l.text);
     if (!m) continue;
@@ -93,7 +40,7 @@ function findPeriodFromTransactionsHeader(lines: PdfLine[]): { start: string; en
   return null;
 }
 
-function findPeriod(lines: PdfLine[]): { start: string; end: string } | null {
+function findPeriod(lines: PdfLine[]): Period | null {
   return findPeriodFromHeader(lines.filter((l) => l.page === 1))
     ?? findPeriodFromTransactionsHeader(lines);
 }
@@ -122,38 +69,7 @@ export function parseCibcCostcoHeader(lines: PdfLine[]): CibcCostcoHeader {
   };
 }
 
-export type Period = { start: string; end: string };
-
 export type CibcCostcoSection = 'payments' | 'interest' | 'charges';
-
-/**
- * Date columns in CIBC statements are "Mon DD" with no year. Pick the year
- * (period-start or period-end) whose calendar makes the date land inside the
- * statement window with a small slack (trans date can precede period start
- * by a few days; post date sits inside).
- */
-export function inferYearForMonthDay(monthDay: string, period: Period): number {
-  const m = /([A-Z][a-z]{2})\s+(\d{1,2})/.exec(monthDay);
-  if (!m) throw new Error(`Unparseable month-day: ${JSON.stringify(monthDay)}`);
-  const month = MONTHS[m[1]];
-  if (month === undefined) throw new Error(`Unknown month abbreviation: ${m[1]}`);
-  const day = Number(m[2]);
-
-  const startMs = Date.parse(period.start + 'T00:00:00Z');
-  const endMs = Date.parse(period.end + 'T00:00:00Z');
-  const slackMs = 5 * 24 * 60 * 60 * 1000;
-  const startYear = new Date(startMs).getUTCFullYear();
-  const endYear = new Date(endMs).getUTCFullYear();
-
-  const candidates = startYear === endYear ? [startYear] : [startYear, endYear];
-  for (const year of candidates) {
-    const ms = Date.UTC(year, month, day);
-    if (ms >= startMs - slackMs && ms <= endMs + slackMs) return year;
-  }
-  throw new Error(
-    `Month-day ${monthDay} does not fit statement period ${period.start}…${period.end}`,
-  );
-}
 
 type ParsedAmount = { magnitude: number; isCredit: boolean };
 
@@ -169,15 +85,6 @@ function applySectionSign(magnitude: number, isCredit: boolean, section: CibcCos
   const abs = Math.abs(magnitude);
   if (section === 'payments') return isCredit ? -abs : abs;
   return isCredit ? abs : -abs;
-}
-
-function rowDateFromMonthDay(monthDay: string, period: Period): string {
-  const year = inferYearForMonthDay(monthDay, period);
-  const m = /([A-Z][a-z]{2})\s+(\d{1,2})/.exec(monthDay);
-  if (!m) throw new Error(`Unparseable date: ${monthDay}`);
-  const month = MONTHS[m[1]];
-  if (month === undefined) throw new Error(`Unknown month abbreviation: ${m[1]}`);
-  return toIso(year, month, Number(m[2]));
 }
 
 /**
@@ -210,7 +117,7 @@ export function parseCibcCostcoRow(
   if (!merchantRaw) {
     throw new Error(`CIBC Costco row: empty merchant after column extraction: ${JSON.stringify(rawLine)}`);
   }
-  const date = rowDateFromMonthDay(cols[0], period);
+  const date = monthDayToIso(cols[0], period);
   const { magnitude, isCredit } = parseRowAmount(cols[cols.length - 1]);
   if (!Number.isFinite(magnitude)) {
     throw new Error(`CIBC Costco row has unparseable amount: ${JSON.stringify(cols[cols.length - 1])}`);

@@ -1,17 +1,7 @@
 import type { PdfLine, PdfParser, PdfParseResult, PdfStatementHeader } from './types';
 import type { TxnType } from '../enrichment/types';
 import { normalizeMerchant } from '../normalizeMerchant';
-
-const MONTHS: Record<string, number> = {
-  Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
-  Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11,
-};
-
-function toIso(year: number, monthZeroBased: number, day: number): string {
-  return `${year}-${String(monthZeroBased + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-}
-
-type Period = { start: string; end: string };
+import { MONTHS_SHORT, monthDayToIso, toIso, type Period } from './dateHelpers';
 
 // "Apr 15 — May 14, 2026"  (em/en dash). Start month/day, end month/day/year.
 const PERIOD_RE =
@@ -21,8 +11,8 @@ function parsePeriod(lines: PdfLine[]): Period {
   for (const l of lines) {
     const m = PERIOD_RE.exec(l.text);
     if (!m) continue;
-    const startMonth = MONTHS[m[1]];
-    const endMonth = MONTHS[m[3]];
+    const startMonth = MONTHS_SHORT[m[1]];
+    const endMonth = MONTHS_SHORT[m[3]];
     if (startMonth === undefined || endMonth === undefined) continue;
     const endYear = Number(m[5]);
     // Start year = endYear unless the range crosses a Dec→Jan boundary.
@@ -60,7 +50,7 @@ function parseSummaryDate(lines: PdfLine[], label: RegExp): string | null {
   for (const l of lines) {
     const m = label.exec(l.text);
     if (!m) continue;
-    const month = MONTHS[m[1]];
+    const month = MONTHS_SHORT[m[1]];
     if (month === undefined) return null;
     return toIso(Number(m[3]), month, Number(m[2]));
   }
@@ -83,23 +73,6 @@ export function parseWsCreditCardHeader(lines: PdfLine[]): PdfStatementHeader {
 }
 
 const MONTH_DAY_RE = /^([A-Z][a-z]{2})\s+(\d{1,2})\b/;
-
-function inferYear(monthZeroBased: number, period: Period): number {
-  const startYear = Number(period.start.slice(0, 4));
-  const endYear = Number(period.end.slice(0, 4));
-  if (startYear === endYear) return startYear;
-  // Range crosses Dec→Jan: months >= start-month belong to startYear.
-  const startMonth = Number(period.start.slice(5, 7)) - 1;
-  return monthZeroBased >= startMonth ? startYear : endYear;
-}
-
-function rowDate(monthDay: string, period: Period): string {
-  const m = MONTH_DAY_RE.exec(monthDay.trim());
-  if (!m) throw new Error(`WS credit card: unparseable date cell ${JSON.stringify(monthDay)}`);
-  const month = MONTHS[m[1]];
-  if (month === undefined) throw new Error(`WS credit card: unknown month ${m[1]}`);
-  return toIso(inferYear(month, period), month, Number(m[2]));
-}
 
 // Amount like "$10.49" or "–$4,404.43" (U+2013) or "-$4,404.43".
 function parseAmount(raw: string): { magnitude: number; isCredit: boolean } {
@@ -168,7 +141,7 @@ export const wealthsimpleCreditCardParser: PdfParser = {
         // Purchases (printed positive) are charges → negative.
         const amount = isCredit ? abs : -abs;
         transactions.push({
-          date: rowDate(cols[0], period),
+          date: monthDayToIso(cols[0], period),
           merchantRaw,
           merchantClean: normalizeMerchant(merchantRaw),
           amount,
