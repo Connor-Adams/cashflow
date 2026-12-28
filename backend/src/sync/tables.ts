@@ -223,6 +223,12 @@ export const TABLES: BundleTableSpec[] = [
       'created_at',
       'updated_at',
     ],
+    omitted: {
+      import_history_id: 'names an import, and imports are not in the bundle',
+      promoted_by_import_history_id: 'names an import, and imports are not in the bundle',
+      provisional_snapshot:
+        'lets a sync find a row its statement took over; without it the sync matches on amount and date',
+    },
     references: {
       account_id: 'accounts',
       applied_rule_id: 'rules',
