@@ -1162,3 +1162,152 @@ describe('PeopleLedgerPage — interest on the landing list and headline', () =>
     expect(screen.queryByTestId('interest-1')).toBeNull();
   });
 });
+
+// ── The landing list is loaded once; every write has to refresh it too ───────
+
+describe('PeopleLedgerPage — landing list after a write', () => {
+  /** What the server holds. A write moves both debt figures for both contacts. */
+  let written: boolean;
+
+  beforeEach(() => {
+    written = false;
+    vi.spyOn(api, 'getJson').mockResolvedValue([
+      { id: 1, name: 'Caelan', isSelf: false },
+      { id: 2, name: 'Stephen', isSelf: false },
+    ] as never);
+    vi.spyOn(api, 'getContactLedger').mockImplementation(
+      (id: number) =>
+        Promise.resolve({
+          ...MOCK_LEDGER,
+          contactId: id,
+          loanBalance: [
+            {
+              currency: 'CAD',
+              lent: '700.0000',
+              repaid: '20.0000',
+              balance: written ? '680.0000' : '480.0000',
+            },
+          ],
+          trackedOutstandingByCurrency: { CAD: written ? '400.0000' : '200.0000' },
+        }) as never,
+    );
+    const write = () => {
+      written = true;
+      return Promise.resolve({}) as never;
+    };
+    vi.spyOn(api, 'setCounterpartyRole').mockImplementation(write);
+    vi.spyOn(api, 'setContactLoanDefault').mockImplementation(write);
+    vi.spyOn(api, 'markTransactionAsLoan').mockImplementation(write);
+    vi.spyOn(api, 'setTransactionContact').mockImplementation(write);
+    vi.spyOn(api, 'commitTransferLink').mockImplementation(() => {
+      written = true;
+      return Promise.resolve({ linked: 1, ambiguous: [] }) as never;
+    });
+    vi.spyOn(api, 'previewTransferLink').mockResolvedValue({
+      linked: 0,
+      ambiguous: [{ txnId: 77, merchantText: 'E-TRANSFER 77', contactIds: [1] }],
+    } as never);
+  });
+
+  async function renderAt(path: string) {
+    render(
+      <MemoryRouter initialEntries={[path]}>
+        <PeopleLedgerPage />
+      </MemoryRouter>,
+    );
+  }
+
+  async function assignAmbiguous() {
+    await userEvent.click(screen.getByRole('button', { name: 'Preview link' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Caelan' }));
+  }
+
+  async function expectLandingRefreshed() {
+    await waitFor(() => {
+      expect(screen.getByTestId('balance-1')).toHaveTextContent('CAD 680.00 owed to you');
+    });
+    // Interest is apportioned across every borrower, so a write on one contact
+    // can move another: the whole list is refetched, not just the open one.
+    expect(screen.getByTestId('balance-2')).toHaveTextContent('CAD 680.00 owed to you');
+    expect(screen.getByTestId('contact-row-1')).toHaveTextContent('$400.00');
+    expect(screen.getByTestId('loan-balance-metrics')).toHaveTextContent('CAD 1,360.00 owed to you');
+  }
+
+  it.each([
+    ['tagging a transfer', async () =>
+      userEvent.selectOptions(await screen.findByTestId('role-select-10'), 'loan')],
+    ['the untagged-as-loans toggle', async () =>
+      userEvent.click(await screen.findByTestId('loan-default-toggle'))],
+    ['logging a claim', async () =>
+      userEvent.click(await screen.findByTestId('log-claim-10'))],
+    ['Link transfers', async () => {
+      await screen.findByTestId('ledger-summary-card');
+      await userEvent.click(screen.getByRole('button', { name: 'Link transfers' }));
+    }],
+    ['resolving an ambiguous match', async () => {
+      await screen.findByTestId('ledger-summary-card');
+      await assignAmbiguous();
+    }],
+  ])('shows the new balances under All contacts after %s', async (_name, write) => {
+    await renderAt('/planned/people?contact=1');
+    await write();
+    await waitFor(() => {
+      expect(screen.getByTestId('loan-balance')).toHaveTextContent('CAD 680.00 owed to you');
+    });
+    await userEvent.click(screen.getByRole('button', { name: /all contacts/i }));
+    await expectLandingRefreshed();
+  });
+
+  it.each([
+    ['Link transfers', async () =>
+      userEvent.click(screen.getByRole('button', { name: 'Link transfers' }))],
+    ['resolving an ambiguous match', assignAmbiguous],
+  ])('updates the landing list in place after %s', async (_name, write) => {
+    await renderAt('/planned/people');
+    await waitFor(() => {
+      expect(screen.getByTestId('balance-1')).toHaveTextContent('CAD 480.00 owed to you');
+    });
+    await write();
+    await expectLandingRefreshed();
+  });
+
+  it('keeps the newest answer when an older list refresh lands last', async () => {
+    // Two quick writes: the first refresh of the contact list is slow and
+    // carries the pre-second-write contacts.
+    let releaseSlow: (rows: unknown) => void = () => {};
+    const slow = new Promise((resolve) => { releaseSlow = resolve; });
+    const getJsonSpy = vi.spyOn(api, 'getJson');
+    await renderAt('/planned/people?contact=1');
+    await screen.findByTestId('role-select-10');
+
+    getJsonSpy.mockReturnValueOnce(slow as never);
+    await userEvent.selectOptions(screen.getByTestId('role-select-10'), 'loan');
+    await waitFor(() => expect(screen.getByTestId('role-select-10')).toBeEnabled());
+    await userEvent.selectOptions(screen.getByTestId('role-select-10'), 'repayment');
+    await userEvent.click(screen.getByRole('button', { name: /all contacts/i }));
+    await expectLandingRefreshed();
+
+    releaseSlow([{ id: 1, name: 'Stale name', isSelf: false }]);
+    await slow;
+    await waitFor(() => expect(screen.getByTestId('contact-row-2')).toBeInTheDocument());
+    expect(screen.queryByText('Stale name')).toBeNull();
+  });
+
+  it('does not stay on skeletons when a refresh that superseded another fails', async () => {
+    // The first refresh is left waiting on its ledgers; the second fails outright.
+    const getJsonSpy = vi.spyOn(api, 'getJson');
+    const ledgerSpy = vi.spyOn(api, 'getContactLedger');
+    await renderAt('/planned/people');
+    await screen.findByTestId('balance-1');
+
+    ledgerSpy.mockImplementation(() => new Promise(() => {}) as never);
+    const link = screen.getByRole('button', { name: 'Link transfers' });
+    const callsBefore = ledgerSpy.mock.calls.length;
+    await userEvent.click(link);
+    await waitFor(() => expect(ledgerSpy.mock.calls.length).toBeGreaterThan(callsBefore));
+
+    getJsonSpy.mockRejectedValueOnce(new Error('network down'));
+    await userEvent.click(link);
+    expect(await screen.findByTestId('contact-row-1')).toBeInTheDocument();
+  });
+});

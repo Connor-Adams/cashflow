@@ -108,6 +108,15 @@ test('PATCH /api/net-worth/accounts/:id/opening-balance: updates fields', async 
   await acc.reload();
   assert.equal(Number(acc.openingBalance), 2500);
   assert.equal(acc.openingBalanceDate, '2025-12-31');
+
+  // Partial update: the date anchors the balance, so leaving it out keeps it.
+  const amountOnly = await authed
+    .patch(`/api/net-worth/accounts/${acc.id}/opening-balance`)
+    .send({ openingBalance: 2600 });
+  assert.equal(amountOnly.status, 200, `body=${amountOnly.text}`);
+  await acc.reload();
+  assert.equal(Number(acc.openingBalance), 2600);
+  assert.equal(acc.openingBalanceDate, '2025-12-31');
 });
 
 test('PATCH /api/net-worth/accounts/:id/opening-balance: 403 for other-user account', async () => {

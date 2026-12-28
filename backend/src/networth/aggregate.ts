@@ -41,12 +41,23 @@ export type BreakdownRow = {
    */
   openingBalanceSet: boolean;
   /**
+   * The account's stored opening balance and the date it stands on (null when
+   * undated), so the editor can show what it is about to change. An opening
+   * balance is held in the account's default currency, so both are null on the
+   * account's other-currency rows and on portfolio rows.
+   */
+  openingBalance: number | null;
+  openingBalanceDate: string | null;
+  /**
    * When set, this row was excluded from the per-currency totals because
    * its balance violates an invariant (e.g. asset went negative). The row
    * is still surfaced in the breakdown so the user can see + correct it.
    */
   dataQualityWarning?: DataQualityWarning;
 };
+
+/** For a row that does not carry the account's opening balance. */
+const NO_OPENING_BALANCE = { openingBalance: null, openingBalanceDate: null };
 
 export type NetWorthGap =
   | { date: string; currency: string; reason: 'fx_rate_unavailable' }
@@ -166,6 +177,8 @@ export async function buildNetWorthAt(
       })) > 0;
     const openingBalanceSet = !isImplicitZeroOpening(acc) || !hasTxns;
 
+    const openingCurrency = acc.defaultCurrency ?? 'CAD';
+
     const balances = await balanceAtDate(acc, asOf);
     for (const { currency, amount } of balances) {
       // Asset-kind account with a negative native balance is a data-quality
@@ -182,6 +195,12 @@ export async function buildNetWorthAt(
         native: amount,
         cadValue: null,
         openingBalanceSet,
+        ...(currency === openingCurrency
+          ? {
+              openingBalance: Number(acc.openingBalance),
+              openingBalanceDate: acc.openingBalanceDate,
+            }
+          : NO_OPENING_BALANCE),
       };
       if (flagNegativeAsset) {
         row.dataQualityWarning = 'asset_balance_negative';
@@ -231,6 +250,7 @@ export async function buildNetWorthAt(
       cadValue: null,
       // Portfolio rows come from holdings × price; no opening balance concept.
       openingBalanceSet: true,
+      ...NO_OPENING_BALANCE,
     });
   }
   gaps.push(...portfolio.gaps);

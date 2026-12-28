@@ -35,9 +35,10 @@ export function useNetWorthSeries(
   return useFetch<NetWorthSeries>(path)
 }
 
+/** Partial update: the server keeps the stored value of any field left out. */
 export async function updateOpeningBalance(
   accountId: number,
-  body: { openingBalance: number; openingBalanceDate: string | null },
+  body: { openingBalance?: number; openingBalanceDate?: string | null },
 ): Promise<void> {
   await patchJson(`/api/net-worth/accounts/${accountId}/opening-balance`, body)
 }

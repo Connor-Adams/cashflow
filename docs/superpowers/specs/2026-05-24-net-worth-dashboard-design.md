@@ -210,8 +210,10 @@ Response:
 Lives in `netWorth.ts` (not `accounts.ts`) to keep accounts router focused. Body:
 
 ```ts
-{ openingBalance: number; openingBalanceDate: string | null }
+{ openingBalance?: number; openingBalanceDate?: string | null }
 ```
+
+At least one field is required. A field left out keeps its stored value; the date is cleared only by an explicit `null`.
 
 Validates ownership via `visibleAccountWhere`. Returns updated account row.
 
