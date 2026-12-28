@@ -6079,7 +6079,7 @@ __metadata:
   resolution: "cashflow@workspace:."
   dependencies:
     concurrently: "npm:^9.1.2"
-    fallow: "npm:^3.33.1"
+    fallow: "npm:3.33.1"
     husky: "npm:^9.1.7"
     jscpd: "npm:^4.2.4"
     lint-staged: "npm:^16.4.0"
@@ -7656,7 +7656,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"fallow@npm:^3.33.1":
+"fallow@npm:3.33.1":
   version: 3.33.1
   resolution: "fallow@npm:3.33.1"
   dependencies:

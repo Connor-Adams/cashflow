@@ -107,7 +107,7 @@ What the ratchet does **not** do:
 - **Complexity never blocks.** The CRAP / cyclomatic backlog is large and out of scope; complexity stays visible-but-advisory in the snapshot and in `fallow health`.
 - It does not gate the non-zeroable dead-code categories (`unused_enum_members`, `unresolved_imports`, `private_type_leaks`) — those are reported, not enforced.
 
-If a PR trips the ratchet, fix the finding (preferred), add a scoped `// fallow-ignore-*` suppression for a deliberate keep, or — only for an intentional ceiling change — adjust `DUP_CEILING` downward with justification. A complementary gate in `fallow.yml` already blocks *new* dead code / duplication introduced on the PR's changed lines (`fail-on-issues: true`, diff-scoped); the `code-audit` ratchet additionally guards against whole-repo regressions.
+If a PR trips the ratchet, fix the finding (preferred), add a scoped `// fallow-ignore-*` suppression for a deliberate keep, or — only for an intentional ceiling change — adjust `DUP_CEILING` downward with justification. A complementary gate in `fallow.yml` blocks *new* dead code introduced by the PR (`fail-on-issues: true`, diff-scoped) and only warns on new duplication and complexity; the `code-audit` ratchet additionally guards against whole-repo regressions.
 
 ### New findings become issues on `main`
 
