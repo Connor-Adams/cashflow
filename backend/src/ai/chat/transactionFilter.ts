@@ -7,6 +7,7 @@ import { Op, type WhereOptions } from 'sequelize';
 import { visibleTransactionWhere } from '../../auth/scope';
 import { normalizeCategoryName } from '../../categories/normalizeName';
 import { sequelize } from '../../db';
+import { addAnd } from '../../util/addAnd';
 import { caseInsensitiveLikeOp } from './_common';
 import {
   InvalidArgument,
@@ -91,7 +92,7 @@ export function transactionWhere(
   fields: Record<string, Field> = FILTER_FIELDS,
 ): WhereOptions {
   const f = parseFilter(filter, fields);
-  const and: unknown[] = [];
+  const and: WhereOptions[] = [];
   if (f.merchant_pattern != null) {
     and.push({ merchantClean: { [caseInsensitiveLikeOp()]: `%${f.merchant_pattern as string}%` } });
   }
@@ -112,5 +113,8 @@ export function transactionWhere(
   if (f.review_flag != null) and.push({ reviewFlag: f.review_flag });
   if (f.min_amount != null) and.push({ amount: { [Op.gte]: f.min_amount } });
   if (f.max_amount != null) and.push({ amount: { [Op.lte]: f.max_amount } });
-  return { ...visibleTransactions(ctx), [Op.and]: and } as WhereOptions;
+  const where = visibleTransactions(ctx);
+  // Appended, never assigned: the visibility rule lives under the same key.
+  addAnd(where, ...and);
+  return where as WhereOptions;
 }

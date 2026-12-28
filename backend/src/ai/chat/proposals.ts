@@ -24,6 +24,7 @@ import type { ChatProposalStatus } from '../../models/ChatProposal';
 import { sequelize } from '../../db';
 import { getChatConfig } from '../../config/chat';
 import { recomputeTransactionAmounts } from '../../import/calculateShares';
+import { addAnd } from '../../util/addAnd';
 import { deriveActionsFromScalars, preserveNonScalarActions } from '../../rules/actions';
 import { caseInsensitiveLikeOp } from './_common';
 import { InvalidArgument } from './fields';
@@ -192,14 +193,14 @@ function summarizeFilter(filter: Record<string, unknown>): string {
  */
 async function countRuleMatches(rule: RuleState, ctx: ProposalContext): Promise<number | null> {
   if (rule.matchKind === 'regex') return null;
-  const and: unknown[] = [
+  const and: WhereOptions[] = [
     { merchantClean: { [caseInsensitiveLikeOp()]: `%${rule.merchantPattern}%` } },
   ];
   if (rule.effectiveFrom != null) and.push({ date: { [Op.gte]: rule.effectiveFrom } });
   if (rule.effectiveTo != null) and.push({ date: { [Op.lt]: rule.effectiveTo } });
-  return Transaction.count({
-    where: { ...visibleTransactions(ctx), [Op.and]: and } as WhereOptions,
-  });
+  const where = visibleTransactions(ctx);
+  addAnd(where, ...and);
+  return Transaction.count({ where: where as WhereOptions });
 }
 
 function findRule(

@@ -294,3 +294,24 @@ test('updating a rule from chat replaces its scalar actions and keeps the others
     setType,
   ]);
 });
+
+// --- another member's private rows --------------------------------------------
+
+test("search, bulk edit and the rule preview leave the other member's private rows alone", async () => {
+  const mine = await seedChatTxn(chat);
+  const other = await seedChat();
+  const hidden = await seedChatTxn(chat, { visibility: 'private', createdByUserId: other.userId, notes: 'theirs' });
+
+  const found = await callTool(chat, 'query_transactions', { merchant_pattern: 'coffee' });
+  assert.ok(found.ok, JSON.stringify(found));
+  assert.ok(!JSON.stringify(found).includes('theirs'), 'search shows the hidden row');
+
+  const rule = await propose('propose_rule_create', { merchant_pattern: 'coffee', category: 'Fun' });
+  assert.equal(rule.preview.would_affect_existing_count, 1);
+
+  const edit = await propose('propose_bulk_patch', { filter: { merchant_pattern: 'coffee' }, patch: { notes: 'edited' } });
+  assert.equal(edit.preview.matched_count, 1);
+  await applyOk(edit.id);
+  assert.equal((await Transaction.findByPk(mine))?.notes, 'edited');
+  assert.equal((await Transaction.findByPk(hidden))?.notes, 'theirs');
+});

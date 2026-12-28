@@ -304,7 +304,7 @@ test('GET /api/search scope:recurring returns only recurring txns', async () => 
   assert.ok(!merchants.includes('NetflixTwo'));
 });
 
-test('GET /api/search has:receipt returns only txns with a receipt', async () => {
+test('GET /api/search has:receipt and no:receipt split txns by receipt', async () => {
   const txnWith = await seedTxn({
     householdId: primaryHouseholdId,
     accountId: primaryAccountId,
@@ -339,6 +339,16 @@ test('GET /api/search has:receipt returns only txns with a receipt', async () =>
   const merchants = (r.body.results as Array<{ merchantClean: string }>).map((x) => x.merchantClean);
   assert.ok(merchants.includes('ReceiptedMerchant'));
   assert.ok(!merchants.includes('NoReceiptMerchant'));
+
+  // `receiptmerchant` in lower case: Postgres LIKE would match no row at all.
+  const without = await primaryAgent
+    .get('/api/search')
+    .query({ q: 'no:receipt merchant:receiptmerchant' });
+  assert.deepEqual(
+    (without.body.results as Array<{ merchantClean: string }>).map((x) => x.merchantClean),
+    ['NoReceiptMerchant'],
+  );
+  assert.equal(without.body.total, 1);
 });
 
 test('GET /api/search scopes by household — does not return other-household txns', async () => {
