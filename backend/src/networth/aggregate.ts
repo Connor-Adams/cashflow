@@ -56,6 +56,9 @@ export type BreakdownRow = {
   dataQualityWarning?: DataQualityWarning;
 };
 
+/** For a row that does not carry the account's opening balance. */
+const NO_OPENING_BALANCE = { openingBalance: null, openingBalanceDate: null };
+
 export type NetWorthGap =
   | { date: string; currency: string; reason: 'fx_rate_unavailable' }
   | { date: string; currency: string; reason: 'price_unavailable'; securityId: number };
@@ -178,7 +181,6 @@ export async function buildNetWorthAt(
 
     const balances = await balanceAtDate(acc, asOf);
     for (const { currency, amount } of balances) {
-      const holdsOpening = currency === openingCurrency;
       // Asset-kind account with a negative native balance is a data-quality
       // smell (incomplete CSV history or missing opening balance). Surface
       // the row with a warning but exclude it from the per-currency totals
@@ -193,8 +195,12 @@ export async function buildNetWorthAt(
         native: amount,
         cadValue: null,
         openingBalanceSet,
-        openingBalance: holdsOpening ? Number(acc.openingBalance) : null,
-        openingBalanceDate: holdsOpening ? acc.openingBalanceDate : null,
+        ...(currency === openingCurrency
+          ? {
+              openingBalance: Number(acc.openingBalance),
+              openingBalanceDate: acc.openingBalanceDate,
+            }
+          : NO_OPENING_BALANCE),
       };
       if (flagNegativeAsset) {
         row.dataQualityWarning = 'asset_balance_negative';
@@ -244,8 +250,7 @@ export async function buildNetWorthAt(
       cadValue: null,
       // Portfolio rows come from holdings × price; no opening balance concept.
       openingBalanceSet: true,
-      openingBalance: null,
-      openingBalanceDate: null,
+      ...NO_OPENING_BALANCE,
     });
   }
   gaps.push(...portfolio.gaps);

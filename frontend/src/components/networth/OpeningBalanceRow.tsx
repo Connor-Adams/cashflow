@@ -7,12 +7,27 @@ import { formatMoney } from '@/lib/formatMoney'
 type OpeningBalanceChange = Parameters<typeof updateOpeningBalance>[1]
 
 /**
+ * What Save would send: only the fields that differ from what is stored. A
+ * blank box contributes nothing, so neither field can be reset by accident.
+ */
+function changesFrom(
+  stored: { amount: number; date: string | null },
+  amountText: string,
+  dateText: string,
+): OpeningBalanceChange {
+  const change: OpeningBalanceChange = {}
+  if (amountText !== '' && Number(amountText) !== stored.amount) {
+    change.openingBalance = Number(amountText)
+  }
+  if (dateText !== '' && dateText !== stored.date) change.openingBalanceDate = dateText
+  return change
+}
+
+/**
  * One account in the opening-balance editor.
  *
- * Both boxes start from what is stored, and only a value that differs from it
- * is sent, so editing the amount can never drop the date (or the reverse). A
- * blank box is "leave it as it is", never 0: removing a balance is what the
- * Clear button is for.
+ * Both boxes start from what is stored. A blank box is "leave it as it is",
+ * never 0: removing a balance is what the Clear button is for.
  */
 export function OpeningBalanceRow({
   accountId,
@@ -52,11 +67,7 @@ export function OpeningBalanceRow({
   const amountText = amountDraft ?? (isUnset ? '' : String(storedAmount))
   const dateText = dateDraft ?? storedDate ?? ''
 
-  const change: OpeningBalanceChange = {}
-  if (amountText !== '' && Number(amountText) !== storedAmount) {
-    change.openingBalance = Number(amountText)
-  }
-  if (dateText !== '' && dateText !== storedDate) change.openingBalanceDate = dateText
+  const change = changesFrom({ amount: storedAmount, date: storedDate }, amountText, dateText)
   // A typed 0 on an unset account is stored exactly like "unset" unless a date
   // comes with it, so ask for the date rather than appear to save nothing.
   const zeroNeedsDate = isUnset && amountText !== '' && Number(amountText) === 0 && dateText === ''
@@ -80,7 +91,7 @@ export function OpeningBalanceRow({
       setError('To record an opening balance of zero, add the date it was zero.')
       return
     }
-    if (isAsset && change.openingBalance !== undefined && change.openingBalance < 0) {
+    if (isAsset && (change.openingBalance ?? 0) < 0) {
       setError("Opening balance for an asset account can't be negative.")
       return
     }
