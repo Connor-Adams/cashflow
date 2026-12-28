@@ -334,7 +334,7 @@ describe('RulesPage', () => {
 
   })
 
-  describe('category paths', () => {
+  describe('category paths and export', () => {
     function renderRules() {
       render(
         <MemoryRouter initialEntries={['/rules']}>
@@ -371,6 +371,17 @@ describe('RulesPage', () => {
       })
       expect(created.category).toBe('Groceries')
       expect(created.actions).toContainEqual({ type: 'set_category', payload: { category: 'Groceries' } })
+    })
+
+    it('does not save a web page as the rules export (#56)', async () => {
+      URL.createObjectURL = vi.fn(() => 'blob:x')
+      respondTo('/api/rules/export', () =>
+        new Response('<!doctype html>', { headers: { 'Content-Type': 'text/html' } }),
+      )
+      renderRules()
+      await userEvent.click(await screen.findByRole('button', { name: 'Export rules' }))
+      expect(await screen.findByText('The server did not return the exported file.')).toBeInTheDocument()
+      expect(URL.createObjectURL).not.toHaveBeenCalled()
     })
   })
 })

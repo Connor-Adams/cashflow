@@ -1855,7 +1855,7 @@ export type DataExport = {
   expiresAt: string | null;
   byteSize: number | null;
   errorMessage: string | null;
-  /** Backend-generated signed download URL; present only when status=ready */
+  /** Signed download path without a host: prefix it with apiBase(). Present only when status=ready */
   downloadUrl: string | null;
 };
 
