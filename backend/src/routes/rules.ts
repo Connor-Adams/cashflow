@@ -28,10 +28,16 @@ import {
   validateActions,
   deriveActionsFromScalars,
   deriveScalarsFromActions,
+  isSplitType,
   preserveNonScalarActions,
   type RuleAction,
 } from '../rules/actions';
 import { validateUserPattern, safeRegexTest } from '../util/safeRegex';
+
+/** The 400 for a split type sent as a plain field; `validateActions` covers the actions list. */
+function unknownSplit(splitType: unknown): { error: 'INVALID_SPLIT'; message: string } {
+  return { error: 'INVALID_SPLIT', message: `unknown splitType "${String(splitType)}"` };
+}
 
 /**
  * Issue #818: reject an unsafe user regex at rule-creation/update time so a
@@ -214,6 +220,10 @@ router.post('/', async (req, res, next) => {
       actions = validated.actions;
       scalar = deriveScalarsFromActions(actions);
     } else {
+      if (b.splitType && !isSplitType(b.splitType)) {
+        res.status(400).json(unknownSplit(b.splitType));
+        return;
+      }
       scalar = {
         category: (b.category as string | null) ?? null,
         isBusiness: Boolean(b.isBusiness),
@@ -387,6 +397,10 @@ router.patch('/:id', async (req, res, next) => {
       row.set('pctPartner', scalar.pctPartner);
       row.set('actions', validated.actions);
     } else {
+      if (Object.prototype.hasOwnProperty.call(b, 'splitType') && !isSplitType(b.splitType)) {
+        res.status(400).json(unknownSplit(b.splitType));
+        return;
+      }
       const scalarFields = ['category', 'isBusiness', 'splitType', 'pctMe', 'pctPartner'] as const;
       for (const f of scalarFields) {
         if (Object.prototype.hasOwnProperty.call(b, f)) row.set(f, b[f] as never);
@@ -1002,6 +1016,9 @@ router.post('/import', async (req, res, next) => {
         scalar.splitType = derived.splitType;
         scalar.pctMe = derived.pctMe;
         scalar.pctPartner = derived.pctPartner;
+      } else if (!isSplitType(scalar.splitType)) {
+        errors.push({ name: rule.merchantPattern, reason: unknownSplit(scalar.splitType).message });
+        continue;
       } else {
         actions = deriveActionsFromScalars(scalar);
       }
