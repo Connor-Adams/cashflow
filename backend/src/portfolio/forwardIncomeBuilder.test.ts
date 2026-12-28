@@ -479,3 +479,33 @@ test('builder: counts accounts whose closedAt is after asOf (future close)', asy
   assert.ok(row, 'projection row should exist');
   assert.equal(Number(row.qtyBasis), 100, `future-closed account should still count, got qtyBasis ${row.qtyBasis}`);
 });
+
+test('a position missing from its account\'s newest statement was sold and earns nothing', async () => {
+  const hh = await makeHousehold();
+  const acct = await makeAccount(hh.id);
+  const other = await makeAccount(hh.id, { name: 'Other' });
+  const sold = await makeSecurity(hh.id, { symbol: 'VDY' });
+  const kept = await makeSecurity(hh.id, { symbol: 'XEQT' });
+  for (const securityId of [sold.id, kept.id]) {
+    for (const exDate of ['2026-02-25', '2026-05-25', '2026-08-25', '2026-11-25']) {
+      await makeDividend({ securityId, exDate, amount: '0.6' });
+    }
+  }
+  await makeHolding({ accountId: acct.id, householdId: hh.id, securityId: sold.id, statementDate: '2026-09-30', quantity: '1000' });
+  await makeHolding({ accountId: acct.id, householdId: hh.id, securityId: kept.id, statementDate: '2026-09-30', quantity: '50' });
+  await makeHolding({ accountId: acct.id, householdId: hh.id, securityId: kept.id, statementDate: '2026-11-30', quantity: '50' });
+
+  const before = await rebuildForwardProjectionsForHousehold(hh.id, new Date('2026-10-15'));
+  assert.equal(before.rebuilt, 2, 'still held as of the September statement');
+
+  const after = await rebuildForwardProjectionsForHousehold(hh.id, new Date('2026-12-28'));
+  assert.deepEqual(after, { rebuilt: 1, deleted: 1 });
+  const rows = await models.PortfolioForwardProjection.findAll({ where: { householdId: hh.id } });
+  assert.deepEqual(rows.map((r) => r.securityId), [kept.id]);
+
+  // Another account still holding it counts only its own units.
+  await makeHolding({ accountId: other.id, householdId: hh.id, securityId: sold.id, statementDate: '2026-10-31', quantity: '10' });
+  await rebuildForwardProjectionsForHousehold(hh.id, new Date('2026-12-28'));
+  const vdy = await models.PortfolioForwardProjection.findOne({ where: { householdId: hh.id, securityId: sold.id } });
+  assert.equal(Number(vdy!.qtyBasis), 10);
+});

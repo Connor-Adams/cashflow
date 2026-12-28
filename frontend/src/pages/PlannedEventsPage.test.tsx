@@ -1,6 +1,7 @@
 import React from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { ToastProvider } from '@/components/ui/toast'
 import { PlannedEventsPage } from './PlannedEventsPage'
@@ -97,6 +98,22 @@ describe('PlannedEventsPage', () => {
     const row = cell.closest('tr')
     expect(row).not.toBeNull()
     expect(row).toHaveClass('ring-2')
+  })
+
+  it('marks only the listed date when a recurring event is set to posted', async () => {
+    const fetchMock = vi.fn(() => Promise.resolve(new Response('{}', { status: 200 })))
+    vi.stubGlobal('fetch', fetchMock)
+    renderPage()
+    await userEvent.click(await screen.findByRole('button', { name: /edit/i }))
+    await userEvent.selectOptions(document.getElementById('planned-event-edit-1-status')!, 'posted')
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+    vi.unstubAllGlobals()
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      status: 'posted',
+      occurrenceDate: '2026-07-01',
+    })
   })
 
   it('is a no-op for an unknown ?focus id (no error, no highlight)', async () => {

@@ -17,39 +17,18 @@ import {
   MIN_ANNUAL_RETURN_RATE,
   MAX_ANNUAL_RETURN_RATE,
 } from './opportunityCost';
-import { comparePayoff, type PayoffDebtInput } from '../debt/payoffPlan';
+import { interestAvoidedByLumpSum, type PayoffDebtInput } from '../debt/payoffPlan';
+import type {
+  Surplus,
+  SurplusPayoffVsInvest,
+  SurplusRecommendation,
+  SurplusTopGoal,
+} from '@cashflow/shared';
 
 /** Default assumed annual return when no `assumedAnnualReturnRate` is set. */
 export const DEFAULT_ASSUMED_ANNUAL_RETURN_RATE = 0.05;
 /** Default invest horizon for the payoff-vs-invest comparison, in years. */
 export const DEFAULT_SURPLUS_HORIZON_YEARS = 10;
-
-export type SurplusTopGoal = {
-  id: number;
-  name: string;
-  currency: string;
-};
-
-export type SurplusRecommendation = 'payoff' | 'invest' | 'tie';
-
-export type SurplusPayoffVsInvest = {
-  /** Interest avoided by throwing the surplus at debt (from comparePayoff). */
-  interestSaved: number;
-  /** Growth from investing the surplus one-time over the horizon. */
-  investGain: number;
-  assumedAnnualReturnRate: number;
-  horizonYears: number;
-  recommendation: SurplusRecommendation;
-};
-
-export type Surplus = {
-  /** max(0, safeToSpend.value). */
-  amount: number;
-  /** The buffer already deducted from safe-to-spend (breakdown.minimumBuffer). */
-  buffer: number;
-  topGoal: SurplusTopGoal | null;
-  payoffVsInvest: SurplusPayoffVsInvest | null;
-};
 
 export type ComposeSurplusInput = {
   /** Final safe-to-spend number (already net of the buffer). May be negative. */
@@ -83,30 +62,38 @@ export function composeSurplus(input: ComposeSurplusInput): Surplus {
   const buffer = round2(input.buffer);
 
   let payoffVsInvest: SurplusPayoffVsInvest | null = null;
+  // A rate of 0 is what a debt without a rate on file reports, so it says
+  // nothing about what paying it off would save. Leave those out.
+  const debts = input.debts.filter((d) => d.apr > 0 && d.balance > 0);
   // Only meaningful when there's actually surplus to deploy AND debt to weigh
   // it against. No surplus → nothing to compare; no debt → no payoff side.
-  if (amount > 0 && input.debts.length > 0) {
+  if (amount > 0 && debts.length > 0) {
+    // Surplus beyond what is owed can be invested either way, so compare only
+    // the part that could go to debt.
+    const deployed = round2(Math.min(amount, debts.reduce((sum, d) => sum + d.balance, 0)));
     const rate = clampRate(input.assumedAnnualReturnRate);
     const horizonYears = input.horizonYears;
 
-    // Interest avoided by throwing the surplus at the debts, straight from
-    // the existing payoff engine: comparePayoff(debts, surplus).interestSaved.
-    const interestSaved = comparePayoff(input.debts, amount).interestSaved;
-
-    const investGain = computeOpportunityCost({
-      mode: 'one-time',
-      amount,
-      horizonYears,
-      annualReturnRate: rate,
-    }).gain;
+    const interestSaved = round2(
+      interestAvoidedByLumpSum(debts, deployed, Math.round(horizonYears * 12)),
+    );
+    const investGain = round2(
+      computeOpportunityCost({
+        mode: 'one-time',
+        amount: deployed,
+        horizonYears,
+        annualReturnRate: rate,
+      }).gain,
+    );
 
     let recommendation: SurplusRecommendation = 'tie';
     if (interestSaved > investGain) recommendation = 'payoff';
     else if (investGain > interestSaved) recommendation = 'invest';
 
     payoffVsInvest = {
-      interestSaved: round2(interestSaved),
-      investGain: round2(investGain),
+      amount: deployed,
+      interestSaved,
+      investGain,
       assumedAnnualReturnRate: rate,
       horizonYears,
       recommendation,

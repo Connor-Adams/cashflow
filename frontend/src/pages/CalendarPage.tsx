@@ -40,6 +40,7 @@ import { PlannedEventFormFields } from '@/components/planned-events/PlannedEvent
 import {
   buildInput,
   emptyForm,
+  forOccurrence,
   type FormState,
 } from '@/components/planned-events/plannedEventForm'
 import {
@@ -201,7 +202,7 @@ export function CalendarPage() {
   const [createForm, setCreateForm] = useState<FormState>(emptyForm())
   const [createSaving, setCreateSaving] = useState(false)
 
-  const [editingId, setEditingId] = useState<number | null>(null)
+  const [editing, setEditing] = useState<CalendarEvent | null>(null)
   const [editForm, setEditForm] = useState<FormState>(emptyForm())
   const [editSaving, setEditSaving] = useState(false)
 
@@ -317,7 +318,7 @@ export function CalendarPage() {
   }
 
   function openEdit(event: CalendarEvent) {
-    setEditingId(event.id)
+    setEditing(event)
     setEditForm({
       type: event.type,
       name: event.name,
@@ -332,14 +333,14 @@ export function CalendarPage() {
   }
 
   function cancelEdit() {
-    setEditingId(null)
+    setEditing(null)
     setEditForm(emptyForm())
     setEditSaving(false)
   }
 
   async function saveEdit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    if (editingId == null) return
+    if (editing == null) return
     const input = buildInput(editForm)
     if (!input) {
       showToast({
@@ -353,7 +354,7 @@ export function CalendarPage() {
     const { source: _ignored, ...patch } = input
     setEditSaving(true)
     try {
-      await putPlannedEvent(editingId, patch)
+      await putPlannedEvent(editing.id, forOccurrence(patch, editing, editing.eventDate))
       showToast({ title: 'Event updated', variant: 'success' })
       cancelEdit()
       setDayDialogIso(null)
@@ -622,7 +623,7 @@ export function CalendarPage() {
       ) : null}
 
       {/* Edit dialog */}
-      {editingId != null ? (
+      {editing != null ? (
         <Dialog
           open
           onClose={cancelEdit}
@@ -633,7 +634,7 @@ export function CalendarPage() {
               form={editForm}
               setForm={setEditForm}
               accountOptions={accounts.filter((a) => a.closedAt == null)}
-              idPrefix={`calendar-edit-${editingId}`}
+              idPrefix={`calendar-edit-${editing.id}`}
               showStatus
             />
             <p className="mt-3 text-xs leading-6 text-muted-foreground">

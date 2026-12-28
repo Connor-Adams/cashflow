@@ -66,6 +66,10 @@ export const PLANNED_EVENT_SOURCES: readonly PlannedEventSource[] = [
  * been confirmed against a real transaction (see `linkedTransactionId`).
  * `skipped` and `ignored` distinguish a one-time skip (still counts in
  * historical context) from a hard dismiss.
+ *
+ * On a recurring row, `posted` and `skipped` describe one date. Marking a date
+ * moves it to a row of its own and leaves the series `planned`, so a recurring
+ * row should never hold either status. See PUT in routes/plannedEvents.ts.
  */
 export type PlannedEventStatus =
   | 'planned'
