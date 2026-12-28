@@ -52,6 +52,7 @@ export const RATES_2025: RateTable = {
     yampe: D('81200'),
     basicExemption: D('3500'),
     employeeRate: D('0.0595'),
+    baseRate: D('0.0495'),
     cpp2Rate: D('0.04'),
   },
   ei: {

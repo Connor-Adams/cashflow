@@ -61,15 +61,19 @@ export const RATES_2026: RateTable = {
   dtcFederalNonEligible: D('0.090301'),
   dtcOntarioEligible: D('0.10'),
   dtcOntarioNonEligible: D('0.029863'),
-  // CPP 2026: projected — confirm via Service Canada announcement
+  // CPP 2026 — CRA MP/RRSP/YMPE limits page (YMPE, YAMPE). The last year at the
+  // 4.95% base rate; it drops to 4.75% on 2027-01-01.
+  // https://www.canada.ca/en/revenue-agency/services/tax/registered-plans-administrators/pspa/mp-rrsp-dpsp-tfsa-limits-ympe.html
   cpp: {
     ympe: D('74600'),
     yampe: D('85000'),
     basicExemption: D('3500'),
     employeeRate: D('0.0595'),
+    baseRate: D('0.0495'),
     cpp2Rate: D('0.04'),
   },
-  // EI 2026: projected — confirm via Employment and Social Development Canada announcement
+  // EI 2026 — CRA EI premium rates and maximums
+  // https://www.canada.ca/en/revenue-agency/services/tax/businesses/topics/payroll/payroll-deductions-contributions/employment-insurance-ei/ei-premium-rates-maximums.html
   ei: {
     maxInsurable: D('68900'),
     employeeRate: D('0.0163'),
@@ -105,7 +109,7 @@ export const RATES_2026: RateTable = {
   // Medical threshold cap: 2025 cap (2837) × 1.027 = 2913.59 → round to 2914
   medicalThresholdPercent: D('0.03'),
   medicalThresholdCap: D('2890'),
-  // 2026 projected RRSP limit: $33,367 (2025 $32,490 × 1.027 ≈ 33,367). Verify when CRA announces.
+  // CRA MP/RRSP/DPSP/TFSA limits and YMPE page (see the cpp block for the URL)
   rrspAnnualLimit: D('33810'),
   fhsaLifetimeLimit: D('40000'),
   // Disability amounts. Federal: CRA "Indexation adjustment for personal income

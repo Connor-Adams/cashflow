@@ -2,7 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { D, type Decimal } from '../util/decimal';
 import { ratesFor } from './brackets';
-import { computeCppEmployeeParts, computeEiEmployee, computeCppSelfEmployedParts } from './cpp-ei';
+import {
+  computeCppEmployeeParts,
+  computeEiEmployee,
+  computeCppSelfEmployedParts,
+  enhancedCppDeduction,
+} from './cpp-ei';
 import type { RateTable } from './types';
 
 function cppEmployeeTotal(income: Decimal, r: RateTable): Decimal {
@@ -27,6 +32,26 @@ test('CPP employee at YMPE+ caps base contribution + adds CPP2 up to YAMPE', () 
   const cpp2 = D('73200').minus('68500').times('0.04');
   const expected = base.plus(cpp2);
   assert.equal(cppEmployeeTotal(D('80000'), r).toFixed(2), expected.toFixed(2));
+});
+
+// CRA T4032-ON, effective 2027-01-01: maximum employee contributions of 3,477.00
+// base, 732.00 first additional and 428.00 CPP2. The base rate drops from 4.95% to
+// 4.75% that day while the first additional rate stays at 1%, so the split has to
+// come from the year's own table. 2026 is 4.95% and 1% of 71,100, plus 416.00 CPP2.
+// https://www.canada.ca/en/revenue-agency/services/forms-publications/payroll/t4032-payroll-deductions-tables/t4032on-jan/t4032on-january-general-information.html
+test('CPP at maximum earnings splits into the published base and enhanced maximums', () => {
+  const maximums: Array<[number, string, string]> = [
+    // year, base maximum, first additional maximum + CPP2 maximum
+    [2026, '3519.45', '1127.00'], // 711.00 + 416.00
+    [2027, '3477.00', '1160.00'], // 732.00 + 428.00
+  ];
+  for (const [year, base, enhanced] of maximums) {
+    const r = ratesFor(year);
+    const { firstTier, cpp2 } = computeCppEmployeeParts(D('90000'), r);
+    const deducted = enhancedCppDeduction(firstTier, cpp2, r);
+    assert.equal(deducted.toFixed(2), enhanced, `${year} enhanced (L22215)`);
+    assert.equal(firstTier.plus(cpp2).minus(deducted).toFixed(2), base, `${year} base (L30800)`);
+  }
 });
 
 test('EI employee at $30k: 30000 * 0.0166', () => {

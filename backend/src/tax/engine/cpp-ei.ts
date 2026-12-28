@@ -2,13 +2,6 @@ import { D, Decimal, maxZero } from '../util/decimal';
 import type { RateTable } from './types';
 
 /**
- * The base CPP rate (employee share), unchanged since 2003. Everything above it in
- * `cpp.employeeRate` is the "first additional" contribution phased in from 2019 —
- * part of enhanced CPP, which is deducted on L22215 rather than credited on L30800.
- */
-const CPP_BASE_RATE = D('0.0495');
-
-/**
  * Employee CPP split the way the T4 reports it: `firstTier` is box 16 (base plus
  * first additional, up to the YMPE), `cpp2` is box 16A (second additional, YMPE to
  * YAMPE).
@@ -34,7 +27,7 @@ export function computeCppEmployeeParts(
  * CPP, the only part that earns the L30800 credit.
  */
 export function enhancedCppDeduction(firstTier: Decimal, cpp2: Decimal, r: RateTable): Decimal {
-  const firstAdditionalRate = maxZero(r.cpp.employeeRate.minus(CPP_BASE_RATE));
+  const firstAdditionalRate = maxZero(r.cpp.employeeRate.minus(r.cpp.baseRate));
   const firstAdditional = r.cpp.employeeRate.greaterThan(0)
     ? firstTier.times(firstAdditionalRate).dividedBy(r.cpp.employeeRate)
     : D('0');

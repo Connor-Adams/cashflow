@@ -111,15 +111,11 @@ test('a projected rate table in the window is named, not silently trusted', asyn
 });
 
 test('a window of published tables warns about nothing', async () => {
-  // 2025 reads 2024, 2023 — and 2024 IS projected, so pick the one window that is
-  // entirely published: there is none in the encoded set, because 2027 is a
-  // projection and 2024 was encoded from recall. So this asserts the shape instead:
-  // every warning names a year whose table really is marked projected.
+  // 2027 reads 2027, 2026 and 2025, all published. An earlier window reaches back
+  // to 2024, which was encoded from recall and stays marked projected.
   await draw('2027-01-15', '20000');
   const outlook = await build(2027, '2027-06-30T00:00:00Z');
-  for (const w of outlook.provenanceWarnings) {
-    assert.match(w, /(2027|2024) rate table is a projection|No rate table is encoded/);
-  }
+  assert.deepEqual(outlook.provenanceWarnings, []);
 });
 
 test('the threshold test uses the projected full year, not the year to date', async () => {
