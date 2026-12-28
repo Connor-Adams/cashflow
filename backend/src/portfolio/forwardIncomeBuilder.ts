@@ -7,6 +7,7 @@ import { PortfolioForwardProjection } from '../models/PortfolioForwardProjection
 import { SecurityDividend } from '../models/SecurityDividend';
 import { Security } from '../models/Security';
 import { computeForwardProjection, type PaymentEvent } from './forwardIncome';
+import { latestActivePositions } from './latestHoldings';
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -28,24 +29,17 @@ async function latestHoldingsByHousehold(householdId: number, asOf: Date): Promi
       accountId: { [Op.in]: acctIds },
       statementDate: { [Op.lte]: asOf.toISOString().slice(0, 10) },
     },
-    // id DESC tiebreaker so same-date duplicate snapshots (corrected
-    // re-imports) resolve deterministically to the newest row — matching
-    // portfolioMarketValueAt / latestActivePositions (PR #604/#607). Without
-    // it, statementDate-DESC ties are arbitrary on Postgres and the quantity
-    // is nondeterministic.
+    // The order latestActivePositions requires: id DESC breaks same-date ties
+    // (corrected re-imports) in favour of the newest row. Without it they are
+    // arbitrary on Postgres and the quantity is nondeterministic.
     order: [
       ['statementDate', 'DESC'],
       ['id', 'DESC'],
     ],
   });
-  const latestByPair = new Map<string, HoldingSnapshot>();
-  for (const s of snapshots) {
-    const key = `${s.accountId}:${s.securityId}`;
-    if (!latestByPair.has(key)) latestByPair.set(key, s);
-  }
 
   const bySecurity = new Map<number, { qty: number; currency: string }>();
-  for (const s of latestByPair.values()) {
+  for (const s of latestActivePositions(snapshots)) {
     const qty = Number(s.quantity);
     if (qty === 0) continue;
     const existing = bySecurity.get(s.securityId);
