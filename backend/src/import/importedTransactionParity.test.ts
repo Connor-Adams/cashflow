@@ -14,6 +14,7 @@ import crypto from 'crypto';
 import {
   sequelize,
   Account,
+  Category,
   Household,
   HouseholdMember,
   Transaction,
@@ -205,6 +206,31 @@ for (const importer of ['csv', 'statement'] as const) {
     assert.equal(purchase.linkedTransactionId, null, 'no reverse pointer onto the purchase');
     assert.equal(purchase.transferLinkedAt, false);
     assert.equal(purchase.txnType, 'purchase', 'purchase not re-typed transfer');
+  });
+}
+
+for (const importer of ['csv', 'statement'] as const) {
+  // Merchant memory reads final_category off reviewed rows, and an old row can hold
+  // a display path. Budgets join on the exact name, so the new row must get the leaf.
+  test(`${importer} import: memory holding a "Parent / Child" path stores the leaf`, async () => {
+    const ctx = await seed();
+    const home = await Category.create({ householdId: ctx.householdId, parentId: null, name: 'Household' } as never);
+    const rent = await Category.create({ householdId: ctx.householdId, parentId: home.id, name: 'Rent' } as never);
+    const priors = [1, 2, 3, 4].map((d) => ({ date: `2026-04-0${d}`, merchantRaw: 'ZZQ LANDLORD', amount: -100 * d }));
+    await importRows(importer, ctx, ctx.chequingId, 'prior', priors);
+    await Transaction.update(
+      { finalCategory: 'Household / Rent', reviewFlag: false, reviewedAt: new Date() },
+      { where: {} },
+    );
+
+    await importRows(importer, ctx, ctx.chequingId, 'next', [{ date: '2026-05-20', merchantRaw: 'ZZQ LANDLORD', amount: -900 }]);
+
+    const row = byMerchant(await snapshot(), 'ZZQ LANDLORD', -900);
+    assert.equal(row.autoSource, 'memory');
+    assert.equal(row.autoCategory, 'Rent');
+    assert.equal(row.finalCategory, 'Rent');
+    assert.equal(row.autoCategoryId, rent.id);
+    assert.equal(row.finalCategoryId, rent.id);
   });
 }
 

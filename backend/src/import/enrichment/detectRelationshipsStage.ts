@@ -60,8 +60,8 @@ export interface DetectRelationshipsInput {
   merchantCanonical?: string | null;
   /**
    * Id of the transaction being enriched, when it already exists (the backfill
-   * re-enriches persisted rows). Its own partner is not "taken" from its point
-   * of view. Null for a row being imported.
+   * re-enriches persisted rows). Its own partner, or the purchase it already
+   * refunds, is not "taken" from its point of view. Null for a row being imported.
    */
   selfId?: number | null;
 }
@@ -140,7 +140,9 @@ function findRefundOriginal(input: DetectRelationshipsInput): RelationshipCandid
     .filter((c) => c.merchantClean === input.merchantClean)
     .filter((c) => Math.abs(c.amount) >= Math.abs(input.amount))
     .filter((c) => daysBetween(input.date, c.date) <= input.refundWindowDays)
-    .filter((c) => c.alreadyLinkedByRefundId == null)
+    // The backfill re-enriches a refund that is already linked: its own link must
+    // not make its purchase look taken, or every other run would drop the link.
+    .filter((c) => c.alreadyLinkedByRefundId == null || c.alreadyLinkedByRefundId === input.selfId)
     .sort((a, b) => daysBetween(input.date, a.date) - daysBetween(input.date, b.date));
   return matches[0] ?? null;
 }

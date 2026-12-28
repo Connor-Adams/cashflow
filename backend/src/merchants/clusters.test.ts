@@ -1,6 +1,6 @@
 /**
  * Unit tests for the merchant-cluster service (issue #793),
- * `backend/src/merchants/clusters.ts::listMerchantClusters`.
+ * `backend/src/merchants/clusters.ts`.
  *
  * Runs against the per-process SQLite unit DB (no Postgres). The raw SQL in
  * the service is written to run on both dialects; these tests lock the
@@ -20,12 +20,16 @@ let viewer: { householdId: number; userId: number };
 const VIEWER_ID = 1;
 const OTHER_MEMBER_ID = 2;
 let accountId: number;
+let userId: number;
 let seq = 0;
 
 before(async () => {
   models = await import('../models');
   ({ listMerchantClusters } = await import('./clusters'));
   await models.sequelize.sync({ force: true });
+  userId = (await models.User.create({
+    email: 'clusters@example.com', displayName: 'Clusters', passwordHash: 'x', passwordSalt: 'x', passwordParams: '{}',
+  } as never)).id;
 });
 
 beforeEach(async () => {
@@ -200,4 +204,94 @@ test('returns at most three sample descriptions', async () => {
   assert.equal(clusters.length, 1);
   assert.ok(clusters[0].sampleDescriptions.length <= 3);
   assert.ok(clusters[0].sampleDescriptions.length >= 1);
+});
+
+// ── Bulk actions must outlive the jobs that recompute a row ────────────────
+
+async function nightlyBackfill(): Promise<void> {
+  const { runBackfill } = await import('../import/runEnrichmentBackfill');
+  await runBackfill({
+    dryRun: false, noReviewFlag: false, reviewOnly: true, verbose: false, accountId: null, householdId,
+    limit: null, batchSize: 100, dateFrom: null, dateTo: null,
+  });
+}
+
+/** Rows as an import leaves them: a guessed category, still waiting for review. */
+async function importedRows(clean: string, count: number): Promise<void> {
+  for (let i = 1; i <= count; i += 1) await tx({ amount: -10 * i, clean, category: 'Shopping' });
+  await models.Transaction.update(
+    { autoCategory: 'Shopping', autoSource: 'ai', reviewFlag: true },
+    { where: { merchantClean: clean } },
+  );
+}
+
+async function recategorize(merchantClean: string, category: string, createRule = false) {
+  const { bulkRecategorize } = await import('./clusters');
+  return bulkRecategorize({ householdId, createdByUserId: userId, merchantClean, category, createRule });
+}
+
+const rowsOf = (merchantClean: string) => models.Transaction.findAll({ where: { merchantClean }, order: [['id', 'ASC']] });
+
+test('bulk recategorize survives a later edit, a review and the nightly backfill', async () => {
+  await importedRows('ZZQ SAAS', 2);
+  const chosen = await models.Category.create({ householdId, parentId: null, name: 'Business Software' } as never);
+
+  const result = await recategorize('ZZQ SAAS', 'Business Software');
+  assert.deepEqual(result, { ok: true, recategorized: 2, ruleCreated: false, ruleId: null });
+
+  const { recomputeTransactionAmounts } = await import('../import/calculateShares');
+  const [edited] = await rowsOf('ZZQ SAAS');
+  // What PATCH and bulk-patch do after any edit, "mark reviewed" included.
+  edited.set('notes', 'unrelated edit');
+  recomputeTransactionAmounts(edited);
+  await edited.save();
+  await nightlyBackfill();
+
+  for (const row of await rowsOf('ZZQ SAAS')) {
+    assert.equal(row.categoryOverride, 'Business Software');
+    assert.equal(row.categoryOverrideId, chosen.id);
+    assert.equal(row.finalCategory, 'Business Software');
+    assert.equal(row.finalCategoryId, chosen.id);
+  }
+});
+
+test('bulk recategorize to a nested category stores the leaf name and id, on the rows and the rule', async () => {
+  await importedRows('ZZQ RIDES', 1);
+  const parent = await models.Category.create({ householdId, parentId: null, name: 'Transportation' } as never);
+  const leaf = await models.Category.create({ householdId, parentId: parent.id, name: 'Miami Uber' } as never);
+
+  const result = await recategorize('ZZQ RIDES', 'Transportation / Miami Uber', true);
+
+  assert.ok(result.ok && result.ruleId != null);
+  const [row] = await rowsOf('ZZQ RIDES');
+  assert.deepEqual(
+    [row.categoryOverride, row.categoryOverrideId, row.finalCategory, row.finalCategoryId],
+    ['Miami Uber', leaf.id, 'Miami Uber', leaf.id],
+  );
+  const rule = await models.Rule.findByPk(result.ruleId);
+  assert.equal(rule!.category, 'Miami Uber');
+  assert.equal(rule!.categoryId, leaf.id);
+});
+
+test('bulk recategorize records who made the change', async () => {
+  await importedRows('ZZQ AUDIT', 1);
+  await models.Category.create({ householdId, parentId: null, name: 'Dining' } as never);
+  await recategorize('ZZQ AUDIT', 'Dining');
+
+  const [row] = await rowsOf('ZZQ AUDIT');
+  const [revision] = await models.TransactionRevision.findAll({ where: { transactionId: row.id }, order: [['id', 'DESC']] });
+  assert.equal(revision.source, 'bulk_patch');
+  assert.equal(revision.changedByUserId, userId);
+});
+
+test('a merged merchant name survives the nightly backfill', async () => {
+  await importedRows('ZZQ CAFE 12', 1);
+  const { mergeMerchants } = await import('./clusters');
+  await mergeMerchants({
+    householdId, survivorMerchantClean: 'ZZQ CAFE 12', mergeMerchantCleans: [], canonicalName: 'Corner Cafe',
+  });
+
+  await nightlyBackfill();
+
+  assert.equal((await rowsOf('ZZQ CAFE 12'))[0].merchantCanonical, 'Corner Cafe');
 });

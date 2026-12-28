@@ -34,6 +34,16 @@ test('refund-link: same merchant + opposite sign + within 60 days links to origi
   assert.equal(link!.confidence, 'high');
 });
 
+test('refund-link: a purchase this same refund already links to is not "taken"', () => {
+  const run = (alreadyLinkedByRefundId: number) => runDetectRelationshipsStage({
+    txnType: 'refund', merchantClean: 'AMAZON', amount: 25, date: '2026-05-10', accountId: 1, householdAccountIds: [1],
+    refundWindowDays: 60, transferWindowDays: 2, sourceReference: null, selfId: 7,
+    candidates: [candidate({ id: 100, amount: -25, date: '2026-05-01', merchantClean: 'AMAZON', alreadyLinkedByRefundId })],
+  });
+  assert.equal(run(7)[0]?.fields.linkedTransactionId, 100, 're-enriching refund 7 finds its own purchase');
+  assert.deepEqual(run(8), [], 'a purchase another refund holds stays taken');
+});
+
 test('refund-link: no signal when no matching original within window', () => {
   const signals = runDetectRelationshipsStage({
     txnType: 'refund',

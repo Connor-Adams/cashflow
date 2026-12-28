@@ -11,6 +11,7 @@ import {
   Account,
   Receipt,
   ExternalOrderTender,
+  Category,
 } from '../models';
 import { mergeDuplicateAmazonOrders } from './mergeDuplicateOrders';
 
@@ -328,7 +329,7 @@ test('the survivor keeps its own rawPayload.gmailMessageId when it already has o
 
 // ─── FIX 5: colliding item overrides survive the merge ──────────────────────
 //
-// An item dedupe collision (title|totalPrice|quantity) destroys the loser
+// An item dedupe collision (same product on both orders) destroys the loser
 // item outright. categoryOverride/categoryOverrideId/businessUseOverride/
 // businessUsePercent are hand-entered values the survivor's twin may lack --
 // losing them to a nightly cron is real data loss.
@@ -501,4 +502,108 @@ test('a soft-deleted order is excluded from ExternalOrder.count and ExternalOrde
 
   const count = await ExternalOrder.count({ where: { householdId, id: email.id } });
   assert.equal(count, 0, 'count() must exclude the soft-deleted loser');
+});
+
+// ─── One product, two titles ─────────────────────────────────────────────────
+//
+// The receipt email cuts long titles short, so the CSV's item and the email's
+// item for one product differ in title. Storing both doubled the order's items.
+
+const FULL_TITLE = 'Anker USB C Charger 735 (Nano II 65W), PPS 3-Port Fast Compact Foldable Charger';
+const CUT_TITLE = 'Anker USB C Charger 735 (Nano II 65W), PPS...';
+
+type SeedItem = { title: string; totalPrice: string | null; quantity?: number } & Record<string, unknown>;
+
+/** Two orders for one vendor order id (the first is older, so it survives), merged. */
+async function mergeItems(householdId: number, survivorItems: SeedItem[], loserItems: SeedItem[]) {
+  await Household.findOrCreate({ where: { id: householdId }, defaults: { id: householdId, name: `HH-${householdId}` } as never });
+  const vendorOrderId = `701-0000000-${householdId}`;
+  const ids: number[] = [];
+  for (const [i, items] of [survivorItems, loserItems].entries()) {
+    const order = await ExternalOrder.create({
+      householdId, vendor: 'amazon', vendorOrderId, dedupeKey: `t-${householdId}-${i}`,
+      orderDate: '2025-08-27', total: '113.00', currency: 'CAD', source: i === 0 ? 'amazon_report' : 'gmail-scan:ai',
+    } as never);
+    ids.push(order.id);
+    // As the importers write them: bulkCreate skips the hook that fills category ids.
+    await ExternalOrderItem.bulkCreate(
+      items.map((item) => ({ externalOrderId: order.id, quantity: 1, unitPrice: null, ...item })) as never,
+    );
+  }
+  const { merged } = await mergeDuplicateAmazonOrders({ householdId });
+  assert.equal(merged, 1);
+  return ExternalOrderItem.findAll({ where: { externalOrderId: ids[0] }, order: [['id', 'ASC']] });
+}
+
+test('a truncated email title is the same product as the full CSV title', async () => {
+  const items = await mergeItems(
+    30,
+    [{ title: FULL_TITLE, totalPrice: '100.00' }],
+    [{ title: CUT_TITLE, totalPrice: '100.00', inferredCategory: 'Electronics', categoryOverride: 'Office', businessUseOverride: '50' }],
+  );
+  assert.deepEqual(items.map((i) => i.title), [FULL_TITLE]);
+  assert.equal(items[0].categoryOverride, 'Office', 'the user\'s choice on the email item is kept');
+  assert.equal(Number(items[0].businessUseOverride), 50);
+  assert.equal(items[0].inferredCategory, 'Electronics', 'as is the category only the email item had');
+});
+
+test('the full title wins when the older order carries the truncated one', async () => {
+  const items = await mergeItems(31, [{ title: CUT_TITLE, totalPrice: '100.00' }], [{ title: FULL_TITLE, totalPrice: '100.00' }]);
+  assert.deepEqual(items.map((i) => i.title), [FULL_TITLE]);
+});
+
+test('titles that differ only in punctuation are the same product', async () => {
+  const items = await mergeItems(
+    41,
+    [{ title: FULL_TITLE, totalPrice: '100.00' }],
+    [{ title: FULL_TITLE.replace(/[(),]/g, ''), totalPrice: '100.00' }],
+  );
+  assert.deepEqual(items.map((i) => i.title), [FULL_TITLE]);
+});
+
+test('an item without a price is the same product as its priced copy', async () => {
+  // The bookmarklet does not always find an item's price on the order page.
+  const unpriced = { title: 'Widget', totalPrice: null };
+  const priced = { title: 'Widget', totalPrice: '10.00' };
+  for (const [householdId, a, b] of [[42, unpriced, priced], [43, priced, unpriced]] as const) {
+    const items = await mergeItems(householdId, [a], [b]);
+    assert.deepEqual(items.map((i) => Number(i.totalPrice)), [10]);
+  }
+});
+
+test('items that only might be the same product are both kept', async () => {
+  const kept = async (householdId: number, a: SeedItem[], b: SeedItem[]) =>
+    (await mergeItems(householdId, a, b)).length;
+  const full = { title: FULL_TITLE, totalPrice: '100.00' };
+  const cut = { title: CUT_TITLE, totalPrice: '100.00' };
+
+  assert.equal(await kept(32, [full], [{ ...cut, totalPrice: '90.00' }]), 2, 'different price');
+  assert.equal(await kept(33, [full], [{ ...cut, quantity: 2 }]), 2, 'different quantity');
+  assert.equal(await kept(34, [{ ...full, totalPrice: null }], [{ ...cut, totalPrice: null }]), 2, 'no price to compare');
+  assert.equal(await kept(35, [full], [{ title: 'Anker', totalPrice: '100.00' }]), 2, 'too short to identify a product');
+  assert.equal(
+    await kept(36, [{ title: 'Running Shoes for Men, Size 10', totalPrice: '100.00' }], [{ title: 'Running Shoes for Men, Size 1', totalPrice: '100.00' }]),
+    2, 'a cut inside a number is another number',
+  );
+  const variants = ['Black', 'White'].map((colour) => ({ title: `${FULL_TITLE}, ${colour}`, totalPrice: '100.00' }));
+  assert.equal(await kept(37, variants, [cut]), 3, 'two variants fit the truncated title');
+});
+
+test('two lines of one product on an order stay two lines', async () => {
+  const line = { title: 'Widget', totalPrice: '10.00' };
+  assert.equal((await mergeItems(38, [line], [line, line])).length, 2);
+  assert.equal((await mergeItems(39, [line, line], [line, line])).length, 2);
+});
+
+test('a missing override id is not filled in from the other item\'s different category', async () => {
+  await Household.create({ id: 40, name: 'HH-40' } as never);
+  const office = await Category.create({ householdId: 40, parentId: null, name: 'Office' } as never);
+  const items = await mergeItems(
+    40,
+    [{ title: 'Widget', totalPrice: '10.00', categoryOverride: 'Groceries' }],
+    [{ title: 'Widget', totalPrice: '10.00', categoryOverride: 'Office', categoryOverrideId: office.id }],
+  );
+  assert.equal(items.length, 1);
+  assert.equal(items[0].categoryOverride, 'Groceries');
+  assert.equal(items[0].categoryOverrideId, null);
 });

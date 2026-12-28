@@ -6,7 +6,7 @@
  * grouping query that powers rule proposals
  * (`backend/src/ai/ruleProposals.ts`). There is NO new table and NO new
  * primitive: clusters are a read-side projection of the Transaction
- * primitive, and the bulk mutations here recategorize (`final_category`) or
+ * primitive, and the bulk mutations here recategorize (`category_override`) or
  * reassign the canonical (`merchant_canonical`) of existing Transaction rows
  * plus optionally create an existing Rule row.
  *
@@ -25,6 +25,9 @@
 import { Op, QueryTypes } from 'sequelize';
 import { sequelize, Transaction, Rule } from '../models';
 import { merchantPatternFor } from '../ai/ruleProposals';
+import { recomputeTransactionAmounts } from '../import/calculateShares';
+import { resolveCategoryMirror } from '../util/ensureCategory';
+import { withRevisionContext } from '../util/transactionRevisions';
 
 export type CategorySpreadEntry = {
   category: string | null;
@@ -234,12 +237,16 @@ export type BulkRecategorizeResult =
   | { ok: false; reason: 'no_match' | 'rule_exists'; ruleId?: number };
 
 /**
- * Set `final_category` on every transaction in the cluster for the household.
- * Optionally create a substring Rule from the cluster pattern (idempotent —
- * returns `rule_exists` if a rule with the same pattern already exists).
+ * Record the category as the user's own choice on every transaction in the
+ * cluster for the household. Optionally create a substring Rule from the cluster
+ * pattern (idempotent — returns `rule_exists` if a rule with the same pattern
+ * already exists).
  *
- * Rows are loaded and saved individually so the Transaction `beforeSave`
- * category-reconciliation hook fires (keeps `final_category_id` in sync).
+ * This is the write a manual edit makes: the override plus the recompute, saved
+ * row by row so the model hooks run (category ids, revision history). Writing
+ * `final_category` alone looked right but did not last. It is derived from
+ * override-else-auto, so the next edit, "mark reviewed" or nightly backfill put
+ * the old category back.
  */
 export async function bulkRecategorize(
   args: BulkRecategorizeArgs,
@@ -258,10 +265,14 @@ export async function bulkRecategorize(
   }
 
   let ruleId: number | null = null;
-  await sequelize.transaction(async (t) => {
+  const applyChoice = () => sequelize.transaction(async (t) => {
+    // The leaf name and its id: a "Parent / Child" path would match no budget.
+    const category = await resolveCategoryMirror(args.householdId, args.category, { transaction: t });
     const rows = await Transaction.findAll({ where: scope, transaction: t });
     for (const row of rows) {
-      row.set('finalCategory', args.category);
+      row.set({ categoryOverride: category.name, categoryOverrideId: category.id });
+      recomputeTransactionAmounts(row);
+      row.set('finalCategoryId', category.id);
       await row.save({ transaction: t });
     }
     if (args.createRule) {
@@ -272,7 +283,7 @@ export async function bulkRecategorize(
           createdByUserId: args.createdByUserId,
           matchKind: 'substring',
           priority: 0,
-          category: args.category,
+          category: category.name,
           isBusiness: false,
           splitType: 'me',
           pctMe: null,
@@ -285,6 +296,7 @@ export async function bulkRecategorize(
       ruleId = rule.id;
     }
   });
+  await withRevisionContext({ changedByUserId: args.createdByUserId, source: 'bulk_patch' }, applyChoice);
 
   return { ok: true, recategorized: matchCount, ruleCreated: args.createRule, ruleId };
 }

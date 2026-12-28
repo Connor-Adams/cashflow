@@ -239,3 +239,77 @@ test('captureOrders restores a soft-deleted order instead of colliding with the 
   assert.ok(restored, 'the row must be visible again under a normal query');
   assert.equal(await models.ExternalOrder.count({ where: { householdId: household.id } }), 1);
 });
+
+// ── Capturing an order the user has already worked on ──────────────────────
+
+type Capture = Parameters<typeof vendorCapture.captureOrders>[0]['orders'][number];
+
+/** Captures one order, and returns a function that captures it again with changes. */
+async function capturedOrder(vendorOrderId: string, items: Capture['items']) {
+  const { user, household } = await makeHouseholdAndUser();
+  const order: Capture = { vendorOrderId, orderDate: '2026-05-10', total: 100, currency: 'CAD', paymentLast4: null, items };
+  const recapture = (changes: Partial<Capture> = {}) =>
+    vendorCapture.captureOrders({
+      householdId: household.id, userId: user.id, vendor: 'amazon', source: 'bookmarklet-amazon-v1',
+      orders: [{ ...order, ...changes }],
+    });
+  const first = await recapture();
+  const id = first.orders[0].externalOrderId;
+  return {
+    recapture,
+    row: async () => (await models.ExternalOrder.findByPk(id))!,
+    items: () => models.ExternalOrderItem.findAll({ where: { externalOrderId: id }, order: [['id', 'ASC']] }),
+  };
+}
+
+test('re-capturing an unchanged order keeps the item overrides and the known card digits', async () => {
+  const order = await capturedOrder('O-KEEP-1', [{ title: 'Desk lamp', totalPrice: 100 }]);
+  const [item] = await order.items();
+  await item.update({ categoryOverride: 'Office', businessUseOverride: '100' });
+  // What merging in the email copy of the order does.
+  await (await order.row()).update({ paymentLast4: '4321' });
+
+  const result = await order.recapture();
+
+  assert.deepEqual([result.updated, result.skipped], [0, 1]);
+  assert.equal((await order.row()).paymentLast4, '4321');
+  const [after] = await order.items();
+  assert.equal(after.id, item.id);
+  assert.equal(after.categoryOverride, 'Office');
+  assert.ok(after.categoryOverrideId);
+  assert.equal(Number(after.businessUseOverride), 100);
+});
+
+test('re-capturing a changed order updates its items in place', async () => {
+  const order = await capturedOrder('O-KEEP-2', [{ title: 'Desk lamp' }, { title: 'Old bulb', totalPrice: 5 }]);
+  const [lamp] = await order.items();
+  await lamp.update({ categoryOverride: 'Office', inferredCategory: 'Home', displayName: 'Lamp' });
+  await (await order.row()).update({ paymentLast4: '4321', rawPayload: { gmailMessageId: 'msg-1', items: [] } });
+
+  const result = await order.recapture({
+    total: 120,
+    items: [{ title: 'LED bulb', totalPrice: 20 }, { title: 'Desk Lamp ', totalPrice: 100 }],
+  });
+
+  assert.equal(result.updated, 1);
+  const row = await order.row();
+  assert.equal(Number(row.total), 120);
+  assert.equal(row.paymentLast4, '4321');
+  assert.equal((row.rawPayload as { gmailMessageId?: string }).gmailMessageId, 'msg-1', 'the way back to the email survives');
+  const items = await order.items();
+  assert.deepEqual(items.map((i) => [i.title, Number(i.totalPrice)]), [['Desk lamp', 100], ['LED bulb', 20]]);
+  assert.equal(items[0].id, lamp.id);
+  assert.deepEqual(
+    [items[0].categoryOverride, items[0].inferredCategory, items[0].displayName],
+    ['Office', 'Home', 'Lamp'],
+  );
+});
+
+test('a capture without prices leaves the known prices alone', async () => {
+  const order = await capturedOrder('O-KEEP-3', [{ title: 'Desk lamp', unitPrice: 100, totalPrice: 100 }]);
+  const result = await order.recapture({ paymentLast4: '4321', items: [{ title: 'Desk lamp' }] });
+  assert.equal(result.updated, 1);
+  assert.equal((await order.row()).paymentLast4, '4321', 'newly seen digits are stored');
+  const [item] = await order.items();
+  assert.deepEqual([Number(item.unitPrice), Number(item.totalPrice)], [100, 100]);
+});

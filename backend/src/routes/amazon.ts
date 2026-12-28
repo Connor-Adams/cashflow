@@ -22,6 +22,7 @@ import { getOpenAiConfig } from '../config/openai';
 import { rejectDemoAiRequest } from '../demo/aiAccess';
 import { aiSuggestLimiter } from './aiRateLimit';
 import { loadCategoryHints } from '../ai/suggestTransaction';
+import { resolveCategoryMirror } from '../util/ensureCategory';
 import { containsIgnoringCase } from '../util/containsIgnoringCase';
 import { scheduleInternalBackfill } from '../import/backfillCoordinator';
 import {
@@ -213,9 +214,13 @@ router.patch('/orders/:id/items/:itemId', async (req, res, next) => {
         res.status(400).json({ error: 'Invalid category' });
         return;
       }
-      item.inferredCategory =
+      const picked =
         allowedCategories.find((label) => label.toLowerCase() === category.toLowerCase()) ??
         category;
+      // The options are display paths ("Household / Rent"); store the leaf.
+      const mirror = await resolveCategoryMirror(household.id, picked);
+      item.inferredCategory = mirror.name;
+      item.inferredCategoryId = mirror.id;
     }
     if (Object.prototype.hasOwnProperty.call(body, 'businessUsePercent')) {
       const pct =

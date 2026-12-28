@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { extractPdfLines } from './extractLines';
-import { parseCibcCostcoHeader, parseCibcCostcoRow, inferYearForMonthDay, cibcCostcoMastercardParser } from './cibcCostcoMastercard';
+import { parseCibcCostcoHeader, parseCibcCostcoRow, cibcCostcoMastercardParser } from './cibcCostcoMastercard';
 import { skipUnlessPrivateFixtures } from '../../../test/helpers/privateFixtures';
 import type { PdfLine } from './types';
 import { synthPdfLines, type SynthPage } from '../../../test/helpers/syntheticPdf';
@@ -72,23 +72,12 @@ test('parseCibcCostcoHeader — abbreviated period across the year boundary take
   assert.equal(h.periodEnd, '2024-01-12');
 });
 
-test('inferYearForMonthDay picks the period-start year for Nov 23 in a Nov→Dec period', () => {
-  const y = inferYearForMonthDay('Nov 23', { start: '2025-11-13', end: '2025-12-12' });
-  assert.equal(y, 2025);
-});
-
-test('inferYearForMonthDay handles year-rollover periods: Dec 24 in Dec→Jan period is the start year', () => {
-  const y = inferYearForMonthDay('Dec 24', { start: '2025-12-13', end: '2026-01-12' });
-  assert.equal(y, 2025);
-});
-
-test('inferYearForMonthDay handles year-rollover periods: Jan 02 in Dec→Jan period is the end year', () => {
-  const y = inferYearForMonthDay('Jan 02', { start: '2025-12-13', end: '2026-01-12' });
-  assert.equal(y, 2026);
-});
-
-test('inferYearForMonthDay throws when month is outside the period', () => {
-  assert.throws(() => inferYearForMonthDay('Jun 15', { start: '2025-12-13', end: '2026-01-12' }));
+test('parseCibcCostcoRow — a charge from before the period keeps its row and the year it happened', () => {
+  const dateOf = (monthDay: string, period: { start: string; end: string }) =>
+    parseCibcCostcoRow(`${monthDay}   ${monthDay}   LATE HOTEL   Hotel   50.00`, period, 'charges').date;
+  assert.equal(dateOf('Dec 31', { start: '2027-01-15', end: '2027-02-14' }), '2026-12-31');
+  assert.equal(dateOf('Mar 01', { start: '2026-03-15', end: '2026-04-14' }), '2026-03-01');
+  assert.throws(() => dateOf('Jun 15', { start: '2025-12-13', end: '2026-01-12' }), /does not fit statement period/);
 });
 
 test('parseCibcCostcoRow — payment row dates by TRANSACTION date (col 0), not posting date', () => {
