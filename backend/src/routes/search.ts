@@ -14,15 +14,16 @@
  */
 
 import { Router } from 'express';
-import { Op, type WhereOptions } from 'sequelize';
+import { Op, literal } from 'sequelize';
 import { currentAuth } from '../auth/middleware';
 import { visibleTransactionWhere } from '../auth/scope';
-import { SavedSearch, Transaction, Receipt } from '../models';
+import { SavedSearch, Transaction } from '../models';
 import {
   parseSearchQuery,
   type SearchIntent,
 } from '../search/parseSearchQuery';
 import { buildSearchWhere } from '../search/buildSearchWhere';
+import { addAnd } from '../util/addAnd';
 import { aiSuggestLimiter } from './aiRateLimit';
 import { SAVED_SEARCH_NAME_MAX_LENGTH, SAVED_SEARCH_QUERY_MAX_LENGTH } from '../models/SavedSearch';
 
@@ -70,53 +71,23 @@ router.get('/', aiSuggestLimiter, async (req, res, next) => {
       visibleTransactionWhere(req),
     );
 
-    // Receipt presence is handled at the route layer via an include. Using
-    // an include with `required: true` forces an INNER JOIN; `required:
-    // false` + `Op.is: null` on the joined column gives us the "no receipt"
-    // anti-join semantic.
-    const include = hasReceipt
-      ? [
-          {
-            model: Receipt,
-            as: 'receipts',
-            attributes: ['id'],
-            required: hasReceipt === 'has',
-            where:
-              hasReceipt === 'has'
-                ? undefined
-                : ({ id: { [Op.is]: null } } as WhereOptions),
-          },
-        ]
-      : undefined;
+    // Receipt presence is a condition on the transaction, not a join. A
+    // Sequelize include puts its `where` in the JOIN's ON clause, so "receipt id
+    // IS NULL" there filters nothing out; and joining receipts returns a
+    // transaction once per receipt, which LIMIT then counts as extra rows.
+    if (hasReceipt) {
+      const receipted = literal('(SELECT transaction_id FROM receipts)');
+      addAnd(where, { id: { [hasReceipt === 'has' ? Op.in : Op.notIn]: receipted } });
+    }
 
     const [rows, total] = await Promise.all([
       Transaction.findAll({
-        where: where as WhereOptions,
-        include,
+        where,
         order: [['date', 'DESC'], ['id', 'DESC']],
         limit,
         offset,
-        // Required for include + limit to behave correctly with anti-join.
-        subQuery: false,
       }),
-      Transaction.count({
-        where: where as WhereOptions,
-        include: hasReceipt
-          ? [
-              {
-                model: Receipt,
-                as: 'receipts',
-                attributes: [],
-                required: hasReceipt === 'has',
-                where:
-                  hasReceipt === 'has'
-                    ? undefined
-                    : ({ id: { [Op.is]: null } } as WhereOptions),
-              },
-            ]
-          : undefined,
-        distinct: !!hasReceipt,
-      }),
+      Transaction.count({ where }),
     ]);
 
     res.json({

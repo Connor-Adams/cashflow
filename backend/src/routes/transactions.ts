@@ -14,6 +14,7 @@ import {
 } from '../models';
 import { recomputeTransactionAmounts } from '../import/calculateShares';
 import { serializeTransaction } from '../util/serializeTransaction';
+import { addAnd } from '../util/addAnd';
 import { enrichmentItemClearConfidence } from '../config/env';
 import { computeReceiptWarnings } from '../util/receiptWarnings';
 import {
@@ -261,8 +262,8 @@ export async function buildTransactionFilterWhere(
 ): Promise<Record<string, unknown>> {
   const read = filterReader(source);
   const where: Record<string, unknown> = { ...visibleTransactionWhere(req) };
-  // Conditions that need their own OR, or a second predicate on `id`. They are
-  // ANDed separately because the visibility scope already uses the top-level OR.
+  // Conditions that need their own OR, or a second predicate on `id`, so they
+  // cannot be plain keys of `where`.
   const and: WhereOptions[] = [];
 
   const accountId = read.text('accountId');
@@ -341,7 +342,8 @@ export async function buildTransactionFilterWhere(
     const value = read.text(column);
     if (value !== null) where[column] = value === '(none)' ? { [Op.is]: null } : value;
   }
-  if (and.length > 0) (where as Record<symbol, unknown>)[Op.and] = and;
+  // Appended, never assigned: the visibility scope lives under this same key.
+  addAnd(where, ...and);
   return where;
 }
 
