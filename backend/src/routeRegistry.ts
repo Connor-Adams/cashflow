@@ -119,6 +119,7 @@ import searchRouter from './routes/search';
 import incomeRouter from './routes/income';
 import navStatusRouter from './routes/navStatus';
 import { requireAuth } from './auth/middleware';
+import { forwardRejections } from './http/asyncErrors';
 // Load the tax-scenario projection modules so they register their projectors with
 // projectionPorts at startup. resolveScenario/resolveCorpScenario reach projection
 // through those ports (to break the resolve<->project import cycle), so a
@@ -376,14 +377,18 @@ export const gatedRoutes: RouteEntry[] = [
 /**
  * Apply a single entry to the app, preserving the exact `app.use(paths, ...handlers)`
  * call shape. `paths` may be a string or string[]; Express accepts both.
+ *
+ * Every handler goes through `forwardRejections`: Express 4 does not catch a
+ * rejected async handler, and an unhandled rejection ends the process.
  */
 function mountEntry(app: Express, entry: RouteEntry): void {
+  const handlers = entry.handlers.map(forwardRejections);
   // Express's overloads don't accept `string | string[]` in one signature; the
   // runtime handles both. Narrow to satisfy the types without changing behavior.
   if (Array.isArray(entry.paths)) {
-    app.use(entry.paths, ...entry.handlers);
+    app.use(entry.paths, ...handlers);
   } else {
-    app.use(entry.paths, ...entry.handlers);
+    app.use(entry.paths, ...handlers);
   }
 }
 
