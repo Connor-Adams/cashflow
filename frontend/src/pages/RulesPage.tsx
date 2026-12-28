@@ -17,6 +17,7 @@ import { CategoryCloudPicker } from '../components/CategoryCloudPicker'
 import { RulesHealthSection } from '../components/RulesHealthSection'
 import { ImportRulesModal } from '../components/rules/ImportRulesModal'
 import { deleteReq, getJson, postJson } from '../lib/api'
+import { categoryNameFromPath } from '../lib/categoriesApi'
 import { useUrlSort } from '../hooks/useUrlSort'
 import { useLabels } from '../lib/useLabels'
 import { TXN_TYPE_VALUES, RISKY_TXN_TYPE_VALUES } from '@cashflow/shared'
@@ -269,7 +270,7 @@ export function RulesPage() {
       const pctMe = pctMeRaw ? String(parseFloat(pctMeRaw) / 100) : null
       const pctPartner = pctPartnerRaw ? String(parseFloat(pctPartnerRaw) / 100) : null
 
-      const category = String(fd.get('category') ?? '') || null
+      const category = (await categoryNameFromPath(String(fd.get('category') ?? ''))) || null
       const isBusiness = fd.get('isBusiness') === 'on'
       const splitType = String(fd.get('splitType') ?? 'me')
 

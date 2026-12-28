@@ -579,17 +579,25 @@ export function ReviewInboxPage() {
     setErr(null)
     setMessage(null)
     try {
+      const resolved = await resolveCategoryPath(category.trim())
       const created = await postJson<RuleResponse>('/api/rules', {
         merchantPattern: selectedSummary.commonMerchant,
         matchKind: 'substring',
         priority: 50,
-        category: category.trim(),
+        category: resolved.name,
         isBusiness: business === 'true',
         splitType: splitType || 'me',
       })
       await postJson('/api/transactions/bulk-patch', {
         ids: selectedIdsList,
-        patch,
+        patch: buildReviewBulkPatch({
+          category,
+          categoryOverrideId: resolved.id,
+          business,
+          splitType,
+          taxTreatment,
+          markReviewed: true,
+        }),
       })
       setMessage(
         `Created rule #${created.id} and reviewed ${selectedIds.size} transaction(s).`

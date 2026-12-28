@@ -333,4 +333,44 @@ describe('RulesPage', () => {
     })
 
   })
+
+  describe('category paths', () => {
+    function renderRules() {
+      render(
+        <MemoryRouter initialEntries={['/rules']}>
+          <ToastProvider>
+            <RulesPage />
+          </ToastProvider>
+        </MemoryRouter>,
+      )
+    }
+
+    /** Answer `path` with `response`; everything else keeps its default mock. */
+    function respondTo(path: string, response: () => Response) {
+      const fallback = vi.mocked(fetch).getMockImplementation()!
+      vi.mocked(fetch).mockImplementation((input, init) =>
+        String(input).endsWith(path) ? Promise.resolve(response()) : fallback(input, init),
+      )
+    }
+
+    it('creates a rule with the leaf name of the picked category (#52)', async () => {
+      respondTo('/api/categories/resolve-path', () =>
+        Response.json({ id: 12, name: 'Groceries', path: 'Food / Groceries', createdIds: [] }),
+      )
+      renderRules()
+      await waitFor(() => expect(screen.getByText('amazon')).toBeInTheDocument())
+      fireEvent.change(screen.getByLabelText(/^pattern$/i), { target: { value: 'superstore' } })
+      fireEvent.change(screen.getByPlaceholderText('Groceries'), { target: { value: 'Food / Groceries' } })
+      await userEvent.click(screen.getByRole('button', { name: 'Add rule' }))
+      const created = await waitFor(() => {
+        const call = vi
+          .mocked(fetch)
+          .mock.calls.find(([url, init]) => String(url).endsWith('/api/rules') && init?.method === 'POST')
+        expect(call).toBeDefined()
+        return JSON.parse(String(call![1]!.body))
+      })
+      expect(created.category).toBe('Groceries')
+      expect(created.actions).toContainEqual({ type: 'set_category', payload: { category: 'Groceries' } })
+    })
+  })
 })

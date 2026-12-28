@@ -572,6 +572,7 @@ export async function applyPatchBody(
       } else if (k === 'categoryOverrideId') {
         if (b[k] == null) {
           txn.set('categoryOverrideId', null);
+          txn.set('categoryOverride', null);
           // finalCategoryId is maintained imperatively here (the model has no
           // automatic override ?? auto invariant for the id columns), so fall
           // back to autoCategoryId rather than hard-nulling the rollup key.
@@ -590,6 +591,11 @@ export async function applyPatchBody(
             throw err;
           }
           txn.set('categoryOverrideId', cat.id);
+          // Set the name along with the id: recomputeTransactionAmounts derives
+          // finalCategory from it. The save hook only renames it when the id
+          // changes, so a path left there by enrichment would otherwise survive
+          // the user picking that same category.
+          txn.set('categoryOverride', cat.name);
           txn.set('finalCategoryId', cat.id); // override wins for the final reporting category
         }
       } else if (k === 'pctMeOverride' || k === 'pctPartnerOverride') {
