@@ -21,7 +21,6 @@
  */
 import type { Request } from 'express';
 import { Op } from 'sequelize';
-import { AuditLog } from '../models/AuditLog';
 import { Transaction } from '../models/Transaction';
 import { VaultDocument } from '../models/VaultDocument';
 import { currentAuth } from '../auth/middleware';
@@ -54,13 +53,13 @@ export interface AuditVisibilityContext {
 }
 
 interface MinimalAuditRow {
-  entityType: string;
+  entityType: string | null;
   entityId: number | null;
   actorUserId: number | null;
 }
 
 function setFor(
-  type: string,
+  type: string | null,
   ctx: AuditVisibilityContext,
 ): { visible: ReadonlySet<number>; existing: ReadonlySet<number> } | null {
   if (type === 'transaction') {
@@ -81,7 +80,7 @@ export function isAuditRowVisible(
   ctx: AuditVisibilityContext,
 ): boolean {
   if (ctx.isSuperadmin) return true;
-  if (!VISIBILITY_SCOPED_ENTITY_TYPES.has(row.entityType)) return true;
+  if (row.entityType == null || !VISIBILITY_SCOPED_ENTITY_TYPES.has(row.entityType)) return true;
   // Bulk / id-less mutations carry only aggregate metadata (counts / id lists),
   // never a field-level before/after snapshot, and are already household-scoped.
   if (row.entityId == null) return true;
@@ -185,12 +184,13 @@ export async function buildAuditVisibilityContext(
 
 /**
  * Convenience: build the context from `rows` and return the readable subset.
- * Used by the audit-log route handlers.
+ * Used by the audit-log and finance-events routes: an event's payload quotes the
+ * changed fields just as an audit row does.
  */
-export async function scopeAuditRowsToVisibility(
+export async function scopeAuditRowsToVisibility<T extends MinimalAuditRow>(
   req: Request,
-  rows: AuditLog[],
-): Promise<AuditLog[]> {
+  rows: T[],
+): Promise<T[]> {
   const ctx = await buildAuditVisibilityContext(req, rows);
   return filterVisibleAuditRows(rows, ctx);
 }
