@@ -151,7 +151,7 @@ test('free-text spawns OR across merchantClean/notes/finalCategory', () => {
   assert.equal(arr[2].finalCategory[Op.like], '%coffee%');
 });
 
-test('hasReceipt is passed through (route handles JOIN)', () => {
+test('hasReceipt is passed through (the route applies it)', () => {
   const has = buildSearchWhere(intent({ hasReceipt: 'has' }), {});
   assert.equal(has.hasReceipt, 'has');
   const none = buildSearchWhere(intent({ hasReceipt: 'none' }), {});

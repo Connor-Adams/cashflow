@@ -3,10 +3,8 @@
  * Transaction.findAll/count.
  *
  * Pure function (intent + visibilityWhere → where). Receipt presence is
- * NOT solved here — it's expressed as `_hasReceipt` on the returned object
- * so the route can branch into a JOIN (Sequelize subQueries are awkward
- * for "has any" filters). The route's `where` strips the `_hasReceipt`
- * marker before passing to findAll/count.
+ * NOT solved here — it's returned beside the clause as `hasReceipt`, and the
+ * route turns it into a condition on the transaction id.
  *
  * Why pure: testability and reuse — the same builder powers /search,
  * potential CSV exports, and any future "search results count" widget.
@@ -22,13 +20,11 @@ import type { WhereOptions } from 'sequelize';
 import type { SearchIntent } from './parseSearchQuery';
 import { addAnd } from '../util/addAnd';
 
-/** Receipt-presence marker stripped before passing to Sequelize. */
 export interface SearchWhereOutput {
   /** Sequelize where ready for Transaction.findAll/count. */
   where: WhereOptions;
-  /** When 'has', the route should INNER-JOIN receipts. When 'none', the
-   * route should LEFT JOIN and filter receipts.id IS NULL. When undefined,
-   * no receipt filter. */
+  /** 'has' keeps only transactions with a receipt, 'none' only those without.
+   * Undefined means no receipt filter. */
   hasReceipt?: 'has' | 'none';
 }
 
