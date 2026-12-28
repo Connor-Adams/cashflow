@@ -14,6 +14,7 @@ import {
 } from '../models';
 import { recomputeTransactionAmounts } from '../import/calculateShares';
 import { serializeTransaction } from '../util/serializeTransaction';
+import { addAnd } from '../util/addAnd';
 import { enrichmentItemClearConfidence } from '../config/env';
 import { computeReceiptWarnings } from '../util/receiptWarnings';
 import {
@@ -192,10 +193,7 @@ export function buildTransactionFilterWhere(
     if ('id' in where) {
       const existingId = (where as Record<string | symbol, unknown>).id;
       delete (where as Record<string | symbol, unknown>).id;
-      (where as Record<symbol, unknown>)[Op.and] = [
-        { id: existingId },
-        { id: reimbursableCond },
-      ];
+      addAnd(where, { id: existingId } as Record<string, unknown>, { id: reimbursableCond });
     } else {
       (where as Record<string, unknown>).id = reimbursableCond;
     }

@@ -29,7 +29,8 @@ import {
   type VaultVisibility,
 } from '../models/VaultDocument';
 import { currentAuth } from '../auth/middleware';
-import { isSuperadmin } from '../auth/scope';
+import { sharedOrOwnedWhere } from '../auth/scope';
+import { addAnd } from '../util/addAnd';
 import { setSafeDownloadHeaders } from '../http/safeDownload';
 import { aiSuggestLimiter } from './aiRateLimit';
 import {
@@ -51,22 +52,9 @@ const router = Router();
 // deterministic.
 router.use(aiSuggestLimiter);
 
-/**
- * Vault-specific visibility filter. Mirrors `visibleWhere` from auth/scope
- * but uses the vault's actual column name (`uploadedByUserId`) for the
- * per-user predicate — the shared `visibleWhere` helper hard-codes
- * `createdByUserId` / `ownerUserId` which don't exist on `vault_documents`.
- */
+/** Shared-or-mine for vault documents, whose owner column is `uploadedByUserId`. */
 function visibleVaultWhere(req: Request): WhereOptions {
-  if (isSuperadmin(req)) return {};
-  const auth = currentAuth(req);
-  return {
-    householdId: auth.household.id,
-    [Op.or]: [
-      { visibility: 'shared' },
-      { uploadedByUserId: auth.user.id },
-    ],
-  } as WhereOptions;
+  return sharedOrOwnedWhere(req, 'uploadedByUserId');
 }
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
@@ -377,16 +365,8 @@ router.get('/documents', async (req, res, next) => {
 
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (q) {
-      const pattern = `%${q.toLowerCase()}%`;
-      // SQLite + Postgres both implement LIKE — keep the predicate portable.
-      (merged as Record<string, unknown>)[Op.and as unknown as string] = [
-        {
-          [Op.or]: [
-            { originalName: { [Op.like]: pattern } },
-            { description: { [Op.like]: pattern } },
-          ],
-        },
-      ];
+      const matches = { [Op.like]: `%${q.toLowerCase()}%` };
+      addAnd(merged, { [Op.or]: [{ originalName: matches }, { description: matches }] });
     }
 
     const rows = await VaultDocument.findAll({

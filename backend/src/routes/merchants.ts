@@ -32,6 +32,7 @@ import { Op, fn, col, where as sqlWhere, QueryTypes } from 'sequelize';
 import { Account, Category, Receipt, Rule, Transaction, sequelize } from '../models';
 import { serializeTransaction } from '../util/serializeTransaction';
 import { validateUserPattern, safeRegexTest } from '../util/safeRegex';
+import { addAnd } from '../util/addAnd';
 import {
   aggregateMerchantTimeline,
   resolveMerchantKey,
@@ -93,15 +94,13 @@ router.get('/', aiSuggestLimiter, async (req, res, next) => {
     if (currency) where.currency = currency;
     if (search) {
       const like = `%${search.toLowerCase()}%`;
-      where[Op.and as unknown as string] = [
-        {
-          [Op.or]: [
-            sqlWhere(fn('LOWER', col('merchant_canonical')), { [Op.like]: like }),
-            sqlWhere(fn('LOWER', col('merchant_clean')), { [Op.like]: like }),
-            sqlWhere(fn('LOWER', col('merchant_raw')), { [Op.like]: like }),
-          ],
-        },
-      ];
+      addAnd(where, {
+        [Op.or]: [
+          sqlWhere(fn('LOWER', col('merchant_canonical')), { [Op.like]: like }),
+          sqlWhere(fn('LOWER', col('merchant_clean')), { [Op.like]: like }),
+          sqlWhere(fn('LOWER', col('merchant_raw')), { [Op.like]: like }),
+        ],
+      });
     }
 
     const rows = (await Transaction.findAll({

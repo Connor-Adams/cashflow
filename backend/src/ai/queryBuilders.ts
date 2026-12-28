@@ -550,8 +550,8 @@ async function executePartnerBalance(
   const [balance, txnRows, solePartnerId] = await Promise.all([
     loadPartnerBalance(req),
     Transaction.findAll({
-      // Op.and: visibleTransactionWhere already carries its own Op.or
-      // (shared-or-mine), which a sibling Op.or key would overwrite.
+      // Op.and: keeps the visibility scope and the filters as separate
+      // conditions, so neither can overwrite a key the other sets.
       where: {
         [Op.and]: [
           visibleTransactionWhere(req),

@@ -13,12 +13,14 @@
  *
  * Visibility: the caller passes in `visibilityWhere` (typically
  * `visibleTransactionWhere(req)`). This builder NEVER touches household
- * scope by itself — that's the route's job.
+ * scope by itself — that's the route's job. Conditions that could share a key
+ * with it are appended with `addAnd`, never assigned.
  */
 
 import { Op } from 'sequelize';
 import type { WhereOptions } from 'sequelize';
 import type { SearchIntent } from './parseSearchQuery';
+import { addAnd } from '../util/addAnd';
 
 /** Receipt-presence marker stripped before passing to Sequelize. */
 export interface SearchWhereOutput {
@@ -123,12 +125,10 @@ export function buildSearchWhere(
 
   if (intent.freeText) {
     // OR-match across merchantClean, notes, finalCategory.
-    const like = { [Op.like]: `%${intent.freeText}%` };
-    where[Op.or as unknown as string] = [
-      { merchantClean: like },
-      { notes: like },
-      { finalCategory: like },
-    ];
+    const matches = { [Op.like]: `%${intent.freeText}%` };
+    addAnd(where, {
+      [Op.or]: [{ merchantClean: matches }, { notes: matches }, { finalCategory: matches }],
+    });
   }
 
   return { where: where as WhereOptions, hasReceipt: intent.hasReceipt };
