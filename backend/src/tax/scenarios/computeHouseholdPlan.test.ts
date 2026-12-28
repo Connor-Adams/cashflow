@@ -1,13 +1,14 @@
-// backend/test/tax/scenarios/computeHouseholdPlan.test.ts
+// backend/src/tax/scenarios/computeHouseholdPlan.test.ts
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { sequelize } from '../../db';
 import { resetTestDb } from '../../../test/helpers/resetTestDb';
 import {
-  Account, Entity, Household, HouseholdPlan, Scenario, ShareholderLoan, TaxSlip, Transaction,
+  Account, Category, Entity, Household, HouseholdPlan, Scenario, ShareholderLoan, TaxSlip, Transaction,
 } from '../../models';
 import { D } from '../util/decimal';
 import { computeHouseholdPlan } from './computeHouseholdPlan';
+import { computeScenario } from './computeScenario';
 import { ensureCorpBaselineScenario } from './resolveCorpScenario';
 import { ensureBaselineScenario } from './resolveScenario';
 
@@ -538,4 +539,108 @@ test('manual ownerComp override wins over the dividend ledger', async () => {
   const nonEligDiv = result.integration.byShareholder[personalEntity.id]?.nonEligibleDividends;
   assert.ok(nonEligDiv, 'expected nonEligibleDividends routed to personal entity');
   assert.equal(nonEligDiv.toString(), '5000');
+});
+
+// ---------------------------------------------------------------------------
+// A corp with a linked owner, both baselines in one plan. Shared by the
+// dividend-routing and owner-compensation tests below.
+// ---------------------------------------------------------------------------
+
+async function seedOwnedCorp() {
+  const household = await Household.create({ name: 'Owned' });
+  const owner = await Entity.create({
+    householdId: household.id, kind: 'personal', legalName: 'Owner',
+    jurisdiction: 'CA-ON', fiscalYearEnd: null,
+  });
+  const corp = await Entity.create({
+    householdId: household.id, kind: 'corp', legalName: 'Opco',
+    jurisdiction: 'CA-ON', fiscalYearEnd: '12-31', ownerEntityId: owner.id,
+  });
+  const corpAccount = await Account.create({
+    name: 'Corp Chq', householdId: household.id, accountType: 'checking',
+    entityId: corp.id, taxStatus: 'non_registered', defaultCurrency: 'CAD',
+  } as never);
+  const ownerAccount = await Account.create({
+    name: 'Owner Chq', householdId: household.id, accountType: 'checking',
+    entityId: owner.id, taxStatus: 'non_registered', defaultCurrency: 'CAD',
+  } as never);
+  const plan = await HouseholdPlan.create({
+    householdId: household.id, name: 'Plan', notes: null,
+  });
+  const corpBaseline = await ensureCorpBaselineScenario(corp.id, 2025);
+  const ownerBaseline = await ensureBaselineScenario(owner.id, 2025);
+  await corpBaseline.update({ householdPlanId: plan.id });
+  await ownerBaseline.update({ householdPlanId: plan.id });
+
+  let n = 0;
+  const addTxn = (side: 'corp' | 'owner', over: Record<string, unknown>) => {
+    n += 1;
+    return Transaction.create({
+      accountId: side === 'corp' ? corpAccount.id : ownerAccount.id,
+      entityId: side === 'corp' ? corp.id : owner.id,
+      householdId: household.id, date: '2025-06-01', currency: 'CAD',
+      merchantRaw: 'Transfer', merchantClean: 'Transfer', importBatch: 'seed',
+      sourceRowFingerprint: `fp-${n}`, sourceIdentityFingerprint: `sif-${n}`,
+      ...over,
+    } as never);
+  };
+  /** A corp→owner transfer with both legs imported and linked. */
+  const addTransfer = async (
+    amount: number,
+    corpOver: Record<string, unknown> = {},
+    ownerOver: Record<string, unknown> = {},
+  ) => {
+    const out = await addTxn('corp', { amount: String(-amount), ...corpOver });
+    const inn = await addTxn('owner', { amount: String(amount), linkedTransactionId: out.id, ...ownerOver });
+    return { out, inn };
+  };
+  return { household, owner, corp, plan, corpBaseline, ownerBaseline, addTxn, addTransfer };
+}
+
+function lineOf(entry: { computed: { lines: unknown } } | undefined, code: string): string {
+  const line = (entry?.computed.lines as Array<{ code: string; amount: string }>)
+    ?.find((l) => l.code === code);
+  return D(line?.amount ?? '0').toFixed(2);
+}
+
+test('a dividend classified on both transfer legs is taxed once in a plan, as it is alone', async () => {
+  const s = await seedOwnedCorp();
+  const div = { taxTreatmentOverride: 'non_eligible_dividend' };
+  const { out, inn } = await s.addTransfer(50000, div, div);
+  await out.update({ linkedTransactionId: inn.id });
+
+  const alone = await computeScenario(s.ownerBaseline.id);
+  assert.equal(lineOf({ computed: alone.result }, 'L12010'), '57500.00');
+
+  const inPlan = await computeHouseholdPlan(s.plan.id);
+  assert.equal(lineOf(inPlan.personal[0], 'L12010'), '57500.00');
+  assert.equal(
+    D(inPlan.personal[0].computed.totals.totalPayable as string).toFixed(2),
+    D(alone.result.totals.totalPayable as string).toFixed(2),
+  );
+});
+
+test('the owner leg counts as reported however it is linked, classified or dated', async () => {
+  const s = await seedOwnedCorp();
+  const div = { taxTreatmentOverride: 'eligible_dividend' };
+  // Only the owner's row carries the link, and it settles in the next tax year.
+  await s.addTransfer(10000, div, { ...div, date: '2026-01-02' });
+  // The owner's row is classified through its category, not an override.
+  const category = await Category.create({
+    householdId: s.household.id, name: 'Dividends from Opco', taxTreatment: 'eligible_dividend',
+  } as never);
+  await s.addTransfer(20000, div, { finalCategoryId: category.id, finalCategory: category.name });
+
+  const plan = await computeHouseholdPlan(s.plan.id);
+  assert.deepEqual(Object.keys(plan.integration.byShareholder), [], 'nothing left to route');
+});
+
+test('a corp dividend whose owner leg is missing or unclassified still routes to the owner', async () => {
+  const s = await seedOwnedCorp();
+  await s.addTxn('corp', { amount: '-7000', taxTreatmentOverride: 'non_eligible_dividend' });
+  await s.addTransfer(3000, { taxTreatmentOverride: 'non_eligible_dividend' });
+
+  const plan = await computeHouseholdPlan(s.plan.id);
+  assert.equal(plan.integration.byShareholder[s.owner.id].nonEligibleDividends.toFixed(2), '10000.00');
+  assert.equal(lineOf(plan.personal[0], 'L12010'), '11500.00'); // 10,000 × 1.15, once
 });

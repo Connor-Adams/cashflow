@@ -16,6 +16,7 @@ import { createFxFallbackCollector } from '../../fx/fxFallbackWarnings';
 import { partitionCorpPerimeter } from './corpPerimeter';
 import { loadCorpPerimeterInputs } from './loadCorpPerimeterInputs';
 import { isOwnerPaidCorpExpense } from './ownerPaidCorpExpense';
+import { reportedDistributionLegs } from './reportedDistributionLegs';
 import { isPersonalServicesBusinessYear } from '../../models/Entity';
 import type {
   BusinessIncomeItem,
@@ -248,6 +249,11 @@ export async function buildCorpFacts(
 
   // Classified corp→personal distributions (income-queue actuals). The corp
   // leg is an outflow (negative); distributions/remuneration are positive.
+  const reportedLegs = await reportedDistributionLegs(
+    txns.filter((t) => t.taxTreatmentOverride === 'eligible_dividend'
+      || t.taxTreatmentOverride === 'non_eligible_dividend'),
+    entity.householdId,
+  );
   for (const t of txns) {
     const tt = t.taxTreatmentOverride;
     // 'employment_income' is the synonym of 'salary' in TAX_TREATMENTS; prod tags
@@ -266,19 +272,14 @@ export async function buildCorpFacts(
       t.date as unknown as string,
     );
     const amt = cad.abs();
-    if (tt === 'eligible_dividend') {
+    if (tt === 'eligible_dividend' || tt === 'non_eligible_dividend') {
+      const kind = tt === 'eligible_dividend' ? 'eligible' : 'non_eligible';
       dividendsPaid.push({
-        source: `Txn #${t.id} eligible dividend`,
+        source: `Txn #${t.id} ${kind} dividend`,
         date: t.date as unknown as string,
         amount: amt,
-        kind: 'eligible',
-      });
-    } else if (tt === 'non_eligible_dividend') {
-      dividendsPaid.push({
-        source: `Txn #${t.id} non_eligible dividend`,
-        date: t.date as unknown as string,
-        amount: amt,
-        kind: 'non_eligible',
+        kind,
+        ...(reportedLegs.has(t.id) ? { onPersonalReturn: true } : {}),
       });
     } else {
       // salary / employment_income

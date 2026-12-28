@@ -98,6 +98,12 @@ export type CorpDividendPaid = {
   date: string;
   amount: Decimal;
   kind: 'eligible' | 'non_eligible';
+  /**
+   * The recipient's own return already reports this dividend (the other leg of
+   * the transfer is classified on a personal entity). A household plan must not
+   * route it to the owner a second time. The T2 ignores this.
+   */
+  onPersonalReturn?: boolean;
 };
 
 export type CorpCarryforwards = {

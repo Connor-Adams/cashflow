@@ -160,11 +160,14 @@ function buildRouterInputs(
     if (ownerId != null && !manualPlans.some((p) => p.shareholderEntityId === ownerId)) {
       const facts = corpBaseFactsByScenarioId.get(scenario.id);
       if (facts) {
+        // A dividend classified on both legs of its transfer is already on the
+        // recipient's T1; only the rest is left to route.
+        const unreported = facts.dividendsPaid.filter((d) => !d.onPersonalReturn);
         const eligibleDividend = sumD(
-          facts.dividendsPaid.filter((d) => d.kind === 'eligible').map((d) => d.amount),
+          unreported.filter((d) => d.kind === 'eligible').map((d) => d.amount),
         );
         const nonEligibleDividend = sumD(
-          facts.dividendsPaid.filter((d) => d.kind === 'non_eligible').map((d) => d.amount),
+          unreported.filter((d) => d.kind === 'non_eligible').map((d) => d.amount),
         );
         if (eligibleDividend.greaterThan(0) || nonEligibleDividend.greaterThan(0)) {
           ownerCompPlans.push({
