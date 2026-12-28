@@ -766,8 +766,17 @@ export function PeopleLedgerPage() {
 
   // ── Load contacts + per-contact ledgers + self-suggestions ──────────────
 
-  const loadAll = useCallback(async (isActive: () => boolean = () => true) => {
-    if (isActive()) setContactsLoading(true)
+  /**
+   * Monotonic token, as in `ledgerRequestRef` below: two quick writes each
+   * refetch the list, and only the newest answer may land. Unmounting takes a
+   * token too, which orphans whatever is still in flight.
+   */
+  const loadAllRequestRef = useRef(0)
+
+  const loadAll = useCallback(async () => {
+    const token = ++loadAllRequestRef.current
+    const isActive = () => token === loadAllRequestRef.current
+    setContactsLoading(true)
     try {
       const [rawContacts, suggestionsResp] = await Promise.all([
         getJson<ContactLite[]>('/api/contacts'),
@@ -795,7 +804,6 @@ export function PeopleLedgerPage() {
         }
         if (isActive()) setLedgerMap(m)
         if (isActive()) setFailedLedgerIds(failed)
-        if (isActive()) setLedgersLoading(false)
         if (isActive() && failed.size > 0) {
           showToastRef.current({
             title:
@@ -812,15 +820,19 @@ export function PeopleLedgerPage() {
         variant: 'destructive',
       })
     } finally {
-      if (isActive()) setContactsLoading(false)
+      // Whoever holds the token clears both flags, including one raised by the
+      // load it superseded.
+      if (isActive()) {
+        setLedgersLoading(false)
+        setContactsLoading(false)
+      }
     }
     // showToastRef is a stable ref — intentionally excluded from dep array
   }, [])
 
   useEffect(() => {
-    let active = true
-    void loadAll(() => active)
-    return () => { active = false }
+    void loadAll()
+    return () => { loadAllRequestRef.current++ }
   }, [loadAll])
 
   // ── Load drill-in ledger ──────────────────────────────────────────────────
@@ -891,6 +903,21 @@ export function PeopleLedgerPage() {
     }
   }, [selectedId])
 
+  /**
+   * Refetch everything a write can have moved: the open ledger, and the landing
+   * list with its totals. The list is loaded once and stays in state behind the
+   * drill-in, so without this "All contacts" returns to the pre-write balances.
+   * All of it, not just the open contact: line-of-credit interest is apportioned
+   * across every borrower, and linking assigns transfers to several people.
+   *
+   * Only the open ledger is awaited. The control that was used stays disabled
+   * for that long; the list catches up behind it and shows its own skeleton.
+   */
+  const refreshAfterWrite = useCallback(async () => {
+    void loadAll()
+    await reload()
+  }, [loadAll, reload])
+
   // ── Drill-in actions ──────────────────────────────────────────────────────
 
   async function onMarkLoan(txnId: number) {
@@ -898,7 +925,7 @@ export function PeopleLedgerPage() {
     try {
       await markTransactionAsLoan(txnId, selectedId)
       showToastRef.current({ title: 'Reimbursement claim logged', variant: 'success' })
-      await reload()
+      await refreshAfterWrite()
     } catch (e) {
       showToastRef.current({ title: e instanceof Error ? e.message : 'Update failed', variant: 'destructive' })
     }
@@ -912,7 +939,7 @@ export function PeopleLedgerPage() {
       // is folded server-side across every row at once — no local edit of one
       // row can produce it. The ledger is the only source of truth for what the
       // tag did to the total, so refetch instead of patching state.
-      await reload()
+      await refreshAfterWrite()
     } catch (e) {
       showToastRef.current({ title: e instanceof Error ? e.message : 'Tag failed', variant: 'destructive' })
     } finally {
@@ -929,7 +956,7 @@ export function PeopleLedgerPage() {
     setSavingDefault(true)
     try {
       await setContactLoanDefault(ledger.contactId, next)
-      await reload()
+      await refreshAfterWrite()
     } catch (e) {
       showToastRef.current({ title: e instanceof Error ? e.message : 'Update failed', variant: 'destructive' })
     } finally {
@@ -952,7 +979,7 @@ export function PeopleLedgerPage() {
       const r = await commitTransferLink()
       setLinkResult(r)
       showToastRef.current({ title: 'Transfers linked', variant: 'success' })
-      await reload()
+      await refreshAfterWrite()
     } catch (e) {
       showToastRef.current({ title: e instanceof Error ? e.message : 'Link failed', variant: 'destructive' })
     } finally {
@@ -991,6 +1018,7 @@ export function PeopleLedgerPage() {
   async function onResolveAmbiguous(txnId: number, contactId: number) {
     try {
       await setTransactionContact(txnId, contactId)
+      void refreshAfterWrite()
       const r = await previewTransferLink()
       setLinkResult(r)
       showToastRef.current({ title: 'Contact assigned', variant: 'success' })

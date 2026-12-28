@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { Alert, Icon } from '@connor-adams/designsystem'
@@ -194,8 +194,15 @@ export function ReportsPage() {
   const hasActiveFilters =
     currency !== DEFAULT_REPORTS_CURRENCY || Boolean(dateFrom) || Boolean(dateTo)
 
+  // Whoever asked for the partner summary last owns it: a filter change and a
+  // settlement refresh can overlap, and an older answer must not land on top.
+  const partnerRequestRef = useRef(0)
+  const summaryQsRef = useRef(summaryQs)
+  summaryQsRef.current = summaryQs
+
   useEffect(() => {
     let cancelled = false
+    const partnerToken = ++partnerRequestRef.current
     ;(async () => {
       setLoading(true)
       setErr(null)
@@ -210,7 +217,7 @@ export function ReportsPage() {
           ),
         ])
         if (!cancelled) {
-          setPartner(p)
+          if (partnerToken === partnerRequestRef.current) setPartner(p)
           setBusiness(b)
           setMerchantSummaries(dash.merchantSummaries ?? [])
           setAccountSummaries(dash.accountSummaries ?? [])
@@ -226,6 +233,29 @@ export function ReportsPage() {
       cancelled = true
     }
   }, [summaryQs])
+
+  /**
+   * Settlements are folded into the partner net on the server, so adding or
+   * deleting one leaves the net above it stale until the summary is refetched.
+   * Reads the filters through a ref: they may have changed while the write was
+   * in flight.
+   */
+  const refreshPartnerSummary = useCallback(async () => {
+    const token = ++partnerRequestRef.current
+    try {
+      const next = await getJson<PartnerSummary>(
+        `/api/summary/partner${summaryQsRef.current}`
+      )
+      if (token === partnerRequestRef.current) setPartner(next)
+    } catch {
+      if (token === partnerRequestRef.current) {
+        showToast({
+          title: 'The partner balance couldn’t be refreshed. Reload the page to see it.',
+          variant: 'destructive',
+        })
+      }
+    }
+  }, [showToast])
 
   const loadSettlements = useCallback(async () => {
     try {
@@ -419,7 +449,7 @@ export function ReportsPage() {
       })
       // Optimistically prepend, then refetch to canonicalize ordering.
       setSettlements((prev) => [created, ...prev])
-      await loadSettlements()
+      await Promise.all([loadSettlements(), refreshPartnerSummary()])
     } catch (e) {
       setFormError(e instanceof Error ? e.message : 'Could not save')
     } finally {
@@ -521,6 +551,7 @@ export function ReportsPage() {
     try {
       await deleteReq(`/api/settlements/${row.id}`)
       setSettlements((prev) => prev.filter((s) => s.id !== row.id))
+      await refreshPartnerSummary()
     } catch (e) {
       setSettlementsErr(e instanceof Error ? e.message : 'Could not delete')
     }
