@@ -1,6 +1,7 @@
 import React from 'react'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { ToastProvider } from '@/components/ui/toast'
 import { getJson } from '../lib/api'
@@ -131,6 +132,35 @@ describe('CalendarPage', () => {
       expect(screen.queryByText('Nothing planned in the next two weeks.')).toBeNull()
       expect(screen.queryByText(/expected in/i)).toBeNull()
     } finally {
+      vi.mocked(getJson).mockImplementation(original)
+    }
+  })
+
+  it('marks the date that was opened, not the start of the series', async () => {
+    const original = vi.mocked(getJson).getMockImplementation()!
+    vi.mocked(getJson).mockImplementation((async (url: string) => {
+      const res = (await original(url)) as { events?: object[] }
+      if (!res.events) return res
+      const recurring = { anchorDate: '2026-01-20', recurrenceRule: 'FREQ=MONTHLY' }
+      return { ...res, events: [{ ...res.events[0], ...recurring }] }
+    }) as typeof getJson)
+    const fetchMock = vi.fn(() => Promise.resolve(new Response('{}', { status: 200 })))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      renderPage()
+      await userEvent.click(await screen.findByRole('tab', { name: /^list$/i }))
+      await userEvent.click(await screen.findByRole('button', { name: /edit/i }))
+      const dialog = await screen.findByRole('dialog')
+      await userEvent.selectOptions(within(dialog).getByLabelText('Status'), 'skipped')
+      await userEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }))
+
+      const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+      expect(JSON.parse(String(init.body))).toMatchObject({
+        status: 'skipped',
+        occurrenceDate: '2026-06-20',
+      })
+    } finally {
+      vi.unstubAllGlobals()
       vi.mocked(getJson).mockImplementation(original)
     }
   })

@@ -20,7 +20,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { expandRecurrence } from './expandRecurrence';
+import { expandCalendarRecurrence as expandRecurrence } from './expandRecurrence';
 
 test('expandRecurrence: null rule returns the anchor when inside window', () => {
   const out = expandRecurrence(null, '2026-06-15', '2026-06-01', '2026-06-30');

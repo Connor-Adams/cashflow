@@ -10,6 +10,7 @@ type SurplusOverride = {
   buffer?: number
   topGoal?: { id: number; name: string; currency: string } | null
   payoffVsInvest?: {
+    amount: number
     interestSaved: number
     investGain: number
     assumedAnnualReturnRate: number
@@ -231,7 +232,7 @@ describe('SafeToSpendTile', () => {
           <T />
         </MemoryRouter>,
       )
-      expect(screen.queryByText(/Paying down debt|Invested at/i)).not.toBeInTheDocument()
+      expect(screen.queryByText(/off your debt|Invested at/i)).not.toBeInTheDocument()
     })
   })
 
@@ -242,6 +243,7 @@ describe('SafeToSpendTile', () => {
         mockSafe(2000, false, {
           amount: 2000,
           payoffVsInvest: {
+            amount: 2000,
             interestSaved: 300,
             investGain: 900,
             assumedAnnualReturnRate: 0.05,
@@ -256,7 +258,7 @@ describe('SafeToSpendTile', () => {
           <T />
         </MemoryRouter>,
       )
-      expect(screen.getByText(/Invested at 5%, this surplus could grow/i)).toBeInTheDocument()
+      expect(screen.getByText(/Invested at 5%, \$2,000\.00 could grow/i)).toBeInTheDocument()
     })
   })
 
@@ -267,6 +269,7 @@ describe('SafeToSpendTile', () => {
         mockSafe(2000, false, {
           amount: 2000,
           payoffVsInvest: {
+            amount: 2000,
             interestSaved: 1200,
             investGain: 400,
             assumedAnnualReturnRate: 0.05,
@@ -281,7 +284,7 @@ describe('SafeToSpendTile', () => {
           <T />
         </MemoryRouter>,
       )
-      expect(screen.getByText(/Paying down debt saves/i)).toBeInTheDocument()
+      expect(screen.getByText(/Paying \$2,000\.00 off your debt saves/i)).toBeInTheDocument()
     })
   })
 

@@ -140,6 +140,22 @@ export function buildInput(
   }
 }
 
+/**
+ * Marking a recurring event posted or skipped is about one date. Add that date
+ * to the patch; the API refuses the change without it. Other edits pass through.
+ */
+export function forOccurrence(
+  patch: PlannedEventPatch,
+  event: Pick<PlannedEvent, 'recurrenceRule' | 'status'>,
+  date: string,
+): PlannedEventPatch {
+  const marksOneDate =
+    event.recurrenceRule &&
+    patch.status !== event.status &&
+    (patch.status === 'posted' || patch.status === 'skipped')
+  return marksOneDate ? { ...patch, occurrenceDate: date } : patch
+}
+
 export function buildPatch(form: FormState): PlannedEventPatch | null {
   const input = buildInput(form)
   if (!input) return null

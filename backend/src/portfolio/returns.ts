@@ -4,30 +4,43 @@ export interface DailyPoint {
   cashFlowCad: number;
 }
 
+/**
+ * Time-weighted return, in percent, over daily points.
+ *
+ * `cashFlowCad` is the money that went into (+) or came out of (-) the measured
+ * securities that day; securityFlows.ts defines what counts. Each day's gain is
+ * divided by the capital that could have earned it: money going in joins the
+ * day's opening value, money coming out stays with its closing value. Dividing
+ * by the opening value alone would let a purchase that dwarfs the existing
+ * holding turn an ordinary daily move into a huge return.
+ */
 export function computeTwr(points: DailyPoint[]): number {
-  // Drop trailing zero-market-value points. A trailing 0 is a stale/missing-data
-  // day (e.g. daily-price coverage ended), not a real liquidation, and would
-  // otherwise drive the final period return to -1 and collapse TWR to -100%.
-  let end = points.length;
-  while (end > 0 && points[end - 1].marketValueCad === 0) end -= 1;
-  const series = end === points.length ? points : points.slice(0, end);
-
-  if (series.length < 2) return 0;
-  if (series[0].marketValueCad === 0) return 0;
-
   let product = 1;
-  let mvStart = series[0].marketValueCad;
+  // Null until something is held: the first valued day is the baseline.
+  let opening: number | null = null;
   let pendingFlow = 0;
-  for (let i = 1; i < series.length; i++) {
-    const mvEnd = series[i].marketValueCad;
-    pendingFlow += series[i].cashFlowCad;
-    // An interior zero is a missing-data day (price coverage gap), not a real
-    // liquidation — bridge it: defer the period until MV resumes so the gap
-    // doesn't multiply a -100% into the chain.
-    if (mvEnd === 0) continue;
-    const r = (mvEnd - pendingFlow) / mvStart - 1;
-    product *= 1 + r;
-    mvStart = mvEnd;
+  for (const point of points) {
+    if (opening == null) {
+      if (point.marketValueCad !== 0) opening = point.marketValueCad;
+      continue;
+    }
+    pendingFlow += point.cashFlowCad;
+    if (point.marketValueCad === 0) {
+      // Either everything was sold, or nothing could be valued that day. A sale
+      // shows up as an outflow of roughly the whole opening value: book the
+      // gain and start again from nothing. Otherwise it is a data gap, not a
+      // -100% day, so the period stays open until values resume (or the series
+      // ends, in which case the gap is ignored).
+      if (opening > 0 && -pendingFlow >= opening / 2) {
+        product *= -pendingFlow / opening;
+        opening = 0;
+      }
+      if (opening === 0) pendingFlow = 0;
+      continue;
+    }
+    const capital = opening + Math.max(pendingFlow, 0);
+    if (capital > 0) product *= (point.marketValueCad + Math.max(-pendingFlow, 0)) / capital;
+    opening = point.marketValueCad;
     pendingFlow = 0;
   }
   return (product - 1) * 100;

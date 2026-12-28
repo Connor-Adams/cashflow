@@ -127,7 +127,10 @@ export type {
   CardPaymentPlannedEvent,
   CardSafeToSpendImpact,
   CreditCardPaymentResponse,
+  SurplusPayoffVsInvest,
+  Surplus,
 } from '@cashflow/shared'
+import type { Surplus } from '@cashflow/shared'
 
 /** Response item from GET /api/recurring — one detected recurring merchant. */
 export type RecurringItem = {
@@ -1066,7 +1069,13 @@ export type PlannedEventInput = {
 }
 
 /** PUT /api/planned-events/:id body shape — every field optional. */
-export type PlannedEventPatch = Partial<PlannedEventInput>
+export type PlannedEventPatch = Partial<PlannedEventInput> & {
+  /**
+   * The date being marked. Required to set a recurring event to `posted` or
+   * `skipped`: only that date is affected, and the series carries on.
+   */
+  occurrenceDate?: string
+}
 
 /**
  * One event row from GET /api/calendar/events. Mirrors `CalendarEventResponse`
@@ -1256,10 +1265,11 @@ export type ForecastEventDirection = 'in' | 'out' | 'neutral'
 
 /**
  * Source of a forecast occurrence row in GET /api/forecast.events.
- * 'planned_event' came from the planned_events table; 'recurring_detection'
- * was inferred from transaction history.
+ * 'planned_event' is a planned event the user can mark paid or skipped;
+ * 'subscription' is a tracked subscription, which they cannot;
+ * 'recurring_detection' was inferred from transaction history.
  */
-export type ForecastEventSource = 'planned_event' | 'recurring_detection'
+export type ForecastEventSource = 'planned_event' | 'subscription' | 'recurring_detection'
 
 /** One projected occurrence inside the forecast window. */
 export type ForecastEvent = {
@@ -1613,39 +1623,6 @@ export type SafeToSpendBreakdown = {
    */
   staleCreditCardStatements: string[];
   minimumBuffer: number;
-};
-
-/** #654 — the top active goal the surplus could be put toward, or null. */
-export type SurplusTopGoal = {
-  id: number;
-  name: string;
-  currency: string;
-};
-
-/** #654 — recommendation from the payoff-vs-invest comparison. */
-export type SurplusRecommendation = 'payoff' | 'invest' | 'tie';
-
-/** #654 — static "pay off debt vs. invest the surplus" comparison. */
-export type SurplusPayoffVsInvest = {
-  /** Interest avoided by throwing the surplus at debt (from the payoff engine). */
-  interestSaved: number;
-  /** Growth from investing the surplus one-time over the horizon. */
-  investGain: number;
-  assumedAnnualReturnRate: number;
-  horizonYears: number;
-  recommendation: SurplusRecommendation;
-};
-
-/**
- * #654 — the actionable surplus block. Safe-to-spend is already net of the
- * minimum buffer, so `amount` (max(0, value)) is genuinely spendable beyond it.
- */
-export type Surplus = {
-  amount: number;
-  buffer: number;
-  topGoal: SurplusTopGoal | null;
-  /** null when the household has no debt in the surplus currency. */
-  payoffVsInvest: SurplusPayoffVsInvest | null;
 };
 
 /** Response shape for GET /api/forecast/safe-to-spend. */
