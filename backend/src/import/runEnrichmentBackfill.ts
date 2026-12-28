@@ -4,6 +4,8 @@
  * Safety:
  *  - Never touches *_override columns.
  *  - Never touches reviewed_at.
+ *  - Never replaces a type the row has evidence for with a guess, nor drops the
+ *    link that goes with it (enrichment/storedTxnType.ts).
  *  - review_flag is only flipped to false on previously-unreviewed rows where the
  *    pipeline produces a non-AI high-confidence category. Already-reviewed rows
  *    keep their current review_flag.
@@ -38,7 +40,8 @@ import { recomputeTransactionAmounts } from './calculateShares';
 import { resolveCategoryMirror, type CategoryMirror } from '../util/ensureCategory';
 import { isEstablishedLink } from '../transfers/linkProtection';
 import { businessForAccount } from './enrichment/corpBusinessDefault';
-import { GUESSED_TXN_TYPES, linkTransferSibling, transferSiblingId } from './importedTransaction';
+import { linkTransferSibling, resolveImportedTxnType, transferSiblingId } from './importedTransaction';
+import { GUESSED_TXN_TYPES, storedTxnTypeEvidence } from './enrichment/storedTxnType';
 import { runBackfillBatchTrace } from './backfillTrace';
 import {
   maybeRunAiBatchOverColdRows,
@@ -70,7 +73,14 @@ import type { Confidence, EnrichmentResult, Signal, SignalFields, SignalSource }
  * signals, and left in place. Deterministic signals are still replaced — that is
  * the point of a backfill.
  */
-const PRESERVED_SIGNAL_SOURCES: readonly SignalSource[] = ['ai', 'embedding'];
+const FALLBACK_SIGNAL_SOURCES: readonly SignalSource[] = ['ai', 'embedding'];
+
+/**
+ * The type the statement gave the row, recorded at import. A backfill has no
+ * statement to read it from again, so nothing here may delete it, not even a
+ * forced re-ask: that only supersedes the fallbacks' answers.
+ */
+const STATEMENT_SOURCE: SignalSource = 'statement';
 
 /** Rehydrate a persisted signal row into the in-memory Signal the merge wants. */
 function persistedSignalToSignal(row: TransactionSignal): Signal {
@@ -385,19 +395,16 @@ export async function runBackfill(
               (c) => c.id !== txn.id,
             );
 
-            // Prior fallback observations, loaded BEFORE re-deriving so they can
-            // be merged in and so the write below knows to keep their rows. A
-            // forced re-ask deliberately ignores (and below, deletes) them.
+            // Loaded BEFORE re-deriving: they say what the row's type rests on,
+            // and the prior fallback answers are merged in below.
+            const priorSignals = (
+              await TransactionSignal.findAll({ where: { transactionId: txn.id } })
+            ).map(persistedSignalToSignal);
+            // The write below keeps these rows. A forced re-ask deliberately
+            // ignores (and below, deletes) them.
             const priorFallbackSignals = flags.forceFallbackReask
               ? []
-              : (
-                  await TransactionSignal.findAll({
-                    where: {
-                      transactionId: txn.id,
-                      source: { [Op.in]: PRESERVED_SIGNAL_SOURCES },
-                    },
-                  })
-                ).map(persistedSignalToSignal);
+              : priorSignals.filter((s) => FALLBACK_SIGNAL_SOURCES.includes(s.source));
 
             const enriched = await enrichTransaction({
               raw: {
@@ -418,6 +425,12 @@ export async function runBackfill(
               recurringHistory,
               relationshipCandidates,
               selfId: txn.id,
+              // A reviewed row with no link was accepted, or unlinked, as it
+              // stands; a type the words do not state is no reason to link it.
+              storedTxnType:
+                txn.linkedTransactionId == null && txn.reviewedAt != null
+                  ? null
+                  : storedTxnTypeEvidence(txn, priorSignals),
               refundWindowDays: enrichmentRefundWindowDays,
               transferWindowDays: enrichmentTransferWindowDays,
               recurringMinSupport: enrichmentRecurringMinSupport,
@@ -426,6 +439,14 @@ export async function runBackfill(
 
             const merged = withPriorFallback(enriched, priorFallbackSignals);
             const f = merged.fields;
+            // The import's own ladder: a rule or a confident narrative decides, and
+            // short of those the row keeps the type it has evidence for. Read from
+            // the row at call time, because it is reloaded before the write.
+            const resolveTxnType = () =>
+              resolveImportedTxnType(
+                { txnTypeHint: storedTxnTypeEvidence(txn, priorSignals) },
+                merged,
+              );
 
             let willClearReview = false;
             if (
@@ -445,7 +466,7 @@ export async function runBackfill(
                   merchantRaw: txn.merchantRaw,
                   merchantClean: f.merchantClean,
                   merchantCanonical: f.merchantCanonical ?? null,
-                  txnType: f.txnType,
+                  txnType: resolveTxnType(),
                   autoSource: f.autoSource ?? null,
                   autoConfidence: f.autoConfidence ?? null,
                   signalsCount: enriched.signals.length,
@@ -465,7 +486,7 @@ export async function runBackfill(
                 merchantRaw: txn.merchantRaw,
                 merchantClean: f.merchantClean,
                 merchantCanonical: f.merchantCanonical,
-                txnType: f.txnType,
+                txnType: resolveTxnType(),
                 autoSource: f.autoSource,
                 autoConfidence: f.autoConfidence,
                 reviewFlagCleared: willClearReview,
@@ -483,6 +504,7 @@ export async function runBackfill(
             // pointer. Decide from the row as it is now, or that link reads as
             // missing and its type as a guess.
             await txn.reload();
+            const txnType = resolveTxnType();
 
             // An established link is the user's (or a whole pair); the matcher's
             // fresh guess never replaces or clears it.
@@ -492,7 +514,16 @@ export async function runBackfill(
                 attributes: ['id', 'linkedTransactionId'],
               }))?.linkedTransactionId === txn.id,
             );
-            let nextLinkedTransactionId = keepLink ? txn.linkedTransactionId : f.linkedTransactionId;
+            // A kept type keeps the link that goes with it when this run finds none:
+            // the purchase a refund points at, or the leg a half-linked transfer
+            // rests on. A type the evidence changed takes its old link with it.
+            const keptType =
+              txnType === txn.txnType &&
+              !GUESSED_TXN_TYPES.includes(txnType) &&
+              (txnType === 'refund' || txnType !== f.txnType);
+            let nextLinkedTransactionId = keepLink
+              ? txn.linkedTransactionId
+              : f.linkedTransactionId ?? (keptType ? txn.linkedTransactionId : null);
             // Only a link this run is about to CREATE gets the reverse pointer. A
             // half-link the matcher merely re-derives is left as it is: some of
             // those had their reverse pointer cleared on purpose by an older
@@ -511,19 +542,10 @@ export async function runBackfill(
                 // two-way links, so it does not write a one-sided one.
                 else nextLinkedTransactionId = txn.linkedTransactionId;
               }
-              const twoWay = keepLink || linkedAt != null;
-              // A two-way link is evidence the row is internal movement. A fresh
-              // re-derivation that can only GUESS the type (purchase/unknown) must
-              // not demote the `transfer`/`payment` the link established — prod
-              // had 78 linked rows demoted this way.
-              const keepType =
-                twoWay &&
-                GUESSED_TXN_TYPES.includes(f.txnType) &&
-                (txn.txnType === 'transfer' || txn.txnType === 'payment');
               txn.set({
                 merchantClean: f.merchantClean,
                 merchantCanonical: f.merchantCanonical,
-                txnType: keepType ? txn.txnType : f.txnType,
+                txnType,
                 autoSource: f.autoSource,
                 autoConfidence: f.autoConfidence,
                 autoCategory: category.name,
@@ -552,12 +574,14 @@ export async function runBackfill(
               // re-ask the prior fallback answer IS the thing being superseded,
               // so it goes too and the post-loop stages write a fresh one.
               await TransactionSignal.destroy({
-                where: flags.forceFallbackReask
-                  ? { transactionId: txn.id }
-                  : {
-                      transactionId: txn.id,
-                      source: { [Op.notIn]: PRESERVED_SIGNAL_SOURCES },
-                    },
+                where: {
+                  transactionId: txn.id,
+                  source: {
+                    [Op.notIn]: flags.forceFallbackReask
+                      ? [STATEMENT_SOURCE]
+                      : [STATEMENT_SOURCE, ...FALLBACK_SIGNAL_SOURCES],
+                  },
+                },
                 transaction: t,
               });
               await persistTransactionSignals(txn.id, enriched.signals, t);
@@ -615,7 +639,7 @@ export async function runBackfill(
                   memory,
                   accountVisibility: txn.visibility === 'shared' ? 'shared' : 'private',
                   accountIsCorp: accountEntity?.kind === 'corp',
-                  txnType: f.txnType,
+                  txnType,
                   // EXISTING row — it may carry a category a human chose, and
                   // the post-loop fallbacks must not overwrite it. The
                   // recompute at the top of this loop cannot cover them: it
@@ -630,7 +654,7 @@ export async function runBackfill(
               merchantRaw: txn.merchantRaw,
               merchantClean: f.merchantClean,
               merchantCanonical: f.merchantCanonical,
-              txnType: f.txnType,
+              txnType,
               autoSource: f.autoSource,
               autoConfidence: f.autoConfidence,
               reviewFlagCleared: willClearReview,

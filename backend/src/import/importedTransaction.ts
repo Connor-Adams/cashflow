@@ -33,6 +33,7 @@ import { narrativeTxnType } from './resolveRelationshipTxnType';
 import type { ColdRow } from './enrichment/aiBatchOverColdRows';
 import { persistSuggestedOrderLink, persistTransactionSignals } from './enrichment/persistSignals';
 import { businessForAccount } from './enrichment/corpBusinessDefault';
+import { GUESSED_TXN_TYPES } from './enrichment/storedTxnType';
 import type { EnrichmentResult, Signal, TxnType } from './enrichment/types';
 
 /** One cash row as an importer hands it over, after its own parsing and dedup. */
@@ -65,13 +66,6 @@ export interface ImportedTransactionContext {
   /** The household's only partner contact, stamped onto partner/shared splits. */
   solePartnerContactId?: number | null;
 }
-
-/**
- * Types the classifier falls back to when the narrative told it nothing: a
- * negative amount defaults to `purchase`, a positive one to `unknown`. Only
- * these may be overwritten when a link reveals the row was internal movement.
- */
-export const GUESSED_TXN_TYPES = ['purchase', 'unknown'];
 
 function ruleTxnType(signals: Signal[]): TxnType | null {
   return signals.find((s) => s.source === 'rule' && s.fields.txnType)?.fields.txnType ?? null;

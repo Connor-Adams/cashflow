@@ -34,6 +34,17 @@ test('pipeline applies normalize + detect-type for an unmatched merchant', async
   assert.equal(result.fields.reviewFlag, true);
 });
 
+test('pipeline records the type the source stated, and only that', async () => {
+  const typesFrom = async (over: Partial<EnrichInputs>) =>
+    (await enrichTransaction(baseInputs(over))).signals
+      .filter((s) => s.source === 'statement')
+      .map((s) => [s.confidence, s.fields.txnType]);
+  assert.deepEqual(await typesFrom({ overrideTxnType: 'refund' }), [['high', 'refund']]);
+  assert.deepEqual(await typesFrom({ txnTypeHint: 'transfer' }), [['medium', 'transfer']]);
+  assert.deepEqual(await typesFrom({ storedTxnType: 'refund' }), [], 'the row vouching for itself is not a source');
+  assert.deepEqual(await typesFrom({}), []);
+});
+
 test('pipeline applies rule and clears review flag', async () => {
   const result = await enrichTransaction(baseInputs({
     rules: [rule({ id: 1, merchantPattern: 'STARBUCKS', category: 'Dining' })],
