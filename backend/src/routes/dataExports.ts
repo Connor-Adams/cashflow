@@ -22,6 +22,7 @@ import { Router, type Request, type Response } from 'express';
 import { Op } from 'sequelize';
 import { DataExport } from '../models/DataExport';
 import { requireAuth, currentAuth } from '../auth/middleware';
+import { apiReadLimiter, apiWriteLimiter } from './apiRateLimit';
 import { runUserDataExport } from '../jobs/definitions/userDataExport';
 import { buildSignedParams, verifySignedParams } from '../services/signedUrl';
 import { openExportStream } from '../services/dataExportArchive';
@@ -119,7 +120,7 @@ async function findOwnExport(req: Request, res: Response): Promise<DataExport | 
 // GET /api/me/exports
 // ---------------------------------------------------------------------------
 
-router.get('/exports', async (req, res, next) => {
+router.get('/exports', apiReadLimiter, async (req, res, next) => {
   try {
     const auth = currentAuth(req);
     await failInterruptedExports(auth.user.id);
@@ -137,7 +138,7 @@ router.get('/exports', async (req, res, next) => {
 // POST /api/me/export
 // ---------------------------------------------------------------------------
 
-router.post('/export', async (req, res, next) => {
+router.post('/export', apiWriteLimiter, async (req, res, next) => {
   try {
     const auth = currentAuth(req);
     const userId = auth.user.id;
@@ -192,7 +193,7 @@ router.post('/export', async (req, res, next) => {
 // GET /api/me/export/:id
 // ---------------------------------------------------------------------------
 
-router.get('/export/:id', async (req, res, next) => {
+router.get('/export/:id', apiReadLimiter, async (req, res, next) => {
   try {
     const row = await findOwnExport(req, res);
     if (!row) return;
@@ -207,7 +208,7 @@ router.get('/export/:id', async (req, res, next) => {
 // GET /api/me/export/:id/download
 // ---------------------------------------------------------------------------
 
-router.get('/export/:id/download', async (req, res, next) => {
+router.get('/export/:id/download', apiReadLimiter, async (req, res, next) => {
   try {
     const row = await findOwnExport(req, res);
     if (!row) return;
