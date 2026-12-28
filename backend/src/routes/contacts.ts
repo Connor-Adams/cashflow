@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { Account, Contact, Reimbursement, Transaction } from '../models';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere, visibleTransactionWhere } from '../auth/scope';
+import { householdWhere, visibleAccountWhere, visibleTransactionWhere } from '../auth/scope';
 import { resolveHouseholdToday } from '../time/householdToday';
 import { apiReadLimiter, apiWriteLimiter } from './apiRateLimit';
 import { findOrCreateContactByName } from '../contacts/findOrCreateContact';
@@ -94,7 +94,7 @@ router.get('/', async (req, res, next) => {
 
 /**
  * Self-account auto-suggest. Returns contacts whose name tokens overlap the
- * current user's name tokens or any household account name tokens. The user
+ * current user's name tokens or the name tokens of an account they can see. The user
  * then confirms via PATCH /:id { isSelf: true }, after which the contact is
  * excluded from the transfer-link pass permanently.
  *
@@ -116,9 +116,9 @@ router.get('/self-suggestions', apiReadLimiter, async (req, res, next) => {
     // Tokenize the current user's display name.
     const userNameTokens = tokenize(user.displayName ?? '');
 
-    // Tokenize all household account names.
+    // Tokenize the account names the caller may see: the reason quotes them.
     const accountRows = await Account.findAll({
-      where: { householdId },
+      where: { ...visibleAccountWhere(req), householdId },
       attributes: ['name'],
     });
     const accountNameTokens = accountRows.flatMap((a) => tokenize(a.name));
