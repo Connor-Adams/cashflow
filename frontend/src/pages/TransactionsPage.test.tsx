@@ -595,6 +595,57 @@ describe('TransactionsPage links from other pages (#58)', () => {
   })
 })
 
+describe('TransactionsPage row editing', () => {
+  const rows = [
+    makeTransaction({ id: 1, merchantClean: 'First', status: 'posted' }),
+    makeTransaction({ id: 2, merchantClean: 'Second', status: 'posted' }),
+  ]
+
+  it('keeps unsaved edits in other rows when one row is saved', async () => {
+    let list = rows
+    mockList({ rows })
+    const base = vi.mocked(api.getJson).getMockImplementation()!
+    // Like the server: every load returns fresh objects.
+    vi.mocked(api.getJson).mockImplementation(async (path: string) =>
+      path.startsWith('/api/transactions?')
+        ? { data: list.map((r) => ({ ...r })), page: 1, pageSize: 25, total: 2 }
+        : base(path),
+    )
+    vi.mocked(api.patchJson).mockImplementation(async () => {
+      list = [{ ...rows[0], pctMeOverride: 0.4 }, rows[1]]
+      return {}
+    })
+    renderPage()
+    await userEvent.type(await screen.findByLabelText(/my share override for transaction 1/i), '40.0')
+    await userEvent.type(screen.getByLabelText(/my share override for transaction 2/i), '70')
+    await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0])
+    await waitFor(() =>
+      expect(screen.getByLabelText(/my share override for transaction 1/i)).toHaveValue('40'),
+    )
+    expect(screen.getByLabelText(/my share override for transaction 2/i)).toHaveValue('70')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it('shows an error and keeps the edit when saving a row fails', async () => {
+    mockList({ rows: [rows[0]] })
+    vi.mocked(api.patchJson).mockRejectedValue(new Error('Database is down'))
+    renderPage()
+    await userEvent.type(await screen.findByLabelText(/my share override for transaction 1/i), '40')
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText('Database is down')).toBeInTheDocument()
+    expect(screen.getByLabelText(/my share override for transaction 1/i)).toHaveValue('40')
+  })
+
+  it('shows an error when clearing a multiway split fails', async () => {
+    mockList({ rows: [makeTransaction({ id: 1, merchantClean: 'First', status: 'posted', splitOverride: 'multiway' })] })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"Split is locked"}', { status: 409 })))
+    renderPage()
+    await userEvent.click(await screen.findByRole('button', { name: 'Clear split' }))
+    expect(await screen.findByText('Split is locked')).toBeInTheDocument()
+    vi.unstubAllGlobals()
+  })
+})
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }

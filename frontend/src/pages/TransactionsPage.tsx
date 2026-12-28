@@ -1996,6 +1996,35 @@ export function TransactionsPage() {
   )
 }
 
+/** The editable fields of a row, in the form its inputs hold them. */
+type RowDraft = {
+  cat: string
+  biz: string
+  taxOverride: TaxTreatment | ''
+  split: string
+  pctMe: string
+  pctPartner: string
+  visibility: 'private' | 'shared'
+  ownershipType: 'me' | 'partner' | 'shared' | 'contact'
+  ownershipContactId: string
+  counterpartyContactId: number | null
+}
+
+function rowDraft(t: Transaction, categoryPath: string): RowDraft {
+  return {
+    cat: categoryPath,
+    biz: t.businessOverride == null ? '' : t.businessOverride ? 'true' : 'false',
+    taxOverride: t.taxTreatmentOverride ?? '',
+    split: t.splitOverride ?? '',
+    pctMe: pctOverrideToInput(t.pctMeOverride),
+    pctPartner: pctOverrideToInput(t.pctPartnerOverride),
+    visibility: t.visibility ?? 'private',
+    ownershipType: t.ownershipType ?? 'me',
+    ownershipContactId: t.ownershipContactId != null ? String(t.ownershipContactId) : '',
+    counterpartyContactId: t.counterpartyContactId ?? null,
+  }
+}
+
 function TransactionRow({
   t,
   pathById,
@@ -2049,34 +2078,21 @@ function TransactionRow({
       (t.categoryOverride ?? ''),
     [pathById, t.categoryOverrideId, t.finalCategoryId, t.categoryOverride],
   )
-  const [cat, setCat] = useState(catBaseline)
-  const [biz, setBiz] = useState<string>(
-    t.businessOverride === null || t.businessOverride === undefined
-      ? ''
-      : t.businessOverride
-        ? 'true'
-        : 'false'
-  )
-  const [taxOverride, setTaxOverride] = useState<TaxTreatment | ''>(
-    t.taxTreatmentOverride ?? ''
-  )
-  const [split, setSplit] = useState(t.splitOverride ?? '')
-  const [pctMe, setPctMe] = useState(pctOverrideToInput(t.pctMeOverride))
-  const [pctPartner, setPctPartner] = useState(
-    pctOverrideToInput(t.pctPartnerOverride)
-  )
-  const [visibility, setVisibility] = useState<'private' | 'shared'>(
-    t.visibility ?? 'private'
-  )
-  const [ownershipType, setOwnershipType] = useState<
-    'me' | 'partner' | 'shared' | 'contact'
-  >(t.ownershipType ?? 'me')
-  const [ownershipContactId, setOwnershipContactId] = useState(
-    t.ownershipContactId != null ? String(t.ownershipContactId) : ''
-  )
-  const [counterpartyContactId, setCounterpartyContactId] = useState<number | null>(
-    t.counterpartyContactId ?? null,
-  )
+  // Every load of the list replaces every row object. Comparing the saved values
+  // by content keeps this row's unsaved edits when only another row changed.
+  const savedKey = JSON.stringify(rowDraft(t, catBaseline))
+  const saved = useMemo(() => JSON.parse(savedKey) as RowDraft, [savedKey])
+  const [saveCount, setSaveCount] = useState(0)
+  const [cat, setCat] = useState(saved.cat)
+  const [biz, setBiz] = useState(saved.biz)
+  const [taxOverride, setTaxOverride] = useState(saved.taxOverride)
+  const [split, setSplit] = useState(saved.split)
+  const [pctMe, setPctMe] = useState(saved.pctMe)
+  const [pctPartner, setPctPartner] = useState(saved.pctPartner)
+  const [visibility, setVisibility] = useState(saved.visibility)
+  const [ownershipType, setOwnershipType] = useState(saved.ownershipType)
+  const [ownershipContactId, setOwnershipContactId] = useState(saved.ownershipContactId)
+  const [counterpartyContactId, setCounterpartyContactId] = useState(saved.counterpartyContactId)
   const [status, setStatus] = useState<TransactionStatus>(t.status)
   const [reimburseOpen, setReimburseOpen] = useState(false)
   const rowConfirmAction = useConfirm()
@@ -2089,48 +2105,71 @@ function TransactionRow({
     isShareInputInvalid(pctMe, parsedPctMe) ||
     isShareInputInvalid(pctPartner, parsedPctPartner)
   const isDirty =
-    cat !== catBaseline ||
-    biz !==
-      (t.businessOverride === null || t.businessOverride === undefined
-        ? ''
-        : t.businessOverride
-          ? 'true'
-          : 'false') ||
-    taxOverride !== (t.taxTreatmentOverride ?? '') ||
-    split !== (t.splitOverride ?? '') ||
-    pctMe !== pctOverrideToInput(t.pctMeOverride) ||
-    pctPartner !== pctOverrideToInput(t.pctPartnerOverride) ||
-    visibility !== (t.visibility ?? 'private') ||
-    ownershipType !== (t.ownershipType ?? 'me') ||
-    ownershipContactId !== (t.ownershipContactId != null ? String(t.ownershipContactId) : '')
-    || (t.counterpartyContactId ?? null) !== counterpartyContactId
+    cat !== saved.cat ||
+    biz !== saved.biz ||
+    taxOverride !== saved.taxOverride ||
+    split !== saved.split ||
+    pctMe !== saved.pctMe ||
+    pctPartner !== saved.pctPartner ||
+    visibility !== saved.visibility ||
+    ownershipType !== saved.ownershipType ||
+    ownershipContactId !== saved.ownershipContactId ||
+    counterpartyContactId !== saved.counterpartyContactId
 
   const resetDraft = useCallback(() => {
-    setCat(catBaseline)
-    setBiz(
-      t.businessOverride === null || t.businessOverride === undefined
-        ? ''
-        : t.businessOverride
-          ? 'true'
-          : 'false'
-    )
-    setTaxOverride(t.taxTreatmentOverride ?? '')
-    setSplit(t.splitOverride ?? '')
-    setPctMe(pctOverrideToInput(t.pctMeOverride))
-    setPctPartner(pctOverrideToInput(t.pctPartnerOverride))
-    setVisibility(t.visibility ?? 'private')
-    setOwnershipType(t.ownershipType ?? 'me')
-    setOwnershipContactId(t.ownershipContactId != null ? String(t.ownershipContactId) : '')
-    setCounterpartyContactId(t.counterpartyContactId ?? null)
-    setStatus(t.status)
-    setRowLabels(t.labels ?? [])
+    setCat(saved.cat)
+    setBiz(saved.biz)
+    setTaxOverride(saved.taxOverride)
+    setSplit(saved.split)
+    setPctMe(saved.pctMe)
+    setPctPartner(saved.pctPartner)
+    setVisibility(saved.visibility)
+    setOwnershipType(saved.ownershipType)
+    setOwnershipContactId(saved.ownershipContactId)
+    setCounterpartyContactId(saved.counterpartyContactId)
     setAiSuggestion(null)
     setAiSuggestionId(null)
-  }, [t, catBaseline])
+  }, [saved])
 
+  // `saveCount` also resets after this row's own save, which may leave the saved
+  // values as they were, e.g. "40.0" typed over a stored 40.
   useEffect(() => {
     resetDraft()
-  }, [resetDraft])
+  }, [resetDraft, saveCount])
+
+  // Status and labels are written as soon as they change, so they are never a
+  // draft and always follow the server.
+  useEffect(() => {
+    setStatus(t.status)
+    setRowLabels(t.labels ?? [])
+  }, [t])
+
+  function reportFailure(title: string, e: unknown) {
+    rowToast.showToast({ title, variant: 'destructive' })
+    onError(e instanceof Error ? e.message : title)
+  }
+
+  async function saveDraft() {
+    // Only resolve + send categoryOverrideId when the category input actually
+    // changed from its server-side baseline, so an unrelated field edit never
+    // re-tags the row.
+    const catPatch = categoryFieldChanged(cat, saved.cat) ? await resolveCategoryPatch(cat) : {}
+    await onSave(t.id, {
+      ...catPatch,
+      businessOverride: biz === '' ? null : biz === 'true',
+      taxTreatmentOverride: taxOverride === '' ? null : taxOverride,
+      splitOverride: split || null,
+      pctMeOverride: parsedPctMe,
+      pctPartnerOverride: parsedPctPartner,
+      visibility,
+      ownershipType,
+      ownershipContactId: ownershipType === 'contact' ? Number(ownershipContactId) : null,
+      counterpartyContactId,
+      reviewFlag: false,
+      aiSuggestionId,
+    })
+    setSaveCount((n) => n + 1)
+  }
 
   async function changeStatus(next: TransactionStatus) {
     if (next === status) return
@@ -2153,11 +2192,7 @@ function TransactionRow({
       })
     } catch (e) {
       setStatus(previous)
-      rowToast.showToast({
-        title: "Couldn't update status. Try again.",
-        variant: 'destructive',
-      })
-      onError(e instanceof Error ? e.message : "Couldn't update status. Try again.")
+      reportFailure("Couldn't update status. Try again.", e)
     }
   }
 
@@ -2276,8 +2311,16 @@ function TransactionRow({
             <MultiwaySplitEditor
               amountAbs={Math.abs(Number(t.amount))}
               contacts={contacts}
-              onApply={(body) => void onSplitMultiway(body)}
-              onClear={() => void onClearMultiwaySplit()}
+              onApply={(body) =>
+                void onSplitMultiway(body).catch((e) =>
+                  reportFailure("Couldn't save the split. Try again.", e),
+                )
+              }
+              onClear={() =>
+                void onClearMultiwaySplit().catch((e) =>
+                  reportFailure("Couldn't clear the split. Try again.", e),
+                )
+              }
             />
           ) : (
           <div className="txnSplitPercents">
@@ -2504,29 +2547,8 @@ function TransactionRow({
                 onError('Pick a contact for contact-owned transactions.')
                 return
               }
-              // FIX 1: only resolve + send categoryOverrideId when the
-              // category input actually changed from its server-side baseline.
-              // Skipping it when unchanged prevents a bare leaf name from being
-              // re-resolved to a root category on an unrelated field edit.
-              // catBaseline is the full path derived from categoryOverrideId /
-              // finalCategoryId (or the raw string when the tree is absent).
-              const catChanged = categoryFieldChanged(cat, catBaseline)
-              void (catChanged ? resolveCategoryPatch(cat) : Promise.resolve({})).then((catPatch) =>
-                onSave(t.id, {
-                  ...catPatch,
-                  businessOverride: biz === '' ? null : biz === 'true',
-                  taxTreatmentOverride: taxOverride === '' ? null : taxOverride,
-                  splitOverride: split || null,
-                  pctMeOverride: parsedPctMe,
-                  pctPartnerOverride: parsedPctPartner,
-                  visibility,
-                  ownershipType,
-                  ownershipContactId:
-                    ownershipType === 'contact' ? Number(ownershipContactId) : null,
-                  counterpartyContactId,
-                  reviewFlag: false,
-                  aiSuggestionId,
-                })
+              void saveDraft().catch((e) =>
+                reportFailure("Couldn't save the transaction. Try again.", e),
               )
             }}
           >
