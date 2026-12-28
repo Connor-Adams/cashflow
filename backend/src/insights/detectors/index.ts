@@ -34,13 +34,15 @@ export type DetectorTransaction = {
   receiptCount: number;
 };
 
-export type DetectorSettlement = {
+/** What one contact owes in one currency, after split spend AND settlements. */
+export type DetectorPartnerBalance = {
   contactId: number;
   contactName: string;
-  direction: 'i_paid_partner' | 'partner_paid_me';
   currency: string;
-  /** Settlements are always stored positive — direction encodes the sign. */
-  amount: number;
+  /** Positive = the contact owes me, negative = I owe them (`partnerMath`). */
+  net: number;
+  /** The non-shared split transactions the balance includes. */
+  privateTransactionIds: number[];
 };
 
 export type DetectedInsight = {
@@ -102,10 +104,13 @@ function formatCurrency(amount: number, currency: string): string {
   return `${amount.toFixed(2)} ${currency}`;
 }
 
-/** Cap on contributing-transaction-id lists embedded in metadata, so a
- *  merchant/category with a huge number of matching rows doesn't bloat the
- *  stored payload. Callers also emit a `*Total` count alongside the capped
- *  list so the UI can render "and N more" instead of silently truncating. */
+/** Cap on the contributing-transaction-id lists the UI renders as links.
+ *  Callers also emit a `*Total` count alongside the capped list so the UI can
+ *  render "and N more" instead of silently truncating.
+ *
+ *  Never cap `metadata.transactionIds`: that list decides who may read the
+ *  insight (`insights/visibility.ts`), so it must name EVERY transaction the
+ *  finding was computed from, comparison months included. */
 const MAX_METADATA_IDS = 20;
 
 function capIds(ids: number[]): { ids: number[]; total: number } {
@@ -208,6 +213,7 @@ export function detectMerchantSpendSpike(
     currency: string;
     current: number;
     currentIds: number[];
+    priorIds: number[];
     priorByMonth: Map<string, number>;
   };
   const buckets = new Map<string, Bucket>();
@@ -223,7 +229,7 @@ export function detectMerchantSpendSpike(
     const key = `${row.currency}|${merch.toLowerCase()}`;
     let bucket = buckets.get(key);
     if (!bucket) {
-      bucket = { merchant: merch, currency: row.currency, current: 0, currentIds: [], priorByMonth: new Map() };
+      bucket = { merchant: merch, currency: row.currency, current: 0, currentIds: [], priorIds: [], priorByMonth: new Map() };
       buckets.set(key, bucket);
     }
     const absAmt = Math.abs(row.amount);
@@ -231,6 +237,7 @@ export function detectMerchantSpendSpike(
       bucket.current += absAmt;
       bucket.currentIds.push(row.id);
     } else {
+      bucket.priorIds.push(row.id);
       bucket.priorByMonth.set(month, (bucket.priorByMonth.get(month) ?? 0) + absAmt);
     }
   }
@@ -263,6 +270,7 @@ export function detectMerchantSpendSpike(
         priorAvg,
         multiplier,
         priorMonths: priorMonthsArray(bucket.priorByMonth),
+        transactionIds: [...bucket.currentIds, ...bucket.priorIds],
         currentIds: cappedCurrentIds.ids,
         currentIdsTotal: cappedCurrentIds.total,
         threshold: { multiplier: SPIKE_MULT, minCurrent: SPIKE_MIN_CURRENT },
@@ -368,6 +376,7 @@ export function detectRecurringIncrease(
         priorAmount: priorAvg,
         currentAmount: currentBucket.sum,
         currentMonth: currentKey,
+        transactionIds: [...bucket.byMonth.values()].flatMap((m) => m.ids),
         supportingTransactionIds: cappedCurrentIds.ids,
         supportingTransactionIdsTotal: cappedCurrentIds.total,
         priorMonths,
@@ -437,6 +446,7 @@ export function detectUnusualCategorySpend(
     currency: string;
     current: number;
     currentIds: number[];
+    priorIds: number[];
     priorByMonth: Map<string, number>;
   };
   const buckets = new Map<string, Bucket>();
@@ -456,6 +466,7 @@ export function detectUnusualCategorySpend(
         currency: row.currency,
         current: 0,
         currentIds: [],
+        priorIds: [],
         priorByMonth: new Map(),
       };
       buckets.set(key, bucket);
@@ -465,6 +476,7 @@ export function detectUnusualCategorySpend(
       bucket.current += absAmt;
       bucket.currentIds.push(row.id);
     } else {
+      bucket.priorIds.push(row.id);
       bucket.priorByMonth.set(month, (bucket.priorByMonth.get(month) ?? 0) + absAmt);
     }
   }
@@ -496,6 +508,7 @@ export function detectUnusualCategorySpend(
         priorAvg,
         multiplier,
         priorMonths: priorMonthsArray(bucket.priorByMonth),
+        transactionIds: [...bucket.currentIds, ...bucket.priorIds],
         currentIds: cappedCurrentIds.ids,
         currentIdsTotal: cappedCurrentIds.total,
         threshold: { multiplier: CATEGORY_MULT, minCurrent: CATEGORY_MIN_CURRENT },
@@ -511,7 +524,7 @@ export function detectUnusualCategorySpend(
  * One day of the projected cash-balance series the forecast engine produces
  * (`buildForecast().dailyPoints`). The orchestrator computes this per currency
  * and passes it in as plain rows so the detector stays DB-free — mirroring how
- * `loadTransactions`/`loadSettlements` shape DB data into detector inputs.
+ * `loadTransactions`/`loadPartnerBalances` shape DB data into detector inputs.
  */
 export type DetectorRunwayPoint = {
   /** ISO YYYY-MM-DD. */
@@ -635,7 +648,7 @@ export function detectCategoryTrend(
   const windowSet = new Set(windowKeys);
   const windowEndKey = windowKeys[windowKeys.length - 1];
 
-  type Bucket = { category: string; currency: string; byMonth: Map<string, number> };
+  type Bucket = { category: string; currency: string; ids: number[]; byMonth: Map<string, number> };
   const buckets = new Map<string, Bucket>();
 
   for (const row of rows) {
@@ -646,9 +659,10 @@ export function detectCategoryTrend(
     const key = `${row.currency}|${row.finalCategory.toLowerCase()}`;
     let bucket = buckets.get(key);
     if (!bucket) {
-      bucket = { category: row.finalCategory, currency: row.currency, byMonth: new Map() };
+      bucket = { category: row.finalCategory, currency: row.currency, ids: [], byMonth: new Map() };
       buckets.set(key, bucket);
     }
+    bucket.ids.push(row.id);
     bucket.byMonth.set(month, (bucket.byMonth.get(month) ?? 0) + Math.abs(row.amount));
   }
 
@@ -707,6 +721,7 @@ export function detectCategoryTrend(
         category: bucket.category,
         currency: bucket.currency,
         windowEndMonth: windowEndKey,
+        transactionIds: bucket.ids,
         monthlyTotals: series,
         risePct: pct,
         slope,
@@ -726,49 +741,41 @@ export function detectCategoryTrend(
 export const SETTLEMENT_MIN_NET = 100;
 export const SETTLEMENT_CRITICAL_NET = 1000;
 
+/**
+ * Flags a partner balance that is large enough to be worth settling.
+ *
+ * Takes the real balance (split spend net of settlements), never settlement
+ * rows on their own: a payment that squares a debt is not itself a debt.
+ */
 export function detectSettlementImbalance(
-  rows: DetectorSettlement[],
+  balances: DetectorPartnerBalance[],
 ): DetectedInsight[] {
-  type Bucket = { contactId: number; contactName: string; currency: string; net: number };
-  const buckets = new Map<string, Bucket>();
-  for (const row of rows) {
-    const key = `${row.contactId}|${row.currency}`;
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = {
-        contactId: row.contactId,
-        contactName: row.contactName,
-        currency: row.currency,
-        net: 0,
-      };
-      buckets.set(key, bucket);
-    }
-    const signed = row.direction === 'i_paid_partner' ? row.amount : -row.amount;
-    bucket.net += signed;
-  }
   const out: DetectedInsight[] = [];
-  for (const bucket of buckets.values()) {
-    const absNet = Math.abs(bucket.net);
+  for (const balance of balances) {
+    const absNet = Math.abs(balance.net);
     if (absNet < SETTLEMENT_MIN_NET) continue;
-    const direction = bucket.net > 0 ? 'partner_owes_you' : 'you_owe_partner';
+    const direction = balance.net > 0 ? 'partner_owes_you' : 'you_owe_partner';
     const severity: InsightSeverity = absNet >= SETTLEMENT_CRITICAL_NET ? 'critical' : 'warning';
     const phrase = direction === 'partner_owes_you'
-      ? `${bucket.contactName} owes you ${formatCurrency(absNet, bucket.currency)} net`
-      : `You owe ${bucket.contactName} ${formatCurrency(absNet, bucket.currency)} net`;
+      ? `${balance.contactName} owes you ${formatCurrency(absNet, balance.currency)} net`
+      : `You owe ${balance.contactName} ${formatCurrency(absNet, balance.currency)} net`;
     out.push({
       type: 'settlement_imbalance',
       severity,
-      title: `Settlement imbalance with ${bucket.contactName}`,
+      title: `Settlement imbalance with ${balance.contactName}`,
       description: `${phrase}. Review your partner settlements to record the offsetting payment.`,
       entityType: 'contact',
-      entityId: bucket.contactId,
-      fingerprint: `settlement:${bucket.contactId}:${bucket.currency}`,
+      entityId: balance.contactId,
+      fingerprint: `settlement:${balance.contactId}:${balance.currency}`,
       metadata: {
-        contactId: bucket.contactId,
-        contactName: bucket.contactName,
-        currency: bucket.currency,
+        contactId: balance.contactId,
+        contactName: balance.contactName,
+        currency: balance.currency,
         netAmount: absNet,
         direction,
+        // Only the private splits, not every split ever made: they alone
+        // decide who may read this, and the balance covers all history.
+        transactionIds: balance.privateTransactionIds,
         threshold: { minNet: SETTLEMENT_MIN_NET, criticalNet: SETTLEMENT_CRITICAL_NET },
       },
     });

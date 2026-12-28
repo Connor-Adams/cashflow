@@ -22,15 +22,36 @@ import { currentAuth } from '../auth/middleware';
 
 /** The subset of an `Insight` needed to resolve its backing transactions. */
 export type InsightVisibilityFields = {
+  type: string;
   entityType: string | null;
   entityId: number | null;
   metadata: unknown;
 };
 
 /**
- * Several detectors put the transactions behind a finding in
- * `metadata.transactionIds` (see detectDuplicateTransactions). Anything else
- * yields an empty list rather than a partial one.
+ * Findings whose text quotes totals over many transactions. These detectors
+ * record every contributing id in `metadata.transactionIds`; rows written
+ * before they did carry none, so there is no telling whose spend such a row
+ * describes. It stays hidden until the next detector run rewrites it.
+ */
+const TRANSACTION_AGGREGATE_TYPES: ReadonlySet<string> = new Set([
+  'merchant_spend_spike',
+  'recurring_increase',
+  'unusual_category_spend',
+  'category_trend',
+]);
+
+function hasUnknownBacking(row: InsightVisibilityFields): boolean {
+  return (
+    TRANSACTION_AGGREGATE_TYPES.has(row.type)
+    && supportingIdsFromMetadata(row.metadata).length === 0
+  );
+}
+
+/**
+ * Detectors put the transactions behind a finding in
+ * `metadata.transactionIds`. Anything else yields an empty list rather than a
+ * partial one.
  */
 export function supportingIdsFromMetadata(metadata: unknown): number[] {
   if (metadata == null || typeof metadata !== 'object') return [];
@@ -44,11 +65,12 @@ export function supportingIdsFromMetadata(metadata: unknown): number[] {
  * detectors record them:
  *
  * - `entityType === 'transaction'` → `entityId` (e.g. detectMissingReceipt)
- * - `metadata.transactionIds` (e.g. detectDuplicateTransactions), read with
+ * - `metadata.transactionIds` (duplicates, spikes, trends, and the private
+ *   splits inside a settlement_imbalance), read with
  *   {@link supportingIdsFromMetadata}
  *
- * An empty list means the insight is a household-level fact (cash_runway_low,
- * settlement_imbalance) with no single transaction behind it.
+ * An empty list means the insight is a household-level fact (cash_runway_low)
+ * with no single transaction behind it, unless {@link hasUnknownBacking}.
  */
 export function backingTransactionIds(row: InsightVisibilityFields): number[] {
   const ids = new Set<number>(supportingIdsFromMetadata(row.metadata));
@@ -60,7 +82,7 @@ export function backingTransactionIds(row: InsightVisibilityFields): number[] {
 
 /**
  * Core of the filter: keeps the rows whose every backing transaction matches
- * `transactionScope`. Shared by the request-scoped and user-scoped entry
+ * `transactionScope`, and drops the rows whose backing is unknown. Shared by the request-scoped and user-scoped entry
  * points below so the two can never drift apart.
  *
  * Visibility is resolved in a SINGLE batched query over the union of every
@@ -70,9 +92,10 @@ async function filterInsightsByTransactionScope<T extends InsightVisibilityField
   transactionScope: WhereOptions,
   rows: readonly T[],
 ): Promise<T[]> {
-  const backing = rows.map(backingTransactionIds);
+  const known = rows.filter((row) => !hasUnknownBacking(row));
+  const backing = known.map(backingTransactionIds);
   const allIds = [...new Set(backing.flat())];
-  if (allIds.length === 0) return [...rows];
+  if (allIds.length === 0) return known;
 
   // One query for every backing id across every row. `attributes: ['id']`
   // selects no JSON column, so there is nothing for a dialect to mis-parse.
@@ -82,15 +105,15 @@ async function filterInsightsByTransactionScope<T extends InsightVisibilityField
   });
   const visibleIds = new Set<number>(visibleRows.map((t) => t.id));
 
-  return rows.filter((_row, i) => backing[i].every((id) => visibleIds.has(id)));
+  return known.filter((_row, i) => backing[i].every((id) => visibleIds.has(id)));
 }
 
 /**
  * Drops the insights whose backing transactions the requesting user may not
  * see. Semantics:
  *
- * - No backing transaction ids → passes through. Household-level facts are not
- *   derived from anyone's private data.
+ * - No backing transaction ids → passes through as a household-level fact,
+ *   except for a finding that must have some ({@link hasUnknownBacking}).
  * - Has backing ids → kept only if EVERY one of them is visible to `req`'s
  *   user under the same rule `visibleTransactionWhere` applies to reads.
  *   Deliberately conservative: a partially-visible insight would still leak

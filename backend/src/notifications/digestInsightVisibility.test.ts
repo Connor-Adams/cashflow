@@ -91,7 +91,7 @@ async function createInsight(opts: {
   const row = await models.Insight.create({
     householdId: HOUSEHOLD_ID,
     userId: null,
-    type: (opts.type ?? 'merchant_spend_spike') as never,
+    type: (opts.type ?? 'missing_receipt') as never,
     severity: opts.severity ?? 'warning',
     title: opts.title,
     description: `${opts.title} description`,

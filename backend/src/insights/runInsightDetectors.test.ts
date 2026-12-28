@@ -497,23 +497,36 @@ test('sweep reports an accurate resolved count', async () => {
 
 test('a resolved row whose finding recurs round-trips: open -> resolved -> open again', async () => {
   const now = new Date('2026-05-15T12:00:00Z');
-  const { householdId } = await seedHousehold('A');
+  const { householdId, accountId } = await seedHousehold('A');
   const contact = await models.Contact.create({ householdId, name: 'Jamie' });
 
-  const seedSettlement = (amount: number) =>
-    models.PartnerSettlement.create({
-      householdId,
-      recordedByUserId: null,
-      contactId: contact.id,
-      direction: 'i_paid_partner',
-      currency: 'CAD',
-      amount: amount.toFixed(4),
-      settledDate: '2026-05-01',
-      notes: null,
-    });
+  /** A purchase I paid for in full on Jamie's behalf: Jamie owes me `amount`. */
+  const seedJamiesPurchase = async (amount: number) => {
+    const id = await createTxn(householdId, accountId, '2026-05-01', 'Hotel', -amount);
+    await models.Transaction.update(
+      {
+        ownershipType: 'contact',
+        ownershipContactId: contact.id,
+        myShareAmount: '0.0000',
+        partnerShareAmount: (-amount).toFixed(4),
+      },
+      { where: { id } },
+    );
+    // Not this test's subject: keep the missing-receipt detector quiet.
+    await models.Receipt.create({
+      transactionId: id,
+      storedFilename: `r-${id}.pdf`,
+      originalName: 'r.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 1,
+    } as never);
+  };
+
+  // Cash in the account, so the purchases do not also trip cash_runway_low.
+  await createTxn(householdId, accountId, '2026-04-30', 'Employer', 10_000, null, 'income');
 
   // 1. Finding present: an imbalance over the $100 threshold -> open.
-  const s1 = await seedSettlement(500);
+  await seedJamiesPurchase(500);
   const first = await runDetectorsForHousehold(householdId, { now });
   assert.equal(first.created, 1);
   let row = await models.Insight.findOne({ where: { householdId, type: 'settlement_imbalance' } });
@@ -521,9 +534,17 @@ test('a resolved row whose finding recurs round-trips: open -> resolved -> open 
   assert.equal(row!.status, 'open');
   assert.equal(row!.fingerprint, `settlement:${contact.id}:CAD`);
 
-  // 2. Finding gone: settle up (no outstanding settlement rows left) -> the
-  //    sweep resolves it.
-  await s1.destroy();
+  // 2. Finding gone: Jamie pays the debt off -> the sweep resolves it.
+  await models.PartnerSettlement.create({
+    householdId,
+    recordedByUserId: null,
+    contactId: contact.id,
+    direction: 'partner_paid_me',
+    currency: 'CAD',
+    amount: '500.0000',
+    settledDate: '2026-05-02',
+    notes: null,
+  });
   const second = await runDetectorsForHousehold(householdId, { now });
   assert.equal(second.resolved, 1);
   await row!.reload();
@@ -531,7 +552,7 @@ test('a resolved row whose finding recurs round-trips: open -> resolved -> open 
 
   // 3. Finding returns: fall back out of balance with the SAME contact/currency
   //    fingerprint -> must reopen, not stay silently resolved.
-  await seedSettlement(750);
+  await seedJamiesPurchase(750);
   const third = await runDetectorsForHousehold(householdId, { now });
   assert.equal(third.reopened, 1, 'the recurring imbalance must be counted as reopened');
   assert.equal(third.created, 0, 'same fingerprint — must not create a duplicate row');
