@@ -9,7 +9,8 @@
  *     already has data.
  *   - POST /api/sync/restore with mode=replace is rejected (400) and wipes
  *     nothing — replace mode was removed.
- *   - POST /api/sync/restore (merge) restores into an empty household.
+ *   - POST /api/sync/restore (merge) restores into an empty household,
+ *     nested categories and rule actions included.
  *   - Wrong passphrase / tampered bundle / wrong size are rejected.
  *   - Cross-household isolation: a bundle from user A restored by
  *     user B lands in user B's household, never bleeding rows back.
@@ -204,6 +205,38 @@ before(async () => {
     merchant: 'Bookstore',
     amount: '21.00',
   });
+  // Nested categories (the transactions above already created "Food") and a rule
+  // with a JSON column: neither survived a restore before schemaVersion 2.
+  const models = await import('../../src/models');
+  const food = await models.Category.findOne({
+    where: { householdId: primary.householdId, name: 'Food' },
+  });
+  assert.ok(food, 'the seeded transactions created the Food category');
+  await models.Category.create({
+    householdId: primary.householdId,
+    parentId: food.id,
+    name: 'Restaurants',
+    icon: null,
+    taxTreatment: 'deductible',
+  });
+  await models.Rule.create({
+    householdId: primary.householdId,
+    createdByUserId: primary.userId,
+    merchantPattern: 'Coffee',
+    matchKind: 'substring',
+    priority: 1,
+    category: 'Restaurants',
+    isBusiness: false,
+    splitType: 'me',
+    pctMe: null,
+    pctPartner: null,
+    effectiveFrom: null,
+    effectiveTo: null,
+    actions: [
+      { type: 'set_category', payload: { category: 'Restaurants' } },
+      { type: 'set_txn_type', payload: { txnType: 'purchase' } },
+    ],
+  } as never);
 
   // An owner whose household is EMPTY — the only valid merge-restore target.
   const fresh = await seed('Fresh', { noAccount: true });
@@ -240,7 +273,7 @@ test('POST /api/sync/backup returns an encrypted bundle + counts', async () => {
   assert.equal(res.status, 200);
   assert.ok(typeof res.body.bundle === 'string' && res.body.bundle.length > 0, 'has bundle');
   assert.equal(res.body.bundleVersion, 1);
-  assert.equal(res.body.schemaVersion, 1);
+  assert.equal(res.body.schemaVersion, 2);
   assert.ok(res.body.tableCounts.accounts >= 1, 'accounts in counts');
   assert.equal(res.body.tableCounts.transactions, 2);
   assert.ok(res.body.rowCount >= 3);
@@ -268,7 +301,7 @@ test('POST /api/sync/restore/preview decrypts without writing', async () => {
     });
   assert.equal(preview.status, 200);
   assert.equal(preview.body.sourceHouseholdId, primaryHouseholdId);
-  assert.equal(preview.body.schemaVersion, 1);
+  assert.equal(preview.body.schemaVersion, 2);
   assert.equal(preview.body.tableCounts.transactions, 2);
 
   // Verify writing did NOT happen: primary still has exactly 2 txns.
@@ -362,6 +395,25 @@ test('cross-household: bundle from primary merge-restored into an empty househol
     where: { householdId: freshHouseholdId },
   });
   assert.equal(freshCount, restore.body.inserted.transactions, 'fresh household has restored rows');
+
+  // The category tree, and the ids that point into it, follow the restored rows.
+  const inFresh = { householdId: freshHouseholdId };
+  const food = await models.Category.findOne({ where: { ...inFresh, name: 'Food' } });
+  const nested = await models.Category.findOne({ where: { ...inFresh, name: 'Restaurants' } });
+  assert.ok(food && nested);
+  assert.equal(nested.parentId, food.id);
+  assert.equal(nested.nameKey, 'restaurants');
+  assert.equal(nested.taxTreatment, 'deductible');
+  const coffee = await models.Transaction.findOne({
+    where: { ...inFresh, merchantRaw: 'Coffee Co' },
+  });
+  assert.equal(coffee?.finalCategoryId, food.id);
+  const rule = await models.Rule.findOne({ where: inFresh });
+  assert.equal(rule?.categoryId, nested.id);
+  assert.deepEqual(rule?.actions, [
+    { type: 'set_category', payload: { category: 'Restaurants' } },
+    { type: 'set_txn_type', payload: { txnType: 'purchase' } },
+  ]);
 
   // Primary's count must be unchanged by the restore into Fresh.
   const primaryAfter = await models.Transaction.count({

@@ -40,7 +40,7 @@ A bundle is a base64-encoded binary envelope:
 
 ```jsonc
 {
-  "schemaVersion": 1,              // bumps when the table set or row shape changes
+  "schemaVersion": 2,              // bumps when the table set or row shape changes
   "createdAt": "2026-05-26T...",   // ISO timestamp
   "origin": "cashflow/0.0.0",      // package version that wrote it
   "sourceHouseholdId": 42,         // source household, for forensics
@@ -58,7 +58,8 @@ Two version axes exist on purpose:
 - `version` (envelope) → rotate for crypto/format changes.
 - `schemaVersion` (payload) → rotate for table-set / column changes.
 
-Restore refuses a `schemaVersion` higher than the running code.
+Restore refuses a `schemaVersion` higher than the running code. A lower
+one always restores; see "Older bundles" below.
 
 ## API surface
 
@@ -107,17 +108,47 @@ Tables explicitly **out of scope** for V1:
 
 Add new tables by appending to `TABLES` and bumping `BUNDLE_SCHEMA_VERSION`.
 
+Each entry lists its columns by hand. `tables.test.ts` compares the list with
+the Sequelize model and fails when a column is neither in `columns` nor in
+`omitted`, so a migration that adds a column forces a decision. Left out on
+purpose:
+
+- `accounts.bank_account_number_encrypted` and `bank_account_number_hash` use
+  this server's key and are unreadable anywhere else. A restored account
+  therefore has no bank number: an import that finds its account by number
+  creates a new one, so pick the account yourself for the first import.
+- `contacts.user_id` links a contact to a member login. Users are not in the
+  bundle. A partner contact is linked again when the partner accepts an
+  invite.
+
+`set_label` rule actions are dropped on restore, because labels are not in the
+bundle and the id would name some other label.
+
+## Older bundles
+
+`schemaVersion` 1 left out 21 columns that are carried now, including
+`categories.name_key`, which made every backup with two or more categories
+fail to restore. Those files are still good. On restore,
+`backend/src/sync/legacyRows.ts` derives what can be derived (`name_key`,
+`contacts.normalized_name`, category ids from category names, `rules.actions`,
+`transactions.source_tier`), and every other missing column gets its database
+default. Categories that share a name, possible until 2026-09-30, come back as
+one. What a version 1 file never held stays lost: category nesting and tax
+treatment, contact aliases and partner/self/loan flags, account notes and merge
+links, counterparty links and roles, tax treatment overrides, and rule actions
+other than category, business and split. Make a new backup after upgrading.
+
 ## Foreign-key remapping
 
 Primary keys are remapped on restore — the bundle's `id` collides with
 target-DB autoincrement values, so the target DB picks fresh ids and the
 restore code rewrites references column-by-column. The remap is driven
-by `FK_REMAP` in `restoreBundle.ts`. A reference whose target was not in
-the bundle is NULLed rather than left dangling.
+by each table's `references` in `tables.ts`. A reference whose target was
+not in the bundle is NULLed rather than left dangling.
 
-Self-referencing FK columns (`transactions.linked_transaction_id`, which
-pairs transfer legs and charge/refund) are listed in `SELF_REF_REMAP` and
-restored in two passes: each row is inserted with the column NULL, then,
+Self-references (`transactions.linked_transaction_id`, which pairs transfer
+legs and charge/refund, `categories.parent_id` and `accounts.merged_into_id`)
+are restored in two passes: each row is inserted with the column NULL, then,
 once the whole table is written, the column is UPDATEd to the target's
 new id from the id-remap — inside the same restore transaction. A link
 whose target was not in the bundle stays NULL.
@@ -155,6 +186,10 @@ use:
 - `backend/src/routes/sync.restoreMode.test.ts` — restore is merge-only:
   `mode=replace` and unknown modes are 400 and write nothing; merge into
   an empty household succeeds.
+- `backend/src/sync/tables.test.ts` — the spec accounts for every model
+  column and declares how every id column is remapped.
+- `backend/src/sync/restoreBundleRoundTrip.test.ts` — backup → restore
+  preserves every carried column, and version 1 bundles still restore.
 - `backend/src/sync/restoreBundleTransactionLinks.test.ts` — transfer /
   refund links are remapped to the restored rows' new ids.
 - `backend/test/integration/sync.test.ts` — end-to-end via the API:

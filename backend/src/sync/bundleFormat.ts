@@ -17,11 +17,11 @@
  * Versioning strategy:
  *   - `version` byte rotates when the binary envelope changes (algorithm
  *     change, KDF change, salt/IV size change).
- *   - The JSON payload also carries a `schemaVersion` field (currently 1)
- *     that rotates when the *table set* / *row shape* changes. Restore
- *     refuses a bundle whose schemaVersion is higher than the running
- *     code; restoring an older schemaVersion is allowed with explicit
- *     opt-in (currently a same-major-version check).
+ *   - The JSON payload also carries a `schemaVersion` field that rotates
+ *     when the *table set* / *row shape* changes. Restore refuses a bundle
+ *     whose schemaVersion is higher than the running code. An older one
+ *     always restores: a saved backup must stay usable (legacyRows.ts
+ *     fills in what it did not carry).
  *
  * The cloud sync work scoped for a later issue plugs into this module:
  *   - Replace `encryptBundle` / `decryptBundle` callsites with the same
@@ -41,8 +41,9 @@ const PBKDF2_ITERATIONS = 200_000;
 const PBKDF2_KEYLEN = 32;
 const PBKDF2_DIGEST = 'sha256';
 
-/** Bumped when the payload table set or row shape changes. */
-export const BUNDLE_SCHEMA_VERSION = 1;
+/** Bumped when the payload table set or row shape changes.
+ *  2: carries the 21 columns version 1 left out (see legacyRows.ts). */
+export const BUNDLE_SCHEMA_VERSION = 2;
 
 export interface BundlePayload {
   /** Internal payload version. Restore validates compatibility against
