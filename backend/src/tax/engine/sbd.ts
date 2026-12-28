@@ -2,8 +2,14 @@ import { Decimal, maxZero } from '../util/decimal';
 import type { CorpFiscalYear, RateTable } from './types';
 
 /**
- * SBD-eligible income = min(ABI, $500k limit reduced by AAII grind).
+ * SBD-eligible income = min(ABI, $500k limit reduced by AAII grind), never below 0.
  * Grind: limit -= max(0, (AAII - $50k) × $5)
+ *
+ * The split always adds back up to ABI: `eligible + generalRate === abi`. In a
+ * loss year nothing is eligible and `generalRate` is the (negative) loss itself,
+ * so buildT2's taxable income still nets it against investment income. A negative
+ * `eligible` would instead be taken off taxable income a second time, which left
+ * a positive general-rate residue: tax and GRIP on income that was never earned.
  */
 export function sbdEligibleIncome(abi: Decimal, aaii: Decimal, r: RateTable): {
   limit: Decimal;
@@ -12,8 +18,8 @@ export function sbdEligibleIncome(abi: Decimal, aaii: Decimal, r: RateTable): {
 } {
   const grind = maxZero(aaii.minus(r.corpAaiiGrindThreshold)).times(r.corpAaiiGrindRate);
   const limit = maxZero(r.corpSbdAnnualLimit.minus(grind));
-  const eligible = Decimal.min(abi, limit);
-  const generalRate = maxZero(abi.minus(eligible));
+  const eligible = maxZero(Decimal.min(abi, limit));
+  const generalRate = abi.minus(eligible);
   return { limit, eligible, generalRate };
 }
 

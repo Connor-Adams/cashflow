@@ -31,8 +31,13 @@ import { RATE_TABLES } from './brackets';
  *       business income is taxed at the PSB rate with no SBD, its non-salary
  *       expenses denied (s.18(1)(p)) and its salary deducted; totals gain
  *       `personalServicesBusinessIncome`.
+ *   7 — corporate loss years: the loss no longer turns into general-rate income,
+ *       so they carry no tax and add no GRIP. Corporate T2 deducts salary paid to
+ *       the owner outside PSB years too. Self-employed CPP shares the basic
+ *       exemption, the YMPE and the CPP2 band with employment income (Schedule 8
+ *       Part 5), and the base/enhanced split uses the year's own base rate.
  */
-export const ENGINE_VERSION = 6;
+export const ENGINE_VERSION = 7;
 
 /**
  * A digest over the engine version and every encoded rate constant.

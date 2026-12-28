@@ -39,11 +39,12 @@ uses only the first two).
   reduce by `pct * totalCost`. No quantity change, no realized event. The
   recipient receives `pct * old_basis` via a `transfer_in` written to its own
   stream at save time (AC#4).
-- **merger** (source stream) — the source position is disposed: record a
-  realized event for the cash consideration (`cashComponent * qty` as proceeds
-  against the proportional removed cost), then zero out the source position and
-  basis. The recipient receives `(old_basis - cash_proceeds)` via a
-  `transfer_in` on its own stream (AC#5).
+- **merger** (source stream) — a rollover: the source position and basis are
+  zeroed and the recipient receives `max(old_basis - cash_proceeds, 0)` via a
+  `transfer_in` on its own stream (AC#5). Shares alone realize nothing. Cash
+  (`cashComponent * qty`) records a realized event against
+  `min(cash_proceeds, old_basis)` of cost, so only cash above the whole basis is
+  a gain and a merger never realizes a loss.
 - **return_of_capital** — already implemented; reduces `totalCost` by
   `min(amount, totalCost)`, excess becomes an immediate deemed capital gain
   (AC#6).

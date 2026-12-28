@@ -23,9 +23,6 @@ export const RATE_TABLES: Record<number, RateTable> = {
   2024: RATES_2024,
   2025: RATES_2025,
   2026: RATES_2026,
-  // 2027 is a PROJECTION (2026 indexed by an assumed factor) so multi-year
-  // scenario chains can roll forward past the last published year. See
-  // rates-2027.ts before trusting any 2027 number.
   2027: RATES_2027,
 };
 
