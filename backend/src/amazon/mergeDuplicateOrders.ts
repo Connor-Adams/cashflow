@@ -1,4 +1,4 @@
-import { Op } from 'sequelize';
+import { Op, type Transaction as SqlTransaction } from 'sequelize';
 import { sequelize } from '../db';
 import { ExternalOrder, ExternalOrderItem, TransactionOrderLink, Receipt, ExternalOrderTender } from '../models';
 import { logger } from '../observability/logger';
@@ -124,25 +124,7 @@ export async function mergeDuplicateAmazonOrders(args: {
         );
 
         for (const loser of losers) {
-          // --- items: union onto the survivor, folding the same product into one line ---
-          const [survivorItems, loserItems] = await Promise.all([
-            ExternalOrderItem.findAll({ where: { externalOrderId: survivor.id }, transaction: t }),
-            ExternalOrderItem.findAll({ where: { externalOrderId: loser.id }, transaction: t }),
-          ]);
-          const twins = pairSameProducts(survivorItems, loserItems);
-          for (const item of loserItems) {
-            const twin = twins.get(item);
-            if (!twin) {
-              await item.update({ externalOrderId: survivor.id }, { transaction: t });
-              continue;
-            }
-            // Copy what only the losing item knows before discarding it, so a
-            // nightly merge never silently deletes a user's choice.
-            const patch = missingItemFields(twin, item);
-            if (isFullerTitle(item.title, twin.title)) patch.title = item.title;
-            if (Object.keys(patch).length > 0) await twin.update(patch as never, { transaction: t });
-            await item.destroy({ transaction: t });
-          }
+          await foldItems(survivor.id, loser.id, t);
 
           // --- transaction<->order links: re-parent, resolving same-transaction conflicts ---
           const loserLinks = await TransactionOrderLink.findAll({
@@ -201,6 +183,28 @@ export async function mergeDuplicateAmazonOrders(args: {
   }
 
   return { merged };
+}
+
+/** Union the loser's items onto the survivor, folding the same product into one line. */
+async function foldItems(survivorId: number, loserId: number, transaction: SqlTransaction): Promise<void> {
+  const [survivorItems, loserItems] = await Promise.all([
+    ExternalOrderItem.findAll({ where: { externalOrderId: survivorId }, transaction }),
+    ExternalOrderItem.findAll({ where: { externalOrderId: loserId }, transaction }),
+  ]);
+  const twins = pairSameProducts(survivorItems, loserItems);
+  for (const item of loserItems) {
+    const twin = twins.get(item);
+    if (!twin) {
+      await item.update({ externalOrderId: survivorId }, { transaction });
+      continue;
+    }
+    // Copy what only the losing item knows before discarding it, so a nightly
+    // merge never silently deletes a user's choice.
+    const patch = missingItemFields(twin, item);
+    if (isFullerTitle(item.title, twin.title)) patch.title = item.title;
+    if (Object.keys(patch).length > 0) await twin.update(patch as never, { transaction });
+    await item.destroy({ transaction });
+  }
 }
 
 /** The Gmail message id an ExternalOrder's rawPayload carries, or null. Every
