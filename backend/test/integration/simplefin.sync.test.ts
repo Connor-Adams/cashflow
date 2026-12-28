@@ -238,10 +238,11 @@ test('AC4: a CSV-imported txn with matching fingerprint is deduped, not re-inser
   const res = await authed.post('/api/simplefin/sync').send({});
   assert.equal(res.body.runs[0].inserted, 0);
   assert.equal(res.body.runs[0].skippedDuplicate, 1);
-  // Still exactly one row, and its sourceReference was backfilled with the SF id.
+  // Still exactly one row, and the feed's id is not written onto it: a later
+  // file that carries the bank's own reference must still match the row.
   const rows = await models.Transaction.findAll({ where: { accountId } });
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].sourceReference, 'STX-1');
+  assert.equal(rows[0].sourceReference, null);
 });
 
 test('AC11: a pending CSV txn matching a posted SimpleFIN txn is promoted, not duplicated', async () => {
@@ -290,7 +291,7 @@ test('AC11: a pending CSV txn matching a posted SimpleFIN txn is promoted, not d
   const rows = await models.Transaction.findAll({ where: { accountId } });
   assert.equal(rows.length, 1, 'promoted in place, not duplicated');
   assert.equal(rows[0].status, 'posted');
-  assert.equal(rows[0].sourceReference, 'STX-1');
+  assert.equal(rows[0].sourceReference, null);
 });
 
 test('AC8: a 401 from the access URL sets status=error and does not advance lastSyncedAt', async () => {
@@ -358,9 +359,8 @@ test('feed rows dated before the newest statement-imported row are not inserted'
   const { stableIdentityFingerprint, rowFingerprint } = await import(
     '../../src/import/fingerprint.js'
   );
-  // A statement import already holds the account through POSTED_DATE, under
-  // its own reference and wording, which commit-path dedup cannot pair with a
-  // SimpleFIN row.
+  // A statement import already holds the account through POSTED_DATE, so the
+  // feed adds nothing before that day, even a charge the statement lacks.
   const merchantRaw = 'STATEMENT WORDING';
   await models.Transaction.create({
     accountId,

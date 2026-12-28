@@ -36,6 +36,7 @@ async function seedBatch(opts: { withTransaction: boolean }): Promise<{
   accountId: number;
   userId: number;
   batchLabel: string;
+  importHistoryId: number;
 }> {
   const hh = await models.Household.create({ name: 'Rollback HH' } as never);
   const user = await models.User.create({
@@ -119,7 +120,7 @@ async function seedBatch(opts: { withTransaction: boolean }): Promise<{
     } as never);
   }
 
-  await models.ImportHistory.create({
+  const history = await models.ImportHistory.create({
     fileName: 'statement.pdf',
     filePathSafe: 'statement.pdf',
     contentHash: `hash-${Math.random()}`,
@@ -139,17 +140,18 @@ async function seedBatch(opts: { withTransaction: boolean }): Promise<{
     accountId: acc.id as number,
     userId: user.id as number,
     batchLabel,
+    importHistoryId: history.id as number,
   };
 }
 
 test('rollback deletes the batch InvestmentActivity and HoldingSnapshot rows alongside the transactions', async () => {
-  const { householdId, accountId, userId, batchLabel } = await seedBatch({
+  const { householdId, accountId, userId, importHistoryId } = await seedBatch({
     withTransaction: true,
   });
   const scope = { householdId };
 
   const result = await rollback.executeRollback({
-    batchLabel,
+    importHistoryId,
     householdScope: scope,
     transactionScope: scope,
     userId,
@@ -168,18 +170,18 @@ test('rollback deletes the batch InvestmentActivity and HoldingSnapshot rows alo
     0,
     'holding snapshots of the batch must not survive rollback',
   );
-  const history = await models.ImportHistory.findOne({ where: { batchLabel } });
+  const history = await models.ImportHistory.findByPk(importHistoryId);
   assert.equal(history?.status, 'rolled_back');
 });
 
 test('an investment-only batch (zero transactions) can be previewed and rolled back', async () => {
-  const { householdId, accountId, userId, batchLabel } = await seedBatch({
+  const { householdId, accountId, userId, importHistoryId } = await seedBatch({
     withTransaction: false,
   });
   const scope = { householdId };
 
   const impact = await rollback.previewRollback({
-    batchLabel,
+    importHistoryId,
     householdScope: scope,
     transactionScope: scope,
   });
@@ -192,7 +194,7 @@ test('an investment-only batch (zero transactions) can be previewed and rolled b
   assert.equal(impact.dependentCounts.holdingSnapshots, 1);
 
   const result = await rollback.executeRollback({
-    batchLabel,
+    importHistoryId,
     householdScope: scope,
     transactionScope: scope,
     userId,
@@ -202,7 +204,7 @@ test('an investment-only batch (zero transactions) can be previewed and rolled b
   assert.equal(result.deletedHoldingSnapshots, 1);
   assert.equal(await models.InvestmentActivity.count({ where: { accountId } }), 0);
   assert.equal(await models.HoldingSnapshot.count({ where: { accountId } }), 0);
-  const history = await models.ImportHistory.findOne({ where: { batchLabel } });
+  const history = await models.ImportHistory.findByPk(importHistoryId);
   assert.equal(history?.status, 'rolled_back');
 });
 
@@ -211,7 +213,7 @@ test('rollback only touches the named batch — other batches survive', async ()
   const second = await seedBatch({ withTransaction: true });
 
   await rollback.executeRollback({
-    batchLabel: first.batchLabel,
+    importHistoryId: first.importHistoryId,
     householdScope: { householdId: first.householdId },
     transactionScope: { householdId: first.householdId },
     userId: first.userId,
@@ -235,7 +237,7 @@ test('rollback only touches the named batch — other batches survive', async ()
 
 test('a not-found batch is still blocked', async () => {
   const impact = await rollback.previewRollback({
-    batchLabel: 'no-such-batch',
+    importHistoryId: 999_999,
     householdScope: {},
     transactionScope: {},
   });
