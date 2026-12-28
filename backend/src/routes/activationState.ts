@@ -22,9 +22,9 @@ router.get('/', async (req, res, next) => {
 
     const [accounts, unreviewedCount, budgets, goals, invites, settings] =
       await Promise.all([
-        Account.count({ where: visibleAccountWhere(req) }),
+        Account.count({ where: { ...visibleAccountWhere(req), householdId: household.id } }),
         Transaction.count({
-          where: { ...visibleTransactionWhere(req), reviewFlag: true },
+          where: { ...visibleTransactionWhere(req), householdId: household.id, reviewFlag: true },
         }),
         BudgetTarget.count({ where: { householdId: household.id } }),
         FinancialGoal.count({ where: { householdId: household.id } }),
