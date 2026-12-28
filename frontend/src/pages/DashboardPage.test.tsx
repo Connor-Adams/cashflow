@@ -1,7 +1,8 @@
 import React from 'react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { ToastProvider } from '@/components/ui/toast'
 import { getJson } from '@/lib/api'
 
@@ -349,5 +350,92 @@ describe('DashboardPage fetch failures render errors, not empty states', () => {
     expect(
       await screen.findByText("Couldn't load budget progress"),
     ).toBeInTheDocument()
+  })
+})
+
+describe('DashboardPage drill-downs and review count (#58)', () => {
+  const summary = {
+    totalSpend: 10,
+    totalCredits: 0,
+    totalPayments: 0,
+    netSpend: 10,
+    transactionCount: 20,
+    lastDate: '2026-10-01',
+  }
+  let restore: () => void = () => {}
+  beforeEach(() => {
+    window.sessionStorage.clear()
+    window.sessionStorage.setItem('dashboard.currency', JSON.stringify(''))
+    window.sessionStorage.setItem('dashboard.dateFrom', JSON.stringify('2026-10-01'))
+    window.sessionStorage.setItem('dashboard.dateTo', JSON.stringify('2026-10-31'))
+    restore = withPayloads(
+      {
+        ...EMPTY_DASH,
+        merchantSummaries: [{ ...summary, currency: 'USD', merchant: 'Costco & Co', reviewCount: 0 }],
+        accountSummaries: [
+          { ...summary, currency: 'CAD', accountId: 4, accountName: 'Joint Visa', accountShortCode: null, reviewCount: 15 },
+          { ...summary, currency: 'USD', accountId: 4, accountName: 'Joint Visa', accountShortCode: null, reviewCount: 2 },
+        ],
+        // The server lists at most 12 rows here.
+        reviewQueue: Array.from({ length: 12 }, (_, id) => ({
+          id,
+          date: '2026-10-01',
+          currency: 'CAD',
+          merchant: `M${id}`,
+          accountName: 'Joint Visa',
+          category: null,
+          amount: -1,
+        })),
+      },
+      { byCurrency: [] },
+    )
+  })
+  afterEach(() => {
+    restore()
+    window.sessionStorage.clear()
+  })
+
+  function Landing() {
+    return <output>{useLocation().search}</output>
+  }
+
+  async function drillInto(text: string) {
+    const { DashboardPage } = await import('./DashboardPage')
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <Routes>
+            <Route path="/" element={<DashboardPage />} />
+            <Route path="/transactions" element={<Landing />} />
+          </Routes>
+        </ToastProvider>
+      </MemoryRouter>,
+    )
+    await userEvent.click((await screen.findAllByText(text))[0])
+    const search = (await screen.findByRole('status')).textContent ?? ''
+    return Object.fromEntries(new URLSearchParams(search))
+  }
+
+  it('opens a merchant with its name and the currency of the clicked row', async () => {
+    expect(await drillInto('Costco & Co')).toEqual({
+      merchant: 'Costco & Co',
+      currency: 'USD',
+      dateFrom: '2026-10-01',
+      dateTo: '2026-10-31',
+    })
+  })
+
+  it('opens an account by the parameter the transactions page reads', async () => {
+    expect(await drillInto('Joint Visa')).toEqual({
+      accountId: '4',
+      currency: 'CAD',
+      dateFrom: '2026-10-01',
+      dateTo: '2026-10-31',
+    })
+  })
+
+  it('counts every flagged transaction, not only the 12 the server lists', async () => {
+    await renderPage()
+    expect(await screen.findByText('17 transactions flagged for review')).toBeInTheDocument()
   })
 })

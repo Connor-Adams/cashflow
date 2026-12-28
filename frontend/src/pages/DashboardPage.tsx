@@ -414,22 +414,20 @@ export function DashboardPage() {
       .sort((a, b) => Math.abs(b.total) - Math.abs(a.total))
   }, [data, displayCurrency])
 
-  // Drill from a category bar into a pre-filtered Transactions view. Preserves
-  // the active currency and date filters so the destination opens with the
-  // same slice the chart was showing. Uses the literal '(uncategorized)'
-  // sentinel for null categories; Transactions filters on exact category
-  // string, so this acts as a visible chip the user can clear.
+  // Drill from a category bar into a pre-filtered Transactions view, with the
+  // chart's own currency and dates. The '(uncategorized)' label is passed as is:
+  // the transactions filter reads it as the rows this chart puts in that bar.
   const navigateToCategory = useCallback(
     (categoryName: string) => {
       if (!categoryName) return
       navigate(
         transactionsUrl(
           { category: categoryName },
-          { currency, dateFrom, dateTo }
+          { currency: displayCurrency, dateFrom, dateTo }
         )
       )
     },
-    [navigate, currency, dateFrom, dateTo]
+    [navigate, displayCurrency, dateFrom, dateTo]
   )
 
   const monthlyLineKeys = useMemo(() => {
@@ -527,15 +525,15 @@ export function DashboardPage() {
       txDelta,
       merchantCount: merchantReportData.length,
       accountCount: accountReportData.length,
-      reviewCount: reviewQueueData.length,
+      // Not reviewQueue.length: the server lists only the 12 newest there.
+      reviewCount: accountReportData.reduce((sum, row) => sum + row.reviewCount, 0),
     }
   }, [
     data?.metricsByCurrency,
     previousMetricsByCurrency,
     currency,
     merchantReportData.length,
-    accountReportData.length,
-    reviewQueueData.length,
+    accountReportData,
   ])
 
   // Resolve the period-insight entry matching the selected currency. With no
@@ -1358,7 +1356,7 @@ export function DashboardPage() {
             navigate(
               transactionsUrl(
                 { merchant: r.merchant },
-                { currency, dateFrom, dateTo }
+                { currency: r.currency, dateFrom, dateTo }
               )
             )
           }
@@ -1378,8 +1376,8 @@ export function DashboardPage() {
           onRowClick={(r) =>
             navigate(
               transactionsUrl(
-                { account: String(r.accountId) },
-                { currency, dateFrom, dateTo }
+                { accountId: String(r.accountId) },
+                { currency: r.currency, dateFrom, dateTo }
               )
             )
           }

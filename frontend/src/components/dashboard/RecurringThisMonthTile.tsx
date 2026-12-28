@@ -75,7 +75,7 @@ export function RecurringThisMonthTile({
               >
                 {/* formerly .recurringList__merchant + :hover */}
                 <Link
-                  to={`/transactions?merchant=${encodeURIComponent(r.merchant)}`}
+                  to={`/transactions?${new URLSearchParams({ merchant: r.merchant, currency: r.currency }).toString()}`}
                   className="truncate text-sm font-semibold no-underline text-foreground hover:text-primary hover:underline"
                   title={r.merchant}
                 >
