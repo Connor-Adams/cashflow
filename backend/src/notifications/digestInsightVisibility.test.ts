@@ -145,6 +145,7 @@ beforeEach(async () => {
 });
 
 test("the digest hides an insight backed by the other partner's private txn", async () => {
+  await createTxn(ALICE, 'private'); // history so alice gets a digest at all
   const bobsSecret = await createTxn(BOB, 'private');
   await createInsight({ title: 'Spike at Secret Merchant $420', entityId: bobsSecret });
 
@@ -176,7 +177,7 @@ test('the digest keeps an insight backed by a shared txn', async () => {
 });
 
 test('the digest keeps an insight with no transaction backing', async () => {
-  await createTxn(BOB, 'private'); // history so the digest is built at all
+  await createTxn(BOB, 'shared'); // history so the digest is built at all
   await createInsight({ title: 'Cash runway below 30 days', type: 'cash_runway_low' });
 
   const alices = await buildDigestForUser(ALICE, AS_OF);

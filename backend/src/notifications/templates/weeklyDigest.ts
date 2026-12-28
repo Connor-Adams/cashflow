@@ -8,7 +8,7 @@
  * Sections render only when their data exists, so a week with no biggest
  * transaction (e.g. only income rows) silently skips that block.
  */
-import type { WeeklyDigestData } from '../digest';
+import type { DigestBudgetSnapshot, WeeklyDigestData } from '../digest';
 
 const EMPTY_BODY = 'Nothing new this week. We\'re still here when you need us.';
 
@@ -101,6 +101,11 @@ function renderEmptyWeek(data: WeeklyDigestData): WeeklyDigestEmail {
   return { subject, html, text, inAppTitle, inAppBody: EMPTY_BODY };
 }
 
+/** Monthly is the norm and goes unsaid; "Travel (annual)" otherwise. */
+function budgetLabel(b: DigestBudgetSnapshot): string {
+  return b.period === 'monthly' ? b.name : `${b.name} (${b.period})`;
+}
+
 function renderText(data: WeeklyDigestData): string {
   const lines: string[] = [];
   lines.push("Here's how your week looked.");
@@ -161,7 +166,7 @@ function renderText(data: WeeklyDigestData): string {
           ? `OVER by ${formatCurrency(b.spent - b.amount, b.currency)}`
           : `${formatCurrency(b.remaining, b.currency)} remaining`;
       lines.push(
-        `  ${b.name}: ${formatCurrency(b.spent, b.currency)} of ${formatCurrency(
+        `  ${budgetLabel(b)}: ${formatCurrency(b.spent, b.currency)} of ${formatCurrency(
           b.amount,
           b.currency,
         )} — ${status}`,
@@ -278,7 +283,7 @@ function sectionBudgets(data: WeeklyDigestData): string {
           )}</span>`
         : `${escapeHtml(formatCurrency(b.remaining, b.currency))} remaining`;
       return (
-        `<tr><td style="padding:6px 0">${escapeHtml(b.name)}</td>` +
+        `<tr><td style="padding:6px 0">${escapeHtml(budgetLabel(b))}</td>` +
         `<td style="padding:6px 0;text-align:right">${escapeHtml(
           formatCurrency(b.spent, b.currency),
         )} / ${escapeHtml(formatCurrency(b.amount, b.currency))}</td></tr>` +
