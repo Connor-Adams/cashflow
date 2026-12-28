@@ -16,8 +16,10 @@
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { Router } from 'express';
 import { currentAuth } from '../auth/middleware';
+import { viewerOf } from '../auth/scope';
 import { ratesFor } from '../tax/engine/brackets';
 import { assertRatesUsable } from '../tax/engine/rateProvenance';
+import { withVisibleInputs } from '../tax/services/visibleInputs';
 import { buildCompletenessReport } from '../tax/completeness/buildCompletenessReport';
 import type { TaxYearFacts } from '../tax/engine/types';
 import { loadNextYearScenario, loadScenarioParent } from '../tax/scenarios/scenarioAncestry';
@@ -248,7 +250,7 @@ router.get('/:kind/compare', async (req, res, next) => {
     const computedAll = await Promise.all(
       scenarios.map(async (s) => ({
         scenario: s,
-        computed: (await cfg.compute(s.id)).result,
+        computed: await withVisibleInputs(req, (await cfg.compute(s.id)).result),
       })),
     );
     res.json({ scenarios: computedAll });
@@ -278,7 +280,7 @@ router.get('/:kind/compare', async (req, res, next) => {
 //      scenario + its computed return.
 router.get(
   '/:kind/:id/chain',
-  withScenario(async (_req, res, { scenario }) => {
+  withScenario(async (req, res, { scenario }) => {
     const cfg = cfgOf(res);
     // Step 1: walk parentId backwards collecting ancestry root-first.
     const MAX_DEPTH = 32;
@@ -329,7 +331,8 @@ router.get(
     const chain = await Promise.all(
       chainScenarios.map(async (s) => {
         try {
-          return { scenario: s, computed: (await cfg.compute(s.id)).result, error: null };
+          const { result } = await cfg.compute(s.id);
+          return { scenario: s, computed: await withVisibleInputs(req, result), error: null };
         } catch (err) {
           const message = (err as Error).message;
           logger.warn(
@@ -348,7 +351,7 @@ router.get(
 // (cached on facts hash; recomputed on miss).
 router.get(
   '/:kind/:id',
-  withScenario(async (_req, res, { scenario }) => {
+  withScenario(async (req, res, { scenario }) => {
     const cfg = cfgOf(res);
     // Enforced HERE — at the request boundary — and deliberately not inside
     // `computeScenarioReturn`. A projection resolves its parent by computing it
@@ -395,10 +398,11 @@ router.get(
         year: scenario.year,
         facts: computed.facts as TaxYearFacts,
         rates,
+        viewerUserId: viewerOf(req),
       })
       : undefined;
 
-    res.json({ scenario, computed: { ...computed.result, completeness } });
+    res.json({ scenario, computed: { ...(await withVisibleInputs(req, computed.result)), completeness } });
   }),
 );
 
@@ -557,13 +561,13 @@ router.post(
 // the facts-hash cache. Always writes a fresh ScenarioReturn row.
 router.post(
   '/:kind/:id/compute',
-  withScenario(async (_req, res, { scenario }) => {
+  withScenario(async (req, res, { scenario }) => {
     const cfg = cfgOf(res);
     const computed = await cfg.compute(scenario.id, { force: true });
     // `.result` only. `computed` also carries the resolved facts, which exist for the
     // completeness gate and are not part of the API contract — `res.json({ computed })`
     // shipped every transaction amount in the fact set to the client.
-    res.json({ computed: computed.result });
+    res.json({ computed: await withVisibleInputs(req, computed.result) });
   }),
 );
 

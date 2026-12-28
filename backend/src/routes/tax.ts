@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { Op } from 'sequelize';
 import { currentAuth } from '../auth/middleware';
-import { visibleTransactionWhere } from '../auth/scope';
+import { viewerOf, visibleTransactionWhere } from '../auth/scope';
 import { Account, Entity, TaxReturn, TaxSlip, Carryforward, ShareholderLoan, InstalmentPayment, Transaction, sequelize } from '../models';
 import { buildPersonalFacts } from '../tax/builders/buildPersonalFacts';
 import { buildCorpFacts } from '../tax/builders/buildCorpFacts';
@@ -18,6 +18,7 @@ import { rollCorpCarryforwards } from '../tax/services/rollCorpCarryforwards';
 import { buildReconciliationReport } from '../tax/reconciliation/buildReport';
 import { computeShareholderLoanBalance } from '../tax/services/shareholderLoanBalance';
 import { resolvePersonalEntity } from '../tax/services/personalEntityOwner';
+import { withVisibleInputs } from '../tax/services/visibleInputs';
 import { parseSlipAmount } from '../tax/util/parseSlipAmount';
 import { assertDistributionDirection, entityKindsFor } from '../tax/util/distributionDirection';
 import { apiReadLimiter, apiWriteLimiter } from './apiRateLimit';
@@ -562,14 +563,15 @@ router.get('/personal/:year/return', apiReadLimiter, async (req, res, next) => {
     // Deliberately not part of `factsHash`: import coverage changes without any fact
     // changing.
     const completeness = await buildCompletenessReport({
-      entityId: entity.id, year, facts, rates,
+      entityId: entity.id, year, facts, rates, viewerUserId: viewerOf(req),
     });
+    const { lines } = await withVisibleInputs(req, result);
 
     if (result.cached) {
       res.json({
         cached: true,
         computedAt: result.computedAt,
-        lines: result.lines,
+        lines,
         totals: result.totals,
         warnings: result.warnings,
         completeness,
@@ -590,7 +592,7 @@ router.get('/personal/:year/return', apiReadLimiter, async (req, res, next) => {
     res.json({
       cached: false,
       computedAt: result.computedAt,
-      lines: result.lines,
+      lines,
       totals: result.totals,
       warnings: result.warnings,
       completeness,
@@ -1096,7 +1098,7 @@ router.get('/corp/:fiscalYear/return', async (req, res, next) => {
     res.json({
       cached: result.cached,
       computedAt: result.computedAt,
-      lines: result.lines,
+      lines: (await withVisibleInputs(req, result)).lines,
       totals: result.totals,
       warnings: result.warnings,
     });
