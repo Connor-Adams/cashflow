@@ -154,19 +154,32 @@ test('query_transactions honors date_from, date_to, and merchant_pattern', async
   assert.equal(data.rows[0].merchant_clean, 'STARBUCKS DOWNTOWN');
 });
 
-test('get_summary scope=dashboard returns count and totals', async () => {
+test('get_summary scope=dashboard returns spending per currency', async () => {
   const { householdId, accountId } = await seedHousehold();
   await seedTxn(accountId, householdId, {
-    amount: '10.00',
-    myShareAmount: '10.00',
+    amount: '-10.00',
+    myShareAmount: '-10.00',
     sourceRowFingerprint: 'd-1',
     sourceIdentityFingerprint: `sid-${Math.random()}`,
   });
   await seedTxn(accountId, householdId, {
-    amount: '20.00',
-    myShareAmount: '15.00',
-    partnerShareAmount: '5.00',
+    amount: '-20.00',
+    myShareAmount: '-15.00',
+    partnerShareAmount: '-5.00',
     sourceRowFingerprint: 'd-2',
+    sourceIdentityFingerprint: `sid-${Math.random()}`,
+  });
+  // A card payment is not spending, and dollars of another country stay apart.
+  await seedTxn(accountId, householdId, {
+    amount: '-500.00',
+    txnType: 'payment',
+    sourceRowFingerprint: 'd-3',
+    sourceIdentityFingerprint: `sid-${Math.random()}`,
+  });
+  await seedTxn(accountId, householdId, {
+    amount: '-7.00',
+    currency: 'USD',
+    sourceRowFingerprint: 'd-4',
     sourceIdentityFingerprint: `sid-${Math.random()}`,
   });
   const res = await dispatchTool(
@@ -176,12 +189,16 @@ test('get_summary scope=dashboard returns count and totals', async () => {
   );
   assert.equal(res.ok, true);
   if (!res.ok) return;
-  const d = res.data as Record<string, unknown>;
-  assert.equal(d.count, 2);
-  // Aggregates come back as strings under SQLite — coerce to compare.
-  assert.equal(Number(d.total_amount), 30);
-  assert.equal(Number(d.total_my_share), 25);
-  assert.equal(Number(d.total_partner_share), 5);
+  const { by_currency: rows } = res.data as {
+    by_currency: Array<{ currency: string; net_spend: number; transaction_count: number }>;
+  };
+  assert.deepEqual(
+    rows.map((r) => [r.currency, r.net_spend, r.transaction_count]),
+    [
+      ['CAD', 30, 3],
+      ['USD', 7, 1],
+    ]
+  );
 });
 
 test('get_summary rejects missing or unknown scope', async () => {
@@ -447,16 +464,16 @@ test('get_summary scope=dashboard excludes private rows from other household mem
   await seedTxn(accountId, householdId, {
     visibility: 'shared',
     createdByUserId: thisUserId,
-    amount: '10.00',
-    myShareAmount: '10.00',
+    amount: '-10.00',
+    myShareAmount: '-10.00',
     sourceRowFingerprint: 'sum-own-shared',
     sourceIdentityFingerprint: `sid-${Math.random()}`,
   });
   await seedTxn(accountId, householdId, {
     visibility: 'private',
     createdByUserId: thisUserId,
-    amount: '20.00',
-    myShareAmount: '20.00',
+    amount: '-20.00',
+    myShareAmount: '-20.00',
     sourceRowFingerprint: 'sum-own-private',
     sourceIdentityFingerprint: `sid-${Math.random()}`,
   });
@@ -464,8 +481,8 @@ test('get_summary scope=dashboard excludes private rows from other household mem
   await seedTxn(accountId, householdId, {
     visibility: 'private',
     createdByUserId: otherUserId,
-    amount: '1000.00',
-    myShareAmount: '1000.00',
+    amount: '-1000.00',
+    myShareAmount: '-1000.00',
     sourceRowFingerprint: 'sum-other-private',
     sourceIdentityFingerprint: `sid-${Math.random()}`,
   });
@@ -476,9 +493,12 @@ test('get_summary scope=dashboard excludes private rows from other household mem
   );
   assert.equal(res.ok, true);
   if (!res.ok) return;
-  const d = res.data as Record<string, unknown>;
-  assert.equal(d.count, 2, 'only own-shared + own-private should count');
-  assert.equal(Number(d.total_amount), 30, 'other member private row must be excluded');
+  const { by_currency: rows } = res.data as {
+    by_currency: Array<{ currency: string; net_spend: number; transaction_count: number }>;
+  };
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].transaction_count, 2, 'only own-shared + own-private should count');
+  assert.equal(rows[0].net_spend, 30, 'other member private row must be excluded');
 });
 
 test('dispatchTool with unknown tool name returns error', async () => {

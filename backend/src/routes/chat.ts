@@ -5,7 +5,8 @@ import { currentAuth } from '../auth/middleware';
 import { runChatTurn } from '../ai/chat/loop';
 import { defaultCurrency } from '../config/env';
 import { writeSseHeaders, writeSseEvent } from '../ai/chat/sse';
-import { applyProposal } from '../ai/chat/proposals';
+import { recordOutcome } from '../ai/chat/history';
+import { applyProposal, type ApplyError } from '../ai/chat/proposals';
 import { perThreadMessageLimiter } from './chatRateLimit';
 import { isUserOverBudget } from '../ai/chat/tokenBudget';
 
@@ -227,6 +228,14 @@ router.post('/threads/:id/messages', perThreadMessageLimiter, async (req, res, n
   }
 });
 
+const APPLY_ERROR_STATUS: Record<ApplyError['code'], number> = {
+  not_found: 404,
+  not_pending: 409,
+  expired: 409,
+  count_drifted: 409,
+  invalid: 422,
+};
+
 router.post('/proposals/:id/apply', async (req, res, next) => {
   try {
     const { user, household } = currentAuth(req);
@@ -258,8 +267,7 @@ router.post('/proposals/:id/apply', async (req, res, next) => {
       res.json({ status: result.status, result: result.result });
       return;
     }
-    const status = result.code === 'not_found' ? 404 : 409;
-    res.status(status).json({
+    res.status(APPLY_ERROR_STATUS[result.code]).json({
       error: result.code,
       message: result.message,
       ...(result.extra ?? {}),
@@ -295,20 +303,7 @@ router.post('/proposals/:id/reject', async (req, res, next) => {
     }
     proposal.set('status', 'rejected');
     await proposal.save();
-    // Append role=tool message
-    await ChatMessage.create({
-      threadId: proposal.threadId,
-      role: 'tool',
-      contentText: JSON.stringify({ rejected: proposal.kind }),
-      toolCalls: null,
-      toolCallId: `proposal_${id}`,
-      toolName: `reject_${proposal.kind}`,
-      model: null,
-      promptTokens: null,
-      completionTokens: null,
-      latencyMs: null,
-      providerRequestId: null,
-    });
+    await recordOutcome(proposal, 'reject', { rejected: proposal.kind });
     res.json({ status: 'rejected' });
   } catch (e) {
     next(e);
