@@ -31,6 +31,7 @@
  * rewrites the accumulated carry.
  */
 import { Op, type WhereOptions } from 'sequelize';
+import { visibleToViewer } from '../auth/scope';
 import { Account, BudgetExclusion, Transaction } from '../models';
 import type {
   BudgetTargetPeriod,
@@ -221,11 +222,8 @@ export async function loadBudgetSpend(args: {
   const { budget, tree, viewerUserId } = args;
   const householdScope: WhereOptions = {
     householdId: budget.householdId,
-    // Under Op.and, because `scopeWhereClause` may bring an Op.or of its own.
-    ...(viewerUserId === undefined
-      ? {}
-      : { [Op.and]: [{ [Op.or]: [{ visibility: 'shared' }, { createdByUserId: viewerUserId }] }] }),
-  };
+    ...visibleToViewer(viewerUserId, 'createdByUserId'),
+  } as WhereOptions;
   const now = args.now ?? new Date();
   const bounds = currentPeriodBounds(budget.period, now);
 

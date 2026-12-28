@@ -259,9 +259,11 @@ function validatePatchBody(raw: unknown): ValidationResult<{
 /**
  * Build the baseline forecast input for a given household + currency +
  * date window. Delegates to the canonical `assembleForecast` pipeline
- * (issue #653) so the scenario baseline matches the real forecast exactly:
+ * (issue #653), so the scenario baseline is built the way the real forecast is:
  * planned-event occurrences + detected recurring charges AND recurring
- * income. The previous inline copy was an older, narrower variant (planned
+ * income. Unlike `GET /api/forecast` it covers every member's accounts: the
+ * result is stored on a scenario the whole household opens, and keeps totals
+ * only, no merchant or account names. The previous inline copy was an older, narrower variant (planned
  * `kind` only, no recurring income, 30-day stepping that drifted across
  * month boundaries).
  */
