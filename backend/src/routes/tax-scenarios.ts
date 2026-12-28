@@ -472,7 +472,9 @@ router.post(
         : `${scenario.name} (fork)`;
     const child = await Scenario.create({
       parentId: scenario.id,
-      householdPlanId: scenario.householdPlanId,
+      // Not the parent's plan: a plan holds one scenario per entity, and two
+      // would count the same income twice.
+      householdPlanId: null,
       entityId: scenario.entityId,
       year: scenario.year,
       name,
@@ -530,7 +532,8 @@ router.post(
         : {};
     const projection = await Scenario.create({
       parentId: scenario.id,
-      householdPlanId: scenario.householdPlanId,
+      // Not the parent's plan: a plan covers one tax year.
+      householdPlanId: null,
       entityId: scenario.entityId,
       year: nextYear,
       name,

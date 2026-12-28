@@ -5,6 +5,8 @@
 > **Safe-push pattern (mandatory):** push ALL implementation commits to origin BEFORE opening the PR. P7 and P8a both auto-merged on plan-only commits; their impl had to be re-PR'd. P8b proved the safe-push pattern works.
 
 > **Changed 2026-12-28.** Projections no longer write `carryforwards` rows. The roll is split into a pure compute, which the projectors use, and a persist step that only the explicit roll of the real return calls. Where Tasks 1 and 2 below say the projector "writes" or "upserts" the year-N rows, read "computes".
+>
+> A projection or fork no longer joins its parent's household plan. A plan covers one tax year and holds one scenario per entity, and the plan routes refuse anything else (`planMembers.ts`). Where this document says `householdPlanId` is inherited, read `null`.
 
 **Goal:** Chain scenarios across years. A scenario for year N can spawn a `projection_root` scenario for year N+1 whose base facts derive from year N's computed carryforwards (not actuals — those don't exist yet for future years). Existing `rollPersonalCarryforwards` + `rollCorpCarryforwards` services compute the next-year carryforward balances; new projection builders construct empty-actuals fact shells around those carryforwards plus assumption-driven income projections.
 

@@ -27,6 +27,7 @@ import {
   type SpouseRouterPersonalInput,
 } from './spouseRouter';
 import { ownerCompPlansFromFacts } from './ownerComp';
+import { assertPlanMembers } from './planMembers';
 import { resolveCorpScenario } from './resolveCorpScenario';
 import { resolveScenario } from './resolveScenario';
 import { buildT1 } from '../engine/t1';
@@ -353,7 +354,11 @@ export async function computeHouseholdPlan(
   const plan = await HouseholdPlan.findByPk(planId);
   if (!plan) throw new Error(`household plan id=${planId} not found`);
 
-  const scenarios = await Scenario.findAll({ where: { householdPlanId: planId } });
+  const scenarios = await Scenario.findAll({
+    where: { householdPlanId: planId }, order: [['id', 'ASC']],
+  });
+  // Plans stored before the routes enforced this can still be mixed.
+  assertPlanMembers(scenarios);
   if (scenarios.length === 0) {
     return {
       planId,
@@ -411,11 +416,10 @@ export async function computeHouseholdPlan(
   //     `associatedGroupId` are not in any group and are skipped — they use
   //     their own per-corp AAII for the SBD grind.
   //
-  //     Rates are year-dependent; in a multi-year plan each fiscal year would
-  //     ideally have its own rate table. v1 assumes all corps in a group share
-  //     a fiscal year (the same assumption embedded in the rest of the
-  //     orchestrator); we use the first corp's start-year for rate lookup.
-  //     Multi-year-group support is deferred — flagged in plan risks.
+  //     Every scenario in a plan is for the same tax year (`assertPlanMembers`),
+  //     so the first corp's start-year picks the rate table for the group. A group
+  //     whose corps have different year-ends can still span two tables; v1 does
+  //     not model that.
   const corpFactsByEntityId = new Map<number, CorpTaxYearFacts>();
   for (const s of corpScenarios) {
     const facts = corpBaseFactsByScenarioId.get(s.id);

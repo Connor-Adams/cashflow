@@ -12,7 +12,9 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { currentAuth } from '../auth/middleware';
 import { HouseholdPlan, Scenario } from '../models';
+import { sequelize } from '../db';
 import { computeHouseholdPlan } from '../tax/scenarios/computeHouseholdPlan';
+import { assertPlanMembers } from '../tax/scenarios/planMembers';
 
 const router = Router();
 
@@ -126,6 +128,11 @@ router.get(
 // Linking is intentionally lax: passing IDs the caller doesn't own would
 // orphan-link them, so we filter the update through the scenarios' entities'
 // household ownership before applying.
+//
+// Adding is refused (409) when the plan would end up with more than one tax year
+// or two scenarios for one entity. The whole request is one transaction holding
+// the plan's row lock, so a refusal changes nothing and two concurrent adds
+// cannot each pass the check and leave a mixed plan behind.
 router.patch(
   '/:id',
   withOwnedPlan(async (req, res, plan) => {
@@ -137,8 +144,6 @@ router.patch(
     if (req.body && 'notes' in req.body) {
       updates.notes = req.body.notes === null ? null : String(req.body.notes);
     }
-    if (Object.keys(updates).length > 0) await plan.update(updates);
-
     const addIds: number[] = Array.isArray(req.body?.addScenarioIds)
       ? (req.body.addScenarioIds as unknown[]).filter(
           (n): n is number => typeof n === 'number' && Number.isInteger(n),
@@ -150,6 +155,7 @@ router.patch(
         )
       : [];
 
+    let ownedScenarioIds: number[] = [];
     if (addIds.length > 0) {
       // Authorize: only link scenarios whose underlying entity belongs to the
       // caller's household. A foreign scenario ID silently gets dropped from
@@ -162,25 +168,37 @@ router.patch(
       const ownedEntityIds = new Set(
         entities.filter((e) => e.householdId === household.id).map((e) => e.id),
       );
-      const ownedScenarioIds = candidates
+      ownedScenarioIds = candidates
         .filter((s) => ownedEntityIds.has(s.entityId))
         .map((s) => s.id);
+    }
+
+    await sequelize.transaction(async (transaction) => {
+      await plan.reload({ transaction, lock: transaction.LOCK.UPDATE });
+      await plan.update(updates, { transaction });
       if (ownedScenarioIds.length > 0) {
         await Scenario.update(
           { householdPlanId: planId },
-          { where: { id: ownedScenarioIds } },
+          { where: { id: ownedScenarioIds }, transaction },
         );
       }
-    }
-    if (removeIds.length > 0) {
-      // Symmetric: only unlink scenarios currently linked to THIS plan.
-      // Prevents an unrelated plan's scenarios from being unlinked by an
-      // attacker who guessed an ID.
-      await Scenario.update(
-        { householdPlanId: null },
-        { where: { id: removeIds, householdPlanId: planId } },
-      );
-    }
+      if (removeIds.length > 0) {
+        // Symmetric: only unlink scenarios currently linked to THIS plan.
+        // Prevents an unrelated plan's scenarios from being unlinked by an
+        // attacker who guessed an ID.
+        await Scenario.update(
+          { householdPlanId: null },
+          { where: { id: removeIds, householdPlanId: planId }, transaction },
+        );
+      }
+      // Only when adding: an already mixed plan must still be renameable, and
+      // removing from it is how it gets repaired.
+      if (ownedScenarioIds.length > 0) {
+        assertPlanMembers(await Scenario.findAll({
+          where: { householdPlanId: planId }, order: [['id', 'ASC']], transaction,
+        }));
+      }
+    });
     res.json({ plan });
   }),
 );
