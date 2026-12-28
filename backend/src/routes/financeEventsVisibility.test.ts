@@ -30,8 +30,8 @@ before(async () => {
     });
     await recordFinanceEvent({
       householdId, actorUserId: bob.userId, type: 'transaction.updated', entityType: 'transaction', entityId,
-      payload: { after: { category } },
-    }, { rethrowOnError: true });
+      payload: { after: { category } }, rethrowOnError: true,
+    });
     return entityId;
   };
   hiddenId = await event('Therapy', 'private');
@@ -40,8 +40,8 @@ before(async () => {
   await Transaction.destroy({ where: { id: deleted } });
   await recordFinanceEvent({
     householdId, actorUserId: bob.userId, type: 'rule.created', entityType: 'rule', entityId: 1,
-    payload: { after: { category: 'Household rule' } },
-  }, { rethrowOnError: true });
+    payload: { after: { category: 'Household rule' } }, rethrowOnError: true,
+  });
 });
 
 test("the event stream leaves out changes to the other member's private transactions", async () => {
