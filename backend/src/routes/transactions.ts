@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { Op, QueryTypes } from 'sequelize';
+import { Op, QueryTypes, col, fn, where as sqlWhere, type WhereOptions } from 'sequelize';
 import {
   Transaction,
   Account,
@@ -67,7 +67,8 @@ import {
   withRevisionContext,
   type RevisionedField,
 } from '../util/transactionRevisions';
-import { isTransactionStatus } from '../transactions/types';
+import { isTransactionStatus, TRANSACTION_STATUSES } from '../transactions/types';
+import { resolveCategoryScope } from '../categories/categoryScope';
 import { streamCsvExport } from '../services/transactionsExport';
 import { findOrCreateContactByName } from '../contacts/findOrCreateContact';
 import { findSolePartnerContactId, ownershipContactIdFor } from '../contacts/solePartner';
@@ -121,129 +122,226 @@ export function isValidDateFilter(raw: unknown): boolean {
 }
 
 /**
- * Build the Sequelize `where` clause for transaction listings/filtered bulk
- * operations. Reads the same fields the GET handler reads from the request
- * (query params for GET, body.filter for filtered bulk patch). Keeping this
- * in one place ensures the bulk-patch-filter endpoint operates on exactly
- * the same set the user sees in the table.
+ * Query params of the list route that do not narrow the result. `limit` does
+ * nothing here, but the route audit probe (audit/routesManifest.ts) sends it.
  */
-export function buildTransactionFilterWhere(
+const LIST_PAGING_KEYS = new Set(['page', 'pageSize', 'limit']);
+
+const TRANSACTION_FILTER_KEYS = new Set([
+  'accountId',
+  'reviewFlag',
+  'currency',
+  'category',
+  'importBatch',
+  'status',
+  'dateFrom',
+  'dateTo',
+  'ids',
+  'labels',
+  'merchant',
+  'importConfidence',
+  'confidenceFlag',
+  'reimbursable',
+  'autoSource',
+  'autoConfidence',
+  'txnType',
+  'merchantCanonical',
+]);
+
+function badRequest(message: string): Error & { status: number } {
+  return Object.assign(new Error(message), { status: 400 });
+}
+
+/**
+ * Reads named filter values and refuses any it cannot use. A filter that is
+ * dropped widens the result instead of narrowing it, and the bulk patch writes
+ * to every row in that result, so nothing here is ever silently ignored. Only a
+ * missing or empty value means "no filter".
+ */
+function filterReader(source: Record<string, unknown>) {
+  const unknown = Object.keys(source).filter((key) => !TRANSACTION_FILTER_KEYS.has(key));
+  if (unknown.length > 0) throw badRequest(`Unknown transaction filter: ${unknown.join(', ')}`);
+
+  const text = (key: string): string | null => {
+    const raw = source[key];
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw === 'object') throw badRequest(`${key} must be a single value`);
+    return String(raw);
+  };
+  const oneOf = (key: string, allowed: readonly string[]): string | null => {
+    const value = text(key);
+    if (value !== null && !allowed.includes(value)) {
+      throw badRequest(`${key} must be one of: ${allowed.join(', ')}`);
+    }
+    return value;
+  };
+  const flag = (key: string): boolean | null => {
+    const value = oneOf(key, ['true', 'false']);
+    return value === null ? null : value === 'true';
+  };
+  /** Comma-separated ids, or an array in a JSON body. Invalid entries are dropped. */
+  const idList = (key: string): number[] | null => {
+    const raw = source[key];
+    const parts = Array.isArray(raw) ? raw : text(key)?.split(',');
+    if (!parts) return null;
+    return parts.map((v) => Number(String(v).trim())).filter((n) => Number.isInteger(n) && n > 0);
+  };
+  return { text, oneOf, flag, idList };
+}
+
+/** Label of the dashboard's bar for spend without a category. */
+const UNCATEGORIZED_FILTER = '(uncategorized)';
+
+async function categoryFilterCondition(
+  req: import('express').Request,
+  value: string,
+): Promise<WhereOptions> {
+  if (value === '(none)') return { finalCategory: { [Op.is]: null } };
+  if (value.trim().toLowerCase() === UNCATEGORIZED_FILTER) {
+    // The bar also counts blank names and rows literally named "Uncategorized".
+    return {
+      [Op.or]: [
+        { finalCategory: { [Op.is]: null } },
+        sqlWhere(fn('LOWER', fn('TRIM', col('Transaction.final_category'))), {
+          [Op.in]: ['', 'uncategorized'],
+        }),
+      ],
+    };
+  }
+  const scope = await resolveCategoryScope(currentAuth(req).household.id, value);
+  // No such category: compare the stored name, which finds rows that still carry
+  // a name with no category behind it, and nothing otherwise.
+  if (!scope) return { finalCategory: value };
+  return {
+    [Op.or]: [
+      { finalCategoryId: { [Op.in]: scope.ids } },
+      { finalCategory: { [Op.in]: scope.names } },
+    ],
+  };
+}
+
+/**
+ * Rows of one merchant, by the name the app shows for it. The dashboard shows
+ * the first non-blank of canonical, clean and raw (`resolveMerchantKey`), while
+ * the partner and recurring views link with the clean or raw name, so those
+ * match too, as they do on the merchant page.
+ */
+function merchantFilterCondition(name: string): WhereOptions {
+  const nonBlank = (column: string) => fn('NULLIF', fn('TRIM', col(`Transaction.${column}`)), '');
+  return {
+    [Op.or]: [
+      sqlWhere(
+        fn(
+          'COALESCE',
+          nonBlank('merchant_canonical'),
+          nonBlank('merchant_clean'),
+          nonBlank('merchant_raw'),
+          '(unknown merchant)',
+        ),
+        name,
+      ),
+      { merchantClean: name },
+      { merchantRaw: name },
+    ],
+  };
+}
+
+/**
+ * Build the Sequelize `where` clause for the transactions list, its CSV export
+ * and the filter-mode bulk patch. All three go through here with the same field
+ * names (query params for the GETs, `body.filter` for the bulk patch), so the
+ * patch writes to exactly the rows the list shows.
+ *
+ * Throws a 400 for an unknown field or an unusable value; see
+ * {@link filterReader}.
+ */
+export async function buildTransactionFilterWhere(
   req: import('express').Request,
   source: Record<string, unknown>
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
+  const read = filterReader(source);
   const where: Record<string, unknown> = { ...visibleTransactionWhere(req) };
-  if (source.accountId) {
-    where.accountId = parseInt(String(source.accountId), 10);
+  // Conditions that need their own OR, or a second predicate on `id`. They are
+  // ANDed separately because the visibility scope already uses the top-level OR.
+  const and: WhereOptions[] = [];
+
+  const accountId = read.text('accountId');
+  if (accountId !== null) {
+    if (!/^[1-9]\d*$/.test(accountId)) throw badRequest('accountId must be a positive integer');
+    where.accountId = Number(accountId);
   }
-  if (source.reviewFlag === 'true' || source.reviewFlag === true) where.reviewFlag = true;
-  if (source.reviewFlag === 'false' || source.reviewFlag === false) where.reviewFlag = false;
-  if (source.currency) {
-    where.currency = String(source.currency).toUpperCase().slice(0, 3);
+  const reviewFlag = read.flag('reviewFlag');
+  if (reviewFlag !== null) where.reviewFlag = reviewFlag;
+  const currency = read.text('currency');
+  if (currency !== null) where.currency = currency.toUpperCase().slice(0, 3);
+  const category = read.text('category');
+  if (category !== null) and.push(await categoryFilterCondition(req, category));
+  const merchant = read.text('merchant');
+  if (merchant !== null) and.push(merchantFilterCondition(merchant));
+  const importBatch = read.text('importBatch');
+  if (importBatch !== null) where.importBatch = importBatch;
+  const status = read.oneOf('status', TRANSACTION_STATUSES);
+  if (status !== null) where.status = status;
+
+  const dateFrom = read.text('dateFrom');
+  const dateTo = read.text('dateTo');
+  if (!isValidDateFilter(dateFrom)) throw badRequest('invalid dateFrom');
+  if (!isValidDateFilter(dateTo)) throw badRequest('invalid dateTo');
+  if (dateFrom !== null || dateTo !== null) {
+    where.date = {
+      ...(dateFrom !== null ? { [Op.gte]: dateFrom } : {}),
+      ...(dateTo !== null ? { [Op.lte]: dateTo } : {}),
+    };
   }
-  if (source.category) {
-    const c = String(source.category);
-    where.finalCategory = c === '(none)' ? { [Op.is]: null } : c;
-  }
-  if (source.importBatch) {
-    where.importBatch = String(source.importBatch);
-  }
-  if (isTransactionStatus(source.status)) {
-    where.status = source.status;
-  }
-  if (source.dateFrom || source.dateTo) {
-    const dateCond: { [Op.gte]?: string; [Op.lte]?: string } = {};
-    if (source.dateFrom) dateCond[Op.gte] = String(source.dateFrom);
-    if (source.dateTo) dateCond[Op.lte] = String(source.dateTo);
-    where.date = dateCond;
-  }
-  if (typeof source.ids === 'string' && source.ids.length > 0) {
-    const ids = source.ids
-      .split(',')
-      .map((s) => Number(s.trim()))
-      .filter((n) => Number.isInteger(n) && n > 0);
-    // -1 matches nothing; auto-increment ids start at 1, so this returns empty when all entries are invalid.
-    where.id = ids.length === 0 ? -1 : ids;
-  }
-  if (source.importConfidence) {
-    const v = String(source.importConfidence);
-    if (v === 'clean' || v === 'needs_review') {
-      where.importConfidence = v;
-    }
-  }
+
+  const ids = read.idList('ids');
+  // -1 matches nothing; auto-increment ids start at 1, so this returns empty when all entries are invalid.
+  if (ids !== null) where.id = ids.length === 0 ? -1 : ids;
+
+  const importConfidence = read.oneOf('importConfidence', ['clean', 'needs_review']);
+  if (importConfidence !== null) where.importConfidence = importConfidence;
   // confidenceFlag uses LIKE on the JSON-encoded TEXT column. The classifier
   // serializes tokens as a JSON array (e.g. ["needs_review","missing_category"])
   // so `'%"missing_category"%'` matches deterministically. This avoids needing
   // a JSONB column + GIN index for what is effectively a small enum filter.
-  if (typeof source.confidenceFlag === 'string' && source.confidenceFlag.length > 0) {
+  const confidenceFlag = read.text('confidenceFlag');
+  if (confidenceFlag !== null) {
     where.importConfidenceFlags = {
-      [Op.like]: `%"${source.confidenceFlag.replace(/[^a-z_]/gi, '')}"%`,
+      [Op.like]: `%"${confidenceFlag.replace(/[^a-z_]/gi, '')}"%`,
     };
   }
   // reimbursable=true|false (issue #216): restrict to transactions that DO /
-  // DO NOT have a reimbursement claim, via an id IN / NOT IN subquery. We AND
-  // it with any existing `where.id` constraint (e.g. ?ids=) using Op.and so the
-  // two id predicates compose instead of one clobbering the other.
-  if (source.reimbursable === 'true' || source.reimbursable === 'false') {
-    const op = source.reimbursable === 'true' ? 'IN' : 'NOT IN';
-    const idClause = sequelize.literal(
-      `(SELECT transaction_id FROM reimbursements)`,
-    );
-    const reimbursableCond = { [op === 'IN' ? Op.in : Op.notIn]: idClause };
-    if ('id' in where) {
-      const existingId = (where as Record<string | symbol, unknown>).id;
-      delete (where as Record<string | symbol, unknown>).id;
-      (where as Record<symbol, unknown>)[Op.and] = [
-        { id: existingId },
-        { id: reimbursableCond },
-      ];
-    } else {
-      (where as Record<string, unknown>).id = reimbursableCond;
-    }
+  // DO NOT have a reimbursement claim, via an id IN / NOT IN subquery.
+  const reimbursable = read.flag('reimbursable');
+  if (reimbursable !== null) {
+    const claimed = sequelize.literal('(SELECT transaction_id FROM reimbursements)');
+    and.push({ id: { [reimbursable ? Op.in : Op.notIn]: claimed } });
   }
   // labels=1,2,3 (issue #270): any-of semantics — match transactions tagged
-  // with ANY of the given label ids (AC #7). Implemented with an id IN
-  // subquery over transaction_labels, composed with any existing id predicate
-  // via Op.and so it stacks with ?ids= / ?reimbursable= rather than clobbering.
-  if (typeof source.labels === 'string' && source.labels.length > 0) {
-    const labelIds = source.labels
-      .split(',')
-      .map((s) => Number(s.trim()))
-      .filter((n) => Number.isInteger(n) && n > 0);
-    if (labelIds.length > 0) {
-      const idClause = sequelize.literal(
-        `(SELECT transaction_id FROM transaction_labels WHERE label_id IN (${labelIds.join(',')}))`,
-      );
-      const labelCond = { [Op.in]: idClause };
-      if ('id' in where || (where as Record<symbol, unknown>)[Op.and]) {
-        const existing = (where as Record<string | symbol, unknown>)[Op.and];
-        const existingId = (where as Record<string | symbol, unknown>).id;
-        delete (where as Record<string | symbol, unknown>).id;
-        const andArr = Array.isArray(existing) ? [...existing] : [];
-        if (existingId !== undefined) andArr.push({ id: existingId });
-        andArr.push({ id: labelCond });
-        (where as Record<symbol, unknown>)[Op.and] = andArr;
-      } else {
-        (where as Record<string, unknown>).id = labelCond;
-      }
-    } else {
-      // All entries invalid → match nothing, consistent with ?ids= behaviour.
-      (where as Record<string, unknown>).id = -1;
-    }
+  // with ANY of the given label ids (AC #7). All entries invalid → match
+  // nothing, consistent with ?ids= behaviour.
+  const labelIds = read.idList('labels');
+  if (labelIds !== null) {
+    and.push(
+      labelIds.length === 0
+        ? { id: -1 }
+        : {
+            id: {
+              [Op.in]: sequelize.literal(
+                `(SELECT transaction_id FROM transaction_labels WHERE label_id IN (${labelIds.join(',')}))`,
+              ),
+            },
+          },
+    );
   }
   // Enrichment deep-link filters (enrichment settings tab). Each bucket value is
   // matched exactly; the stats endpoint keys null buckets as '(none)', so that
   // sentinel maps to IS NULL to round-trip the link.
-  for (const [param, column] of [
-    ['autoSource', 'autoSource'],
-    ['autoConfidence', 'autoConfidence'],
-    ['txnType', 'txnType'],
-    ['merchantCanonical', 'merchantCanonical'],
-  ] as const) {
-    const raw = source[param];
-    if (typeof raw === 'string' && raw.length > 0) {
-      where[column] = raw === '(none)' ? { [Op.is]: null } : raw;
-    }
+  for (const column of ['autoSource', 'autoConfidence', 'txnType', 'merchantCanonical'] as const) {
+    const value = read.text(column);
+    if (value !== null) where[column] = value === '(none)' ? { [Op.is]: null } : value;
   }
+  if (and.length > 0) (where as Record<symbol, unknown>)[Op.and] = and;
   return where;
 }
 
@@ -847,11 +945,21 @@ router.post('/bulk-patch', async (req, res, next) => {
 
 router.post('/bulk-patch-filter', async (req, res, next) => {
   try {
-    const body = (req.body || {}) as { filter?: unknown; patch?: unknown };
-    const filter =
-      body.filter && typeof body.filter === 'object' && body.filter !== null
-        ? (body.filter as Record<string, unknown>)
-        : {};
+    const body = (req.body || {}) as { filter?: unknown; patch?: unknown; expectedCount?: unknown };
+    if (!body.filter || typeof body.filter !== 'object' || Array.isArray(body.filter)) {
+      res.status(400).json({ error: 'filter must be an object' });
+      return;
+    }
+    const filter = body.filter as Record<string, unknown>;
+    // Required, so a tab still running an older build, which drops some filters
+    // from this request, is refused instead of patching rows it never showed.
+    const { expectedCount } = body;
+    if (typeof expectedCount !== 'number' || !Number.isInteger(expectedCount) || expectedCount < 0) {
+      res.status(400).json({
+        error: 'expectedCount must be the number of transactions you confirmed. Reload the page and try again.',
+      });
+      return;
+    }
     const patch =
       body.patch && typeof body.patch === 'object' && body.patch !== null
         ? (body.patch as Record<string, unknown>)
@@ -861,7 +969,7 @@ router.post('/bulk-patch-filter', async (req, res, next) => {
       return;
     }
 
-    const where = buildTransactionFilterWhere(req, filter);
+    const where = await buildTransactionFilterWhere(req, filter);
     const matchedCount = await Transaction.count({ where });
     const overage = enforceBulkPatchCap(matchedCount);
     if (overage) {
@@ -892,15 +1000,25 @@ router.post('/bulk-patch-filter', async (req, res, next) => {
           // Pull every matching row up front to keep the patched set
           // deterministic for the duration of the transaction. The count above
           // also gates this against runaway memory use via {@link
-          // BULK_PATCH_FILTER_MAX}.
+          // BULK_PATCH_FILTER_MAX}. The row locks keep a concurrent edit from
+          // moving a row out of the filter between this check and its save.
           const matched = await Transaction.findAll({
             where,
             transaction: t,
+            lock: t.LOCK.UPDATE,
             order: [
               ['date', 'DESC'],
               ['id', 'DESC'],
             ],
           });
+          if (matched.length !== expectedCount) {
+            throw Object.assign(
+              new Error(
+                `This filter now matches ${matched.length} transaction${matched.length === 1 ? '' : 's'}, not the ${expectedCount} you confirmed. Nothing was changed. Check the list and try again.`,
+              ),
+              { status: 409 },
+            );
+          }
           for (const txn of matched) {
             const snap = captureMemorySnapshot(txn);
             await applyPatchBody(req, txn, patch);
@@ -1083,8 +1201,8 @@ router.get('/category-hints', async (_req, res, next) => {
  * GET /api/transactions/export?<filter-params>
  *
  * Streams all transactions matching the caller's filter as a CSV file.
- * Accepts the same filter query params as GET /api/transactions (dateFrom,
- * dateTo, category, accountId, currency, reviewFlag, importBatch, ids).
+ * Accepts the same filter query params as GET /api/transactions; both build
+ * their query with {@link buildTransactionFilterWhere}.
  *
  * Response:
  *   Content-Type: text/csv; charset=utf-8
@@ -1097,16 +1215,7 @@ router.get('/category-hints', async (_req, res, next) => {
  */
 router.get('/export', async (req, res, next) => {
   try {
-    if (!isValidDateFilter(req.query.dateFrom)) {
-      res.status(400).json({ error: 'invalid dateFrom' });
-      return;
-    }
-    if (!isValidDateFilter(req.query.dateTo)) {
-      res.status(400).json({ error: 'invalid dateTo' });
-      return;
-    }
-
-    const where = buildTransactionFilterWhere(req, req.query as Record<string, unknown>);
+    const where = await buildTransactionFilterWhere(req, req.query as Record<string, unknown>);
 
     logger.info(
       {
@@ -1142,15 +1251,6 @@ router.get('/export', async (req, res, next) => {
 
 router.get('/', async (req, res, next) => {
   try {
-    if (!isValidDateFilter(req.query.dateFrom)) {
-      res.status(400).json({ error: 'invalid dateFrom' });
-      return;
-    }
-    if (!isValidDateFilter(req.query.dateTo)) {
-      res.status(400).json({ error: 'invalid dateTo' });
-      return;
-    }
-
     const page = Math.max(1, parseInt(String(req.query.page || '1'), 10));
     const pageSize = Math.min(
       100,
@@ -1158,9 +1258,9 @@ router.get('/', async (req, res, next) => {
     );
     const offset = (page - 1) * pageSize;
 
-    const where = buildTransactionFilterWhere(
+    const where = await buildTransactionFilterWhere(
       req,
-      req.query as Record<string, unknown>
+      Object.fromEntries(Object.entries(req.query).filter(([key]) => !LIST_PAGING_KEYS.has(key))),
     );
 
     const { rows, count } = await Transaction.findAndCountAll({

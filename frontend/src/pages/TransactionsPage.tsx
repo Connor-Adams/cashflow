@@ -32,6 +32,8 @@ import { CounterpartyCell } from '../components/CounterpartyCell'
 import { RefundBadge } from '../components/RefundBadge'
 import type { ReceiptWithItems } from '../../../shared/api-types'
 import {
+  ApiError,
+  getFile,
   getJson,
   patchJson,
   postJson,
@@ -44,8 +46,10 @@ import {
   toDateInputValue,
   todayDateInputValue,
 } from '../lib/dateInput'
+import { downloadBlob } from '../lib/csv'
 import { formatMoney } from '../lib/formatMoney'
 import type {
+  BulkPatchFilterRequest,
   BulkPatchFilterResponse,
   Contact,
   Paginated,
@@ -67,13 +71,31 @@ import { useCategoryPaths } from '../lib/useCategoryPaths'
 import { useCategoryTree } from '../lib/useCategoryTree'
 import { buildPathById } from '../lib/categoryPathById'
 import { resolveCategoryPatch, categoryFieldChanged } from './transactionsCategory'
+import {
+  buildTransactionFilter,
+  ENRICHMENT_FILTER_KEYS,
+  ENRICHMENT_FILTER_LABELS,
+  transactionFilterQuery,
+} from './transactionsFilter'
+import type { EnrichmentFilters, TransactionFilters } from './transactionsFilter'
 
-const ENRICH_FILTER_LABEL: Record<string, string> = {
-  autoSource: 'Source',
-  autoConfidence: 'Confidence',
-  txnType: 'Type',
-  merchantCanonical: 'Merchant',
-}
+/** URL params another page may link here with. */
+const LINK_PARAMS = [
+  'category',
+  'currency',
+  'dateFrom',
+  'dateTo',
+  'importBatch',
+  'reviewFlag',
+  'ids',
+  'status',
+  'accountId',
+  'merchant',
+  ...ENRICHMENT_FILTER_KEYS,
+]
+
+/** A page of rows, with the filter it was loaded with. */
+type LoadedPage = Paginated<Transaction> & { filter: TransactionFilterPayload }
 
 type CategoryHint = {
   label: string
@@ -117,6 +139,9 @@ type AiAuditIssue = {
   evidence: string[]
   rationale: string | null
 }
+
+/** An edit from the bulk bar, before its category path is resolved to an id. */
+type BulkEdit = { category: string; patch: TransactionBulkPatch }
 
 type AiAuditResult = AiAuditIssue & {
   merchant: string
@@ -220,10 +245,12 @@ export function TransactionsPage() {
   const [bulkSplit, setBulkSplit] = useState('')
   const [bulkPctMe, setBulkPctMe] = useState('')
   const [bulkPctPartner, setBulkPctPartner] = useState('')
-  // intentionally plain useState — ids filter is one-shot from URL, not session-persisted
+  // Intentionally plain useState: these have no control on the page. They are
+  // one-shot from a link, shown as removable chips, and not session-persisted.
   const [idsFilter, setIdsFilter] = useState('')
-  // Enrichment deep-link filters (autoSource/autoConfidence/txnType/merchantCanonical)
-  const [enrichmentFilters, setEnrichmentFilters] = useState<Record<string, string>>({})
+  const [accountFilter, setAccountFilter] = useState('')
+  const [merchantFilter, setMerchantFilter] = useState('')
+  const [enrichmentFilters, setEnrichmentFilters] = useState<EnrichmentFilters>({})
   const [bulkMarkReviewed, setBulkMarkReviewed] = useState(false)
   const [bulkApplying, setBulkApplying] = useState(false)
   const [bulkAllApplying, setBulkAllApplying] = useState(false)
@@ -231,7 +258,7 @@ export function TransactionsPage() {
   const confirmAction = useConfirm()
   const { showToast, dismissToast } = useToast()
   const { labels: allLabels, refresh: refreshLabels } = useLabels()
-  const [res, setRes] = useState<Paginated<Transaction> | null>(null)
+  const [res, setRes] = useState<LoadedPage | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [contacts, setContacts] = useState<Contact[]>([])
@@ -263,63 +290,65 @@ export function TransactionsPage() {
   const loadRequestRef = useRef(0)
   const [searchParams, setSearchParams] = useSearchParams()
 
+  /** Replace the whole filter; anything not given goes back to its default. */
+  const applyFilters = useCallback(
+    (next: Partial<TransactionFilters>) => {
+      setPage(1)
+      setReviewOnly(next.reviewOnly ?? false)
+      setCurrency(next.currency ?? DEFAULT_TRANSACTION_CURRENCY)
+      setCategoryFilter(next.category ?? '')
+      setDateFrom(next.dateFrom ?? '')
+      setDateTo(next.dateTo ?? '')
+      setBatchFilter(next.importBatch ?? '')
+      setIdsFilter(next.ids ?? '')
+      setStatusFilter(next.status ?? '')
+      setLabelsFilter(next.labels ?? [])
+      setAccountFilter(next.accountId ?? '')
+      setMerchantFilter(next.merchant ?? '')
+      setEnrichmentFilters(next.enrichment ?? {})
+    },
+    [
+      setReviewOnly,
+      setCurrency,
+      setCategoryFilter,
+      setDateFrom,
+      setDateTo,
+      setBatchFilter,
+      setStatusFilter,
+      setLabelsFilter,
+    ],
+  )
+
   // Consume URL query params on navigation (e.g. when arriving from the
   // Dashboard category chart drill-down, or from the /import batch detail
-  // page's "View transactions →" link). Filters from the URL take precedence
-  // over session state. After applying, we clear the params so manual filter
-  // edits do not fight the URL on subsequent renders.
+  // page's "View transactions →" link). The link describes the whole view, so it
+  // replaces the session's filters: a leftover currency or category would hide
+  // rows the user followed the link to see. After applying, we clear the params
+  // so manual filter edits do not fight the URL on subsequent renders.
   useEffect(() => {
-    const urlCategory = searchParams.get('category')
-    const urlCurrency = searchParams.get('currency')
-    const urlDateFrom = searchParams.get('dateFrom')
-    const urlDateTo = searchParams.get('dateTo')
-    const urlImportBatch = searchParams.get('importBatch')
-    const urlReviewFlag = searchParams.get('reviewFlag')
-    const urlIds = searchParams.get('ids')
-    const urlStatus = searchParams.get('status')
-    const urlEnrich: Record<string, string> = {}
-    for (const k of ['autoSource', 'autoConfidence', 'txnType', 'merchantCanonical'] as const) {
-      const v = searchParams.get(k)
-      if (v != null) urlEnrich[k] = v
+    if (!LINK_PARAMS.some((key) => searchParams.has(key))) return
+    const param = (key: string) => searchParams.get(key) ?? ''
+    const status = param('status')
+    const enrichment: EnrichmentFilters = {}
+    for (const key of ENRICHMENT_FILTER_KEYS) {
+      if (param(key)) enrichment[key] = param(key)
     }
-    const hasEnrich = Object.keys(urlEnrich).length > 0
-    const hasAny =
-      urlCategory != null ||
-      urlCurrency != null ||
-      urlDateFrom != null ||
-      urlDateTo != null ||
-      urlImportBatch != null ||
-      urlReviewFlag != null ||
-      urlIds != null ||
-      urlStatus != null ||
-      hasEnrich
-    if (!hasAny) return
-    if (urlCategory != null) setCategoryFilter(urlCategory)
-    if (urlCurrency != null) setCurrency(urlCurrency.toUpperCase().slice(0, 3))
-    if (urlDateFrom != null) setDateFrom(urlDateFrom)
-    if (urlDateTo != null) setDateTo(urlDateTo)
-    if (urlImportBatch != null) setBatchFilter(urlImportBatch)
-    if (urlReviewFlag != null) setReviewOnly(urlReviewFlag === 'true')
-    if (urlIds != null) setIdsFilter(urlIds.trim())
-    if (urlStatus === 'pending' || urlStatus === 'posted' || urlStatus === 'cleared') {
-      setStatusFilter(urlStatus)
-    }
-    if (hasEnrich) setEnrichmentFilters(urlEnrich)
-    setPage(1)
+    applyFilters({
+      reviewOnly: param('reviewFlag') === 'true',
+      // '' is every currency: a link that means only one says so.
+      currency: param('currency').toUpperCase().slice(0, 3),
+      category: param('category'),
+      dateFrom: param('dateFrom'),
+      dateTo: param('dateTo'),
+      importBatch: param('importBatch'),
+      ids: param('ids'),
+      status: status === 'pending' || status === 'posted' || status === 'cleared' ? status : '',
+      accountId: param('accountId'),
+      merchant: param('merchant'),
+      enrichment,
+    })
     setSearchParams({}, { replace: true })
-  }, [
-    searchParams,
-    setSearchParams,
-    setCategoryFilter,
-    setCurrency,
-    setDateFrom,
-    setDateTo,
-    setBatchFilter,
-    setReviewOnly,
-    setIdsFilter,
-    setStatusFilter,
-    setEnrichmentFilters,
-  ])
+  }, [searchParams, setSearchParams, applyFilters])
 
   useEffect(() => {
     void getJson<Contact[]>('/api/contacts')
@@ -349,6 +378,38 @@ export function TransactionsPage() {
     return from > to
   }, [dateFrom, dateTo])
 
+  const filter = useMemo(
+    () =>
+      buildTransactionFilter({
+        reviewOnly,
+        currency,
+        category: categoryFilter,
+        dateFrom,
+        dateTo,
+        importBatch: batchFilter,
+        ids: idsFilter,
+        status: statusFilter,
+        labels: labelsFilter,
+        accountId: accountFilter,
+        merchant: merchantFilter,
+        enrichment: enrichmentFilters,
+      }),
+    [
+      reviewOnly,
+      currency,
+      categoryFilter,
+      dateFrom,
+      dateTo,
+      batchFilter,
+      idsFilter,
+      statusFilter,
+      labelsFilter,
+      accountFilter,
+      merchantFilter,
+      enrichmentFilters,
+    ],
+  )
+
   const load = useCallback(async () => {
     const requestId = ++loadRequestRef.current
     setLoading(true)
@@ -357,32 +418,19 @@ export function TransactionsPage() {
     // would just confuse the user. The inline error under the To input tells
     // them what to fix.
     if (dateRangeInvalid) {
-      setRes({ data: [], page, pageSize: 25, total: 0 })
+      setRes({ data: [], page, pageSize: 25, total: 0, filter })
       setLoading(false)
       return
     }
     try {
-      const qs = new URLSearchParams({
-        page: String(page),
-        pageSize: '25',
-      })
-      if (idsFilter && idsFilter.trim()) qs.set('ids', idsFilter.trim())
-      if (reviewOnly) qs.set('reviewFlag', 'true')
-      if (currency) qs.set('currency', currency)
-      if (categoryFilter.trim()) qs.set('category', categoryFilter.trim())
-      if (dateFrom.trim()) qs.set('dateFrom', dateFrom.trim())
-      if (dateTo.trim()) qs.set('dateTo', dateTo.trim())
-      if (batchFilter.trim()) qs.set('importBatch', batchFilter.trim())
-      if (statusFilter) qs.set('status', statusFilter)
-      if (labelsFilter.length > 0) qs.set('labels', labelsFilter.join(','))
-      for (const [k, v] of Object.entries(enrichmentFilters)) {
-        if (v) qs.set(k, v)
-      }
-      const data = await getJson<Paginated<Transaction>>(
-        `/api/transactions?${qs.toString()}`,
-      )
+      const query = transactionFilterQuery(filter, { page: String(page), pageSize: '25' })
+      const data = await getJson<Paginated<Transaction>>(`/api/transactions?${query}`)
       if (loadRequestRef.current === requestId) {
-        setRes(data)
+        setRes({ ...data, filter })
+        // A selected row can leave the list, e.g. once it is reviewed. Unselect
+        // it, or the next bulk edit would write to a row nobody can see.
+        const listed = new Set(data.data.map((row) => row.id))
+        setSelectedIds((prev) => new Set([...prev].filter((id) => listed.has(id))))
       }
     } catch (e) {
       if (loadRequestRef.current === requestId) {
@@ -393,7 +441,7 @@ export function TransactionsPage() {
         setLoading(false)
       }
     }
-  }, [page, reviewOnly, currency, categoryFilter, dateFrom, dateTo, batchFilter, idsFilter, statusFilter, labelsFilter, enrichmentFilters, dateRangeInvalid])
+  }, [page, filter, dateRangeInvalid])
 
   useEffect(() => {
     void load()
@@ -401,14 +449,14 @@ export function TransactionsPage() {
 
   useEffect(() => {
     setPage(1)
-  }, [reviewOnly, currency, categoryFilter, dateFrom, dateTo, batchFilter, idsFilter, statusFilter, labelsFilter])
+  }, [filter])
 
   useEffect(() => {
     setSelectedIds(new Set())
     setBulkAiResults([])
     setAiAuditResults([])
     setAiAuditMessage(null)
-  }, [page, reviewOnly, currency, categoryFilter, dateFrom, dateTo, batchFilter, idsFilter, statusFilter, labelsFilter])
+  }, [page, filter])
 
   async function saveRow(id: number, patch: Record<string, unknown>) {
     await patchJson<Transaction>(`/api/transactions/${id}`, patch)
@@ -467,9 +515,13 @@ export function TransactionsPage() {
     return rows
   }, [res?.data, sortBy, sortDir])
 
-  function buildBulkPatch(): Record<string, unknown> | null {
-    const patch: Record<string, unknown> = {}
-    if (bulkCat.trim()) patch.categoryOverride = bulkCat.trim()
+  /**
+   * The bulk bar's edit, or null when it is empty or invalid. The category stays
+   * a picker path here; {@link resolveBulkEdit} turns it into an id on apply.
+   */
+  function readBulkEdit(): BulkEdit | null {
+    const category = bulkCat.trim()
+    const patch: TransactionBulkPatch = {}
     if (bulkBiz === 'true' || bulkBiz === 'false')
       patch.businessOverride = bulkBiz === 'true'
     if (bulkSplit === 'me' || bulkSplit === 'partner' || bulkSplit === 'shared')
@@ -486,7 +538,25 @@ export function TransactionsPage() {
       patch.pctPartnerOverride = n / 100
     }
     if (bulkMarkReviewed) patch.reviewFlag = false
-    return Object.keys(patch).length ? patch : null
+    return category || Object.keys(patch).length ? { category, patch } : null
+  }
+
+  async function resolveBulkEdit({ category, patch }: BulkEdit): Promise<TransactionBulkPatch> {
+    return category ? { ...patch, ...(await resolveCategoryPatch(category)) } : patch
+  }
+
+  /** Clear the bulk bar after its edit was written, and show the new state. */
+  async function finishBulkEdit() {
+    setBulkCat('')
+    setBulkBiz('')
+    setBulkSplit('')
+    setBulkPctMe('')
+    setBulkPctPartner('')
+    setBulkMarkReviewed(false)
+    setSelectedIds(new Set())
+    await load()
+    // Best-effort: the edit may have created the category it names.
+    void refreshCategoryPaths().catch(() => {})
   }
 
   const quickRanges = useMemo(
@@ -508,6 +578,11 @@ export function TransactionsPage() {
 
   const pageCount = sortedRows.length
   const totalCount = res?.total ?? 0
+  // "Apply to all matching" writes to the rows of the loaded list, so it waits
+  // until that list belongs to the filter on screen.
+  const listIsCurrent =
+    !loading && res != null && JSON.stringify(res.filter) === JSON.stringify(filter)
+  const bulkEdit = readBulkEdit()
   const totalPages = res ? Math.max(1, Math.ceil(res.total / res.pageSize)) : 1
   const reviewCountOnPage = sortedRows.filter((t) => t.reviewFlag).length
   const receiptCountOnPage = sortedRows.reduce(
@@ -531,6 +606,9 @@ export function TransactionsPage() {
     ? categoryPaths
     : categoryHints.map((hint) => hint.label)
   const hasCustomCurrency = currency !== DEFAULT_TRANSACTION_CURRENCY
+  const accountFilterName =
+    res?.data.find((row) => String(row.accountId) === accountFilter)?.account?.name ??
+    `#${accountFilter}`
   const activeFilters = useMemo(
     () =>
       [
@@ -547,7 +625,7 @@ export function TransactionsPage() {
         hasCustomCurrency
           ? {
               key: 'currency',
-              label: currency,
+              label: currency || 'All currencies',
               clear: () => {
                 setPage(1)
                 setCurrency(DEFAULT_TRANSACTION_CURRENCY)
@@ -562,6 +640,20 @@ export function TransactionsPage() {
                 setPage(1)
                 setCategoryFilter('')
               },
+            }
+          : null,
+        merchantFilter
+          ? {
+              key: 'merchant',
+              label: `Merchant: ${merchantFilter}`,
+              clear: () => setMerchantFilter(''),
+            }
+          : null,
+        accountFilter
+          ? {
+              key: 'account',
+              label: `Account: ${accountFilterName}`,
+              clear: () => setAccountFilter(''),
             }
           : null,
         dateFrom || dateTo
@@ -621,6 +713,16 @@ export function TransactionsPage() {
               },
             }
           : null,
+        ...ENRICHMENT_FILTER_KEYS.map((key) => {
+          const value = enrichmentFilters[key]
+          return value
+            ? {
+                key,
+                label: `${ENRICHMENT_FILTER_LABELS[key]}: ${value === '(none)' ? 'none' : value}`,
+                clear: () => setEnrichmentFilters((prev) => ({ ...prev, [key]: undefined })),
+              }
+            : null
+        }),
       ].filter(Boolean) as Array<{
         key: string
         label: string
@@ -640,6 +742,10 @@ export function TransactionsPage() {
       statusFilter,
       labelsFilter,
       allLabels,
+      merchantFilter,
+      accountFilter,
+      accountFilterName,
+      enrichmentFilters,
       setReviewOnly,
       setCurrency,
       setCategoryFilter,
@@ -652,22 +758,10 @@ export function TransactionsPage() {
     ]
   )
 
-  function clearAllFilters() {
-    setPage(1)
-    setReviewOnly(false)
-    setCurrency(DEFAULT_TRANSACTION_CURRENCY)
-    setCategoryFilter('')
-    setDateFrom('')
-    setDateTo('')
-    setBatchFilter('')
-    setIdsFilter('')
-    setStatusFilter('')
-    setLabelsFilter([])
-  }
-
   const currentFilterSnapshot = useMemo<SavedFilter['filterJson']>(() => ({
     ...(reviewOnly ? { reviewOnly: true } : {}),
-    ...(currency ? { currency } : {}),
+    // Kept when blank: that means every currency, while a missing key means CAD.
+    currency,
     ...(dateFrom ? { dateFrom } : {}),
     ...(dateTo ? { dateTo } : {}),
     ...(categoryFilter ? { categoryFilter } : {}),
@@ -677,16 +771,20 @@ export function TransactionsPage() {
   }), [reviewOnly, currency, dateFrom, dateTo, categoryFilter, batchFilter, statusFilter, labelsFilter])
 
   function applySavedFilter(filterJson: SavedFilter['filterJson']) {
-    setPage(1)
-    setReviewOnly(filterJson.reviewOnly === true)
-    setCurrency(typeof filterJson.currency === 'string' ? filterJson.currency : DEFAULT_TRANSACTION_CURRENCY)
-    setDateFrom(typeof filterJson.dateFrom === 'string' ? filterJson.dateFrom : '')
-    setDateTo(typeof filterJson.dateTo === 'string' ? filterJson.dateTo : '')
-    setCategoryFilter(typeof filterJson.categoryFilter === 'string' ? filterJson.categoryFilter : '')
-    setBatchFilter(typeof filterJson.batchFilter === 'string' ? filterJson.batchFilter : '')
-    setStatusFilter(typeof filterJson.statusFilter === 'string' ? filterJson.statusFilter as '' : '')
-    setLabelsFilter(Array.isArray(filterJson.labelsFilter) ? filterJson.labelsFilter as number[] : [])
-    setIdsFilter('')
+    const text = (key: string) => {
+      const value = filterJson[key]
+      return typeof value === 'string' ? value : undefined
+    }
+    applyFilters({
+      reviewOnly: filterJson.reviewOnly === true,
+      currency: text('currency'),
+      dateFrom: text('dateFrom'),
+      dateTo: text('dateTo'),
+      category: text('categoryFilter'),
+      importBatch: text('batchFilter'),
+      status: text('statusFilter') as TransactionFilters['status'] | undefined,
+      labels: Array.isArray(filterJson.labelsFilter) ? filterJson.labelsFilter : undefined,
+    })
   }
 
   async function openItemsDrawer(txnId: number) {
@@ -822,19 +920,15 @@ export function TransactionsPage() {
 
   async function applyAiAuditIssue(result: AiAuditResult) {
     const patch: Record<string, unknown> = { reviewFlag: false }
-    if (
-      result.suggestedCategory != null &&
-      result.suggestedCategory !== result.currentCategory
-    ) {
-      patch.categoryOverride = result.suggestedCategory
-    }
+    const category =
+      result.suggestedCategory !== result.currentCategory ? result.suggestedCategory : null
     if (
       result.suggestedBusiness != null &&
       result.suggestedBusiness !== result.currentBusiness
     ) {
       patch.businessOverride = result.suggestedBusiness
     }
-    if (Object.keys(patch).length === 1) {
+    if (!category && Object.keys(patch).length === 1) {
       setAiAuditResults((prev) =>
         prev.map((row) =>
           row.id === result.id ? { ...row, status: 'dismissed' } : row
@@ -844,6 +938,7 @@ export function TransactionsPage() {
     }
     setErr(null)
     try {
+      if (category) Object.assign(patch, await resolveCategoryPatch(category))
       await patchJson<Transaction>(`/api/transactions/${result.id}`, patch)
       setAiAuditResults((prev) =>
         prev.map((row) =>
@@ -879,23 +974,15 @@ export function TransactionsPage() {
   }
 
   async function applyBulk() {
-    const patch = buildBulkPatch()
-    if (!patch || selectedIds.size === 0) return
+    if (!bulkEdit || selectedIds.size === 0) return
     setBulkApplying(true)
     setErr(null)
     try {
       await postJson<{ updated: number }>('/api/transactions/bulk-patch', {
         ids: [...selectedIds],
-        patch,
+        patch: await resolveBulkEdit(bulkEdit),
       })
-      setBulkCat('')
-      setBulkBiz('')
-      setBulkSplit('')
-      setBulkPctMe('')
-      setBulkPctPartner('')
-      setBulkMarkReviewed(false)
-      setSelectedIds(new Set())
-      await load()
+      await finishBulkEdit()
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Bulk update failed')
     } finally {
@@ -936,27 +1023,9 @@ export function TransactionsPage() {
     }
   }
 
-  /**
-   * Snapshot of the active filter set, in a shape the backend's
-   * /api/transactions/bulk-patch-filter route accepts. Mirrors the fields the
-   * GET list endpoint receives in {@link load}, so "Apply to all matching"
-   * targets exactly the rows the user is currently looking at.
-   */
-  function buildActiveFilterPayload(): TransactionFilterPayload {
-    const payload: TransactionFilterPayload = {}
-    if (reviewOnly) payload.reviewFlag = true
-    if (currency) payload.currency = currency
-    if (categoryFilter.trim()) payload.category = categoryFilter.trim()
-    if (dateFrom.trim()) payload.dateFrom = dateFrom.trim()
-    if (dateTo.trim()) payload.dateTo = dateTo.trim()
-    if (batchFilter.trim()) payload.importBatch = batchFilter.trim()
-    if (statusFilter) payload.status = statusFilter
-    return payload
-  }
-
-  function describePatch(patch: Record<string, unknown>): string {
+  function describeBulkEdit({ category, patch }: BulkEdit): string {
     const parts: string[] = []
-    if (typeof patch.categoryOverride === 'string') parts.push(`category=${patch.categoryOverride}`)
+    if (category) parts.push(`category=${category}`)
     if (typeof patch.businessOverride === 'boolean')
       parts.push(`business=${patch.businessOverride ? 'yes' : 'no'}`)
     if (typeof patch.splitOverride === 'string') parts.push(`split=${patch.splitOverride}`)
@@ -969,90 +1038,36 @@ export function TransactionsPage() {
   }
 
   /**
-   * Applies the current bulk-bar patch to every transaction matching the
-   * active filter — not just the rows the user has manually selected on this
-   * page. The user is shown a destructive-style prompt with the row count
-   * before any write happens; the server independently enforces a cap and
-   * rejects oversize selections with 422.
-   */
-  /**
-   * Triggers a CSV export for the current filter. Uses a hidden anchor with
-   * href pointing to GET /api/transactions/export?<filter> so the browser
-   * handles the file download natively (no memory spike for large exports).
-   * A "Exporting…" toast appears while waiting for the first byte; the toast
-   * is dismissed once the fetch head resolves or errors.
+   * Downloads a CSV of every row matching the current filter. The body is read
+   * into memory first, so a failed or wrong response never becomes a file and
+   * the toast can say how many rows were exported.
    */
   async function handleExport() {
     if (exportBusy) return
     setExportBusy(true)
-
-    const qs = new URLSearchParams()
-    if (reviewOnly) qs.set('reviewFlag', 'true')
-    if (currency) qs.set('currency', currency)
-    if (categoryFilter.trim()) qs.set('category', categoryFilter.trim())
-    if (dateFrom.trim()) qs.set('dateFrom', dateFrom.trim())
-    if (dateTo.trim()) qs.set('dateTo', dateTo.trim())
-    if (batchFilter.trim()) qs.set('importBatch', batchFilter.trim())
-    if (idsFilter.trim()) qs.set('ids', idsFilter.trim())
-    if (statusFilter) qs.set('status', statusFilter)
-
-    const exportUrl = `/api/transactions/export${qs.toString() ? `?${qs.toString()}` : ''}`
-
     const toastId = showToast({
       title: 'Exporting…',
       durationMs: 60000, // keep visible until resolved
     })
-
     try {
-      // Fetch the export. We consume the body to count rows and then trigger
-      // the download via Blob + anchor so no separate request is needed.
-      const probe = await fetch(exportUrl, { credentials: 'include', method: 'GET' })
-
-      if (!probe.ok) {
-        const text = await probe.text().catch(() => probe.statusText)
-        let errMsg = text
-        try {
-          const j = JSON.parse(text) as { error?: string }
-          errMsg = j.error ?? text
-        } catch { /* not JSON */ }
-        dismissToast(toastId)
-        showToast({
-          title: "Couldn't export. Try again.",
-          description: errMsg,
-          variant: 'destructive',
-        })
-        return
-      }
-
-      // Count rows from the response body (it's a CSV stream).
-      const csv = await probe.text()
-      const lines = csv.split(/\r?\n/).filter((l) => l.trim().length > 0)
+      const csv = await getFile(
+        `/api/transactions/export?${transactionFilterQuery(filter)}`,
+        'text/csv',
+      )
+      const lines = (await csv.text()).split(/\r?\n/).filter((l) => l.trim().length > 0)
       // lines[0] is the header; data rows start from index 1
       const rowCount = Math.max(0, lines.length - 1)
-
-      // Trigger the actual file download via a transient anchor.
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
-      const url = URL.createObjectURL(blob)
-      const today = new Date().toISOString().slice(0, 10)
-      const filename = `cashflow-transactions-${today}.csv`
-      const link = document.createElement('a')
-      link.href = url
-      link.download = filename
-      link.style.display = 'none'
-      document.body.appendChild(link)
-      link.click()
-      document.body.removeChild(link)
-      URL.revokeObjectURL(url)
-
+      downloadBlob(`cashflow-transactions-${todayDateInputValue()}.csv`, csv)
       dismissToast(toastId)
       showToast({
         title: `Exported ${rowCount} row${rowCount === 1 ? '' : 's'}.`,
         variant: 'success',
       })
-    } catch {
+    } catch (e) {
       dismissToast(toastId)
       showToast({
         title: "Couldn't export. Try again.",
+        description: e instanceof ApiError ? e.message : undefined,
         variant: 'destructive',
       })
     } finally {
@@ -1060,10 +1075,18 @@ export function TransactionsPage() {
     }
   }
 
+  /**
+   * Applies the current bulk-bar patch to every transaction matching the
+   * active filter — not just the rows the user has manually selected on this
+   * page. The user is shown a destructive-style prompt with the row count
+   * before any write happens. The request carries the filter the list was loaded
+   * with and that count; the server refuses with 409 when it finds a different
+   * number of rows, and with 422 above its cap.
+   */
   async function applyBulkToAllMatching() {
-    const patch = buildBulkPatch()
-    if (!patch) return
-    if (totalCount === 0) {
+    if (!bulkEdit || !res || !listIsCurrent) return
+    const { filter: loadedFilter, total } = res
+    if (total === 0) {
       showToast({
         title: 'Nothing to update',
         description: 'The current filter has no matching transactions.',
@@ -1071,11 +1094,10 @@ export function TransactionsPage() {
       })
       return
     }
-    const summary = describePatch(patch)
     const ok = await confirmAction({
-      title: `Apply to all ${totalCount} matching transactions?`,
-      description: `Patch [${summary}] will be written to every transaction matching the active filter across all pages.`,
-      confirmLabel: `Apply to ${totalCount}`,
+      title: `Apply to all ${total} matching transactions?`,
+      description: `Patch [${describeBulkEdit(bulkEdit)}] will be written to every transaction matching the active filter across all pages.`,
+      confirmLabel: `Apply to ${total}`,
       cancelLabel: 'Back',
       destructive: true,
     })
@@ -1083,33 +1105,31 @@ export function TransactionsPage() {
     setBulkAllApplying(true)
     setErr(null)
     try {
-      const filter = buildActiveFilterPayload()
+      const request: BulkPatchFilterRequest = {
+        filter: loadedFilter,
+        expectedCount: total,
+        patch: await resolveBulkEdit(bulkEdit),
+      }
       const result = await postJson<BulkPatchFilterResponse>(
         '/api/transactions/bulk-patch-filter',
-        { filter, patch: patch as TransactionBulkPatch }
+        request,
       )
-      setBulkCat('')
-      setBulkBiz('')
-      setBulkSplit('')
-      setBulkPctMe('')
-      setBulkPctPartner('')
-      setBulkMarkReviewed(false)
-      setSelectedIds(new Set())
-      await load()
+      await finishBulkEdit()
       showToast({
         title: `Updated ${result.updated} transactions`,
         variant: 'success',
       })
     } catch (e) {
-      const status = (e as { status?: number } | null | undefined)?.status
+      const status = e instanceof ApiError ? e.status : null
       const message = e instanceof Error ? e.message : 'Bulk update across filter failed'
-      if (status === 422) {
+      if (status === 409 || status === 422) {
         showToast({
-          title: 'Too many matching transactions',
+          title: status === 409 ? 'The list has changed' : 'Too many matching transactions',
           description: message,
           variant: 'warning',
           durationMs: 8000,
         })
+        if (status === 409) await load()
       } else {
         setErr(message)
       }
@@ -1353,17 +1373,7 @@ export function TransactionsPage() {
             <Button
               type="button"
               variant="secondary"
-              onClick={() => {
-                setPage(1)
-                setReviewOnly(false)
-                setCurrency(DEFAULT_TRANSACTION_CURRENCY)
-                setCategoryFilter('')
-                setDateFrom('')
-                setDateTo('')
-                setBatchFilter('')
-                setIdsFilter('')
-                setStatusFilter('')
-              }}
+              onClick={() => applyFilters({})}
             >
               Clear filters
             </Button>
@@ -1733,7 +1743,7 @@ export function TransactionsPage() {
             disabled={
               bulkApplying ||
               bulkAllApplying ||
-              !buildBulkPatch() ||
+              !bulkEdit ||
               selectedIds.size === 0 ||
               dateRangeInvalid
             }
@@ -1747,14 +1757,17 @@ export function TransactionsPage() {
             disabled={
               bulkApplying ||
               bulkAllApplying ||
-              !buildBulkPatch() ||
+              !bulkEdit ||
               totalCount === 0 ||
+              !listIsCurrent ||
               dateRangeInvalid
             }
             onClick={() => void applyBulkToAllMatching()}
             title={
               dateRangeInvalid
                 ? 'Fix the date range before applying'
+                : !listIsCurrent
+                ? 'The list is out of date. Refresh it before applying.'
                 : totalCount === 0
                 ? 'No transactions match the active filter'
                 : `Apply the bulk patch to every transaction matching the current filter (${totalCount})`
@@ -1788,23 +1801,6 @@ export function TransactionsPage() {
             </>
           }
         />
-        {Object.keys(enrichmentFilters).length > 0 && (
-          <div className="flex items-center gap-2 mb-2 text-sm">
-            <span className="text-muted-foreground">Filtered:</span>
-            {Object.entries(enrichmentFilters).map(([k, v]) => (
-              <span key={k} className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5">
-                {ENRICH_FILTER_LABEL[k] ?? k}: {v === '(none)' ? 'none' : v}
-              </span>
-            ))}
-            <button
-              type="button"
-              className="text-primary hover:underline"
-              onClick={() => { setEnrichmentFilters({}); setPage(1) }}
-            >
-              Clear
-            </button>
-          </div>
-        )}
         <Table maxHeight="72vh" className="transactionsTable">
             <TableHeader>
               <TableRow>
@@ -1850,7 +1846,7 @@ export function TransactionsPage() {
                         title="No transactions match this filter"
                         description="Try widening your filters or removing the most specific ones."
                         actions={
-                          <Button type="button" variant="outline" size="sm" onClick={clearAllFilters}>
+                          <Button type="button" variant="outline" size="sm" onClick={() => applyFilters({})}>
                             Clear filters
                           </Button>
                         }

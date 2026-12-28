@@ -20,18 +20,18 @@ function reqStub(): Request {
   } as unknown as Request;
 }
 
-test('autoConfidence exact match', () => {
-  const w = buildTransactionFilterWhere(reqStub(), { autoConfidence: 'low' });
+test('autoConfidence exact match', async () => {
+  const w = await buildTransactionFilterWhere(reqStub(), { autoConfidence: 'low' });
   assert.equal((w as Record<string, unknown>).autoConfidence, 'low');
 });
 
-test('autoSource (none) maps to IS NULL', () => {
-  const w = buildTransactionFilterWhere(reqStub(), { autoSource: '(none)' });
+test('autoSource (none) maps to IS NULL', async () => {
+  const w = await buildTransactionFilterWhere(reqStub(), { autoSource: '(none)' });
   assert.deepEqual((w as Record<string, unknown>).autoSource, { [Op.is]: null });
 });
 
-test('txnType and merchantCanonical exact match', () => {
-  const w = buildTransactionFilterWhere(reqStub(), {
+test('txnType and merchantCanonical exact match', async () => {
+  const w = await buildTransactionFilterWhere(reqStub(), {
     txnType: 'refund',
     merchantCanonical: 'Costco',
   });
@@ -39,7 +39,7 @@ test('txnType and merchantCanonical exact match', () => {
   assert.equal((w as Record<string, unknown>).merchantCanonical, 'Costco');
 });
 
-test('category (none) maps to IS NULL', () => {
-  const w = buildTransactionFilterWhere(reqStub(), { category: '(none)' });
-  assert.deepEqual((w as Record<string, unknown>).finalCategory, { [Op.is]: null });
+test('category (none) maps to IS NULL', async () => {
+  const w = await buildTransactionFilterWhere(reqStub(), { category: '(none)' });
+  assert.deepEqual((w as Record<symbol, unknown>)[Op.and], [{ finalCategory: { [Op.is]: null } }]);
 });
