@@ -27,6 +27,12 @@ export interface EnrichInputs {
   overrideTxnType?: TxnType | null;
   /** The source's weak suggestion; a high-confidence narrative beats it. */
   txnTypeHint?: TxnType | null;
+  /**
+   * Backfill only: the type the existing row vouches for (storedTxnTypeEvidence),
+   * ranked like `txnTypeHint`. Separate because it is not something the source
+   * said, so it is not recorded as a `statement` signal.
+   */
+  storedTxnType?: TxnType | null;
   raw: EnrichRawInputs;
   accountId: number;
   householdId: number | null;
@@ -92,6 +98,18 @@ function pickMerchantCanonical(signals: Signal[]): string | null {
 export async function enrichTransaction(input: EnrichInputs): Promise<EnrichmentResult> {
   const signals: Signal[] = [];
 
+  // What the source said the row is. Recorded because nothing else keeps it: the
+  // backfill sees only the narrative, and without this it re-types the row by guess.
+  const statedTxnType = input.overrideTxnType ?? input.txnTypeHint ?? null;
+  if (statedTxnType != null) {
+    signals.push({
+      source: 'statement',
+      confidence: input.overrideTxnType != null ? 'high' : 'medium',
+      fields: { txnType: statedTxnType },
+      rationale: `the statement gives this row the type ${statedTxnType}`,
+    });
+  }
+
   // Stage 0: ws-investment (Wealthsimple investment-txn rollup)
   // Runs before normalize; PRECEDENCE ranks ws-investment above normalize-seed
   // so when both fire, the WS canonical wins.
@@ -123,7 +141,7 @@ export async function enrichTransaction(input: EnrichInputs): Promise<Enrichment
   // a weak hint, which is what stops a WS card payment being relabelled a transfer.
   const txnType = resolveRelationshipTxnType({
     overrideTxnType: input.overrideTxnType ?? null,
-    txnTypeHint: input.txnTypeHint ?? null,
+    txnTypeHint: input.txnTypeHint ?? input.storedTxnType ?? null,
     signals,
   }, pickTxnType);
 
