@@ -3,7 +3,13 @@ import { Op, QueryTypes } from 'sequelize';
 import crypto from 'crypto';
 import { Rule, Transaction, Label, sequelize } from '../models';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere, isSuperadmin, viewerOf, visibleTransactionWhere } from '../auth/scope';
+import {
+  householdWhere,
+  isSuperadmin,
+  viewerOf,
+  visibleTransactionSql,
+  visibleTransactionWhere,
+} from '../auth/scope';
 import { scheduleInternalBackfill } from '../import/backfillCoordinator';
 import {
   findAutoRuleSuggestions,
@@ -31,6 +37,7 @@ import {
   preserveNonScalarActions,
   type RuleAction,
 } from '../rules/actions';
+import { groupConcat } from '../util/dialectSql';
 import { validateUserPattern, safeRegexTest } from '../util/safeRegex';
 
 /**
@@ -494,6 +501,11 @@ router.get('/auto-suggestions', aiSuggestLimiter, async (req, res, next) => {
  *
  * Lookback window defaults to 90 days; clamped to [7, 365] via the
  * optional ?windowDays= query param.
+ *
+ * The counts and the choice of stale rules cover every member's transactions.
+ * What describes single rows does not: topMerchantsWithoutRules, and
+ * lastMatchedAt / matchCount on a stale rule, come only from transactions the
+ * caller may see.
  */
 router.get('/health', async (req, res, next) => {
   try {
@@ -506,8 +518,9 @@ router.get('/health', async (req, res, next) => {
     const sinceIso = since.toISOString().slice(0, 10);
 
     const householdId = isSuperadmin(req) ? null : currentAuth(req).household.id;
-    // For aggregates we use household scope (not user-visibility) so the
-    // counts match what the household sees on /rules, not just shared txns.
+    const visible = visibleTransactionSql(viewerOf(req), 't');
+    // For aggregates we use household scope (not user-visibility): coverage is
+    // a property of the household's rules, whoever's transactions they match.
     const txnHouseholdWhere =
       householdId == null ? {} : { householdId };
     const ruleHouseholdWhere =
@@ -554,7 +567,8 @@ router.get('/health', async (req, res, next) => {
         priority: number;
         createdAt: Date | string;
         lastMatchedAt: string | null;
-        matchCount: string | number;
+        visibleLastMatchedAt: string | null;
+        visibleMatchCount: string | number;
       }>(
         `SELECT r.id            AS "ruleId",
                 r.merchant_pattern AS "merchantPattern",
@@ -563,7 +577,8 @@ router.get('/health', async (req, res, next) => {
                 r.priority       AS priority,
                 r.created_at     AS "createdAt",
                 MAX(t.date)      AS "lastMatchedAt",
-                COUNT(t.id)      AS "matchCount"
+                MAX(CASE WHEN ${visible} THEN t.date END) AS "visibleLastMatchedAt",
+                COUNT(CASE WHEN ${visible} THEN t.id END) AS "visibleMatchCount"
            FROM rules r
            LEFT JOIN transactions t ON t.applied_rule_id = r.id
           ${householdId == null ? '' : 'WHERE r.household_id = :householdId'}
@@ -584,7 +599,7 @@ router.get('/health', async (req, res, next) => {
       }>(
         `SELECT LOWER(r.merchant_pattern) AS "merchantPattern",
                 r.match_kind              AS "matchKind",
-                STRING_AGG(r.id::text, ',' ORDER BY r.id ASC) AS "ruleIds"
+                ${groupConcat('r.id')} AS "ruleIds"
            FROM rules r
           ${householdId == null ? '' : 'WHERE r.household_id = :householdId'}
           GROUP BY LOWER(r.merchant_pattern), r.match_kind
@@ -605,6 +620,7 @@ router.get('/health', async (req, res, next) => {
                 COUNT(*)            AS count
            FROM transactions t
           WHERE t.applied_rule_id IS NULL
+            AND ${visible}
             AND t.merchant_canonical IS NOT NULL
             AND TRIM(t.merchant_canonical) != ''
             AND t.date >= :sinceIso
@@ -620,14 +636,16 @@ router.get('/health', async (req, res, next) => {
       ),
     ]);
 
+    const isoDate = (value: string | Date | null): string | null =>
+      value == null || typeof value === 'string'
+        ? value
+        : value.toISOString().slice(0, 10);
     const staleRules = lastMatches
+      .filter((row) => {
+        const lastMatchedAt = isoDate(row.lastMatchedAt);
+        return lastMatchedAt == null || lastMatchedAt < sinceIso;
+      })
       .map((row) => {
-        const lastMatchedAt =
-          typeof row.lastMatchedAt === 'string'
-            ? row.lastMatchedAt
-            : row.lastMatchedAt == null
-              ? null
-              : new Date(row.lastMatchedAt).toISOString().slice(0, 10);
         return {
           id: Number(row.ruleId),
           merchantPattern: row.merchantPattern,
@@ -638,11 +656,10 @@ router.get('/health', async (req, res, next) => {
             row.createdAt instanceof Date
               ? row.createdAt.toISOString()
               : String(row.createdAt),
-          lastMatchedAt,
-          matchCount: Number(row.matchCount) || 0,
+          lastMatchedAt: isoDate(row.visibleLastMatchedAt),
+          matchCount: Number(row.visibleMatchCount) || 0,
         };
-      })
-      .filter((r) => r.lastMatchedAt == null || r.lastMatchedAt < sinceIso);
+      });
 
     const duplicateRules = duplicateRows.map((row) => ({
       merchantPattern: row.merchantPattern,
@@ -650,7 +667,8 @@ router.get('/health', async (req, res, next) => {
       ruleIds: String(row.ruleIds || '')
         .split(',')
         .map((id) => Number(id))
-        .filter((id) => Number.isInteger(id)),
+        .filter((id) => Number.isInteger(id))
+        .sort((a, b) => a - b),
     }));
 
     const topMerchantsWithoutRules = topMerchantRows.map((row) => ({

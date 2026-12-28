@@ -42,7 +42,13 @@ import {
   recordFinanceEvent,
 } from '../events/financeEvents';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere, isSuperadmin, viewerOf, visibleTransactionWhere } from '../auth/scope';
+import {
+  householdWhere,
+  isSuperadmin,
+  viewerOf,
+  visibleTransactionSql,
+  visibleTransactionWhere,
+} from '../auth/scope';
 import { rejectDemoAiRequest } from '../demo/aiAccess';
 import { logger } from '../observability/logger';
 import { runBackfill } from '../import/runEnrichmentBackfill';
@@ -1168,7 +1174,7 @@ router.get('/category-hints', async (_req, res, next) => {
       sequelize.query<{ label: string; usageCount: string }>(
         `SELECT TRIM(final_category) AS label, COUNT(*) AS "usageCount"
          FROM transactions
-         WHERE ${txnWhere}
+         WHERE ${txnWhere} AND ${visibleTransactionSql(viewerOf(_req))}
          GROUP BY TRIM(final_category)`,
         { replacements, type: QueryTypes.SELECT },
       ),
@@ -2111,13 +2117,15 @@ router.get('/:id/explanation', async (req, res, next) => {
  * GET /api/transactions/enrichment/stats
  *
  * Aggregate enrichment stats for the caller's household. Used by the
- * Settings dashboard.
+ * Settings dashboard. The totals cover every member's transactions; the two top
+ * lists, which count single merchants and rules, only those the caller may see.
  */
 router.get('/enrichment/stats', async (req, res, next) => {
   try {
     const householdId = isSuperadmin(req) ? null : currentAuth(req).household.id;
     const hhClause = householdId == null ? '' : 'WHERE t.household_id = ?';
     const reps = householdId == null ? [] : [householdId];
+    const visible = visibleTransactionSql(viewerOf(req), 't');
 
     type CountRow = { k: string | null; n: number };
 
@@ -2182,7 +2190,7 @@ router.get('/enrichment/stats', async (req, res, next) => {
       bucket('auto_confidence'),
       bucket('txn_type'),
       sequelize.query<{ name: string; n: number }>(
-        `SELECT merchant_canonical AS name, COUNT(*) AS n FROM transactions t ${hhClause}${hhClause ? ' AND' : ' WHERE'} merchant_canonical IS NOT NULL GROUP BY merchant_canonical ORDER BY n DESC LIMIT 15`,
+        `SELECT merchant_canonical AS name, COUNT(*) AS n FROM transactions t ${hhClause}${hhClause ? ' AND' : ' WHERE'} merchant_canonical IS NOT NULL AND ${visible} GROUP BY merchant_canonical ORDER BY n DESC LIMIT 15`,
         { replacements: reps, type: QueryTypes.SELECT },
       ),
       sequelize.query<{ ruleId: number; pattern: string; category: string | null; n: number }>(
@@ -2192,7 +2200,7 @@ router.get('/enrichment/stats', async (req, res, next) => {
                 COUNT(*) AS n
          FROM transactions t
          JOIN rules r ON r.id = t.applied_rule_id
-         ${hhClause}${hhClause ? ' AND' : ' WHERE'} t.applied_rule_id IS NOT NULL
+         ${hhClause}${hhClause ? ' AND' : ' WHERE'} t.applied_rule_id IS NOT NULL AND ${visible}
          GROUP BY t.applied_rule_id, r.merchant_pattern, r.category
          ORDER BY n DESC LIMIT 15`,
         { replacements: reps, type: QueryTypes.SELECT },
