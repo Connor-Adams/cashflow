@@ -7,7 +7,7 @@
  * reuse the exact same debt data behind `GET /api/debt` server-side without a
  * second HTTP round-trip.
  */
-import { Op, fn, col } from 'sequelize';
+import { Op, fn, col, type WhereOptions } from 'sequelize';
 import { Account, LiabilityAccount, Transaction } from '../models';
 import { currentOwed } from '../cards/utilization';
 import { looseHistoricalFxLookup } from '../networth/aggregate';
@@ -128,14 +128,20 @@ async function lastTxnDates(accountIds: number[], asOf: string): Promise<Map<num
  * profiles and derived owed balances. Scoped by householdId. Accounts closed on
  * or before `asOf` are excluded (a stale statement override on a closed card
  * must not resurrect it into totals or the payoff plan).
+ *
+ * `accountScope` narrows the accounts further. Pass `visibleAccountWhere(req)`
+ * whenever the rows go back to a member: without it the list names every
+ * private card and loan in the household.
  */
 export async function loadLiabilities(
   householdId: number,
   asOf: string,
   fxLookup: FxLookup = looseHistoricalFxLookup,
+  accountScope: WhereOptions = {},
 ): Promise<LiabilityRow[]> {
   const accounts = await Account.findAll({
     where: {
+      ...accountScope,
       householdId,
       accountType: { [Op.in]: Array.from(LIABILITY_TYPES) },
       [Op.or]: [{ closedAt: null }, { closedAt: { [Op.gt]: asOf } }],
