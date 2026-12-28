@@ -1483,6 +1483,9 @@ export type NetWorthBreakdownRow = {
   native: number | null;
   cadValue: number | null;
   openingBalanceSet: boolean;
+  /** Stored opening balance and its date; null except on the account's default-currency row. */
+  openingBalance: number | null;
+  openingBalanceDate: string | null;
   dataQualityWarning?: 'asset_balance_negative';
 };
 

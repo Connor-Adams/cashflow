@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Icon } from '@connor-adams/designsystem'
 import { Badge } from '@connor-adams/designsystem'
 import { Button } from '@connor-adams/designsystem'
@@ -97,21 +97,35 @@ export function SubscriptionsPage() {
     return s ? `?${s}` : ''
   }, [statusFilter])
 
+  // Only the newest summary request may land: two quick edits each refetch it.
+  const summaryRequestRef = useRef(0)
+  const loadSummary = useCallback(async () => {
+    const token = ++summaryRequestRef.current
+    // refresh=0: the list request already runs detection, and an edit needs none.
+    const sum = await getJson<SubscriptionsSummary>(`/api/subscriptions/summary?refresh=0`)
+    if (token === summaryRequestRef.current) setSummary(sum)
+  }, [])
+
+  /** The totals are counted on the server, so every edit that moves them refetches. */
+  async function refreshTotals() {
+    try {
+      await loadSummary()
+    } catch {
+      showToast({ title: "The totals couldn't be refreshed.", variant: 'destructive' })
+    }
+  }
+
   useEffect(() => {
     let cancelled = false
     ;(async () => {
       setLoading(true)
       setErr(null)
       try {
-        const [list, sum] = await Promise.all([
+        const [list] = await Promise.all([
           getJson<SubscriptionsResponse>(`/api/subscriptions${queryString}`),
-          // Pass refresh=0 to summary so we don't run detection twice on a single page load.
-          getJson<SubscriptionsSummary>(`/api/subscriptions/summary?refresh=0`),
+          loadSummary(),
         ])
-        if (!cancelled) {
-          setData(list)
-          setSummary(sum)
-        }
+        if (!cancelled) setData(list)
       } catch (e) {
         if (!cancelled) setErr(e instanceof Error ? e.message : 'Error')
       } finally {
@@ -121,7 +135,7 @@ export function SubscriptionsPage() {
     return () => {
       cancelled = true
     }
-  }, [queryString])
+  }, [queryString, loadSummary])
 
   async function updateStatus(id: number, status: SubscriptionStatus) {
     try {
@@ -145,6 +159,7 @@ export function SubscriptionsPage() {
         title: `Marked as ${status}`,
         variant: 'success',
       })
+      void refreshTotals()
     } catch (e) {
       const message = e instanceof Error ? e.message : 'Update failed'
       const sub = data?.items.find((item) => item.id === id)
@@ -193,6 +208,7 @@ export function SubscriptionsPage() {
         title: `Updated cadence to ${CADENCE_LABEL[cadence]}.`,
         variant: 'success',
       })
+      void refreshTotals()
     } catch {
       // Revert the optimistic change.
       if (previous) {
@@ -290,6 +306,7 @@ export function SubscriptionsPage() {
                   item={item}
                   onStatusChange={updateStatus}
                   onCadenceChange={updateCadence}
+                  onPriceChangeAcknowledged={() => void refreshTotals()}
                   rowError={rowErrors.get(item.id)}
                 />
               ))
@@ -354,11 +371,13 @@ function SubscriptionRow({
   item,
   onStatusChange,
   onCadenceChange,
+  onPriceChangeAcknowledged,
   rowError,
 }: {
   item: Subscription
   onStatusChange: (id: number, status: SubscriptionStatus) => Promise<void>
   onCadenceChange: (id: number, cadence: SubscriptionCadence) => Promise<void>
+  onPriceChangeAcknowledged: () => void
   rowError?: { message: string; retry: () => Promise<void> }
 }) {
   const annual = Number(item.annualizedCost)
@@ -381,6 +400,7 @@ function SubscriptionRow({
       setPendingChange(null)
       setPriceDrawerOpen(false)
       showToast({ title: 'Acknowledged.' })
+      onPriceChangeAcknowledged()
     } catch {
       showToast({ title: 'Failed to acknowledge', variant: 'destructive' })
     }
