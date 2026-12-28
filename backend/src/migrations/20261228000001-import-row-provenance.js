@@ -33,6 +33,8 @@
  * holds the provisional/authoritative state these explain.
  */
 
+const { dropColumn } = require('./helpers/sqliteDropColumn');
+
 const ROW_TABLES = ['transactions', 'investment_activities', 'holdings_snapshots'];
 
 function importReference(Sequelize) {
@@ -68,12 +70,12 @@ module.exports = {
   },
 
   async down(queryInterface) {
-    await queryInterface.removeColumn('transactions', 'provisional_snapshot');
+    await dropColumn(queryInterface, 'transactions', 'provisional_snapshot');
     await queryInterface.removeIndex('transactions', 'transactions_promoted_by_import_history_id');
-    await queryInterface.removeColumn('transactions', 'promoted_by_import_history_id');
+    await dropColumn(queryInterface, 'transactions', 'promoted_by_import_history_id');
     for (const table of [...ROW_TABLES].reverse()) {
       await queryInterface.removeIndex(table, `${table}_import_history_id`);
-      await queryInterface.removeColumn(table, 'import_history_id');
+      await dropColumn(queryInterface, table, 'import_history_id');
     }
   },
 };
