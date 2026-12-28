@@ -2,7 +2,9 @@
  * Which transactions a chat tool looks at. The search tool and the bulk edit
  * share this, so a search shows exactly the rows the edit would change.
  */
+import type { Request } from 'express';
 import { Op, type WhereOptions } from 'sequelize';
+import { visibleTransactionWhere } from '../../auth/scope';
 import { normalizeCategoryName } from '../../categories/normalizeName';
 import { sequelize } from '../../db';
 import { caseInsensitiveLikeOp } from './_common';
@@ -20,12 +22,28 @@ import {
   type Field,
 } from './fields';
 
-/** Mirrors visibleTransactionWhere in src/auth/scope.ts, for code without a request. */
-export function visibleTransactions(ctx: { householdId: number; userId: number }): Record<string | symbol, unknown> {
+/** Whose data the tools may read. */
+export interface ChatScope {
+  householdId: number;
+  userId: number;
+}
+
+/**
+ * The scope as the request the shared loaders and src/auth/scope.ts expect. It
+ * is always a plain member's: a superadmin's chat stays inside the household.
+ */
+export function scopeRequest(ctx: ChatScope): Request {
   return {
-    householdId: ctx.householdId,
-    [Op.or]: [{ visibility: 'shared' }, { createdByUserId: ctx.userId }],
-  };
+    auth: {
+      user: { id: ctx.userId, globalRole: 'user' },
+      household: { id: ctx.householdId },
+      role: 'member',
+    },
+  } as unknown as Request;
+}
+
+export function visibleTransactions(ctx: ChatScope): Record<string | symbol, unknown> {
+  return visibleTransactionWhere(scopeRequest(ctx)) as Record<string | symbol, unknown>;
 }
 
 const SIGNED = 'Amounts are signed: money spent is negative, so "over 100" is max_amount -100.';
@@ -52,14 +70,10 @@ export const FILTER_FIELDS: Record<string, Field> = {
 };
 
 /**
- * The WHERE clause for a filter. A field it does not know, or a value it cannot
+ * The checked values of a filter. A field it does not know, or a value it cannot
  * use, is an InvalidArgument: dropping one would match more rows than asked.
  */
-export function transactionWhere(
-  filter: unknown,
-  ctx: { householdId: number; userId: number },
-  fields: Record<string, Field> = FILTER_FIELDS,
-): WhereOptions {
+export function parseFilter(filter: unknown, fields: Record<string, Field>): Record<string, unknown> {
   const f = parseFields(
     givenValues(filter, 'filter'),
     fields,
@@ -68,6 +82,15 @@ export function transactionWhere(
   if (typeof f.date_from === 'string' && typeof f.date_to === 'string' && f.date_from > f.date_to) {
     throw new InvalidArgument('date_from must not be after date_to');
   }
+  return f;
+}
+
+export function transactionWhere(
+  filter: unknown,
+  ctx: ChatScope,
+  fields: Record<string, Field> = FILTER_FIELDS,
+): WhereOptions {
+  const f = parseFilter(filter, fields);
   const and: unknown[] = [];
   if (f.merchant_pattern != null) {
     and.push({ merchantClean: { [caseInsensitiveLikeOp()]: `%${f.merchant_pattern as string}%` } });

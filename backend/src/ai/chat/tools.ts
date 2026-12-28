@@ -8,7 +8,13 @@ import { sequelize } from '../../db';
 import type { ChatToolDefinition } from './openaiClient';
 import { InvalidArgument, schemaOf } from './fields';
 import { RULE_PATCH, TRANSACTION_PATCH } from './patches';
-import { FILTER_FIELDS, transactionWhere } from './transactionFilter';
+import { SUMMARY_SCOPES } from './summary';
+import {
+  FILTER_FIELDS,
+  PERIOD_FIELDS,
+  transactionWhere,
+  visibleTransactions,
+} from './transactionFilter';
 import {
   buildTransactionEditPreview,
   buildBulkPatchPreview,
@@ -123,6 +129,7 @@ registerTool('query_transactions', {
             merchant_clean: j.merchantClean,
             amount: j.amount,
             currency: j.currency,
+            txn_type: j.txnType,
             final_category: j.finalCategory,
             final_business: j.finalBusiness,
             final_split_type: j.finalSplitType,
@@ -145,107 +152,26 @@ registerTool('get_summary', {
     function: {
       name: 'get_summary',
       description:
-        'Aggregated totals. Wraps the existing /api/summary endpoints. Pick scope based on what the user is asking — dashboard for overall spend, partner for partner-split totals, business for business spend, monthly for a month-by-month breakdown.',
+        'The totals the app shows, as positive amounts per currency; never add currencies together. Use this for any question about spending or income rather than adding up transactions. net_spend (total_spend minus refunds and other credits) is what "how much did I spend" means; income and card payments are listed apart, and transfers are left out. Scopes: dashboard for a whole period, monthly for the same month by month, business for business expenses, partner for who owes whom.',
       parameters: {
         type: 'object',
         required: ['scope'],
         properties: {
-          scope: { type: 'string', enum: ['dashboard', 'partner', 'business', 'monthly'] },
-          currency: { type: 'string' },
-          date_from: { type: 'string', description: 'YYYY-MM-DD inclusive' },
-          date_to: { type: 'string', description: 'YYYY-MM-DD inclusive' },
+          scope: { type: 'string', enum: Object.keys(SUMMARY_SCOPES) },
+          ...schemaOf(PERIOD_FIELDS),
         },
       },
     },
   },
   async execute(args, ctx) {
-    const a = (args as Record<string, unknown>) ?? {};
-    if (typeof a.scope !== 'string') {
+    const { scope, ...period } = (args as Record<string, unknown>) ?? {};
+    if (typeof scope !== 'string') {
       return { ok: false, error: 'scope is required' };
     }
-    const filters: Record<string, unknown> = { householdId: ctx.householdId };
-    if (typeof a.currency === 'string') filters.currency = a.currency;
-    const dateRange: Record<string, unknown> = {};
-    if (typeof a.date_from === 'string') dateRange[Op.gte as unknown as string] = a.date_from;
-    if (typeof a.date_to === 'string') dateRange[Op.lte as unknown as string] = a.date_to;
-    if (Object.getOwnPropertySymbols(dateRange).length > 0) filters.date = dateRange;
-    // Mirror visibleTransactionWhere from src/auth/scope.ts: restrict to rows
-    // the user is allowed to see within their household.
-    const where = {
-      ...filters,
-      [Op.or]: [{ visibility: 'shared' }, { createdByUserId: ctx.userId }],
-    };
-
-    if (a.scope === 'dashboard') {
-      const [count, sumRow] = await Promise.all([
-        Transaction.count({ where }),
-        Transaction.findOne({
-          where,
-          attributes: [
-            [sequelize.fn('SUM', sequelize.col('amount')), 'total_amount'],
-            [sequelize.fn('SUM', sequelize.col('my_share_amount')), 'total_my_share'],
-            [
-              sequelize.fn('SUM', sequelize.col('partner_share_amount')),
-              'total_partner_share',
-            ],
-            [sequelize.fn('SUM', sequelize.col('business_amount')), 'total_business'],
-          ],
-          raw: true,
-        }),
-      ]);
-      return {
-        ok: true,
-        data: { count, ...(sumRow as unknown as Record<string, unknown>) },
-      };
+    if (!Object.hasOwn(SUMMARY_SCOPES, scope)) {
+      return { ok: false, error: `unknown scope: ${scope}` };
     }
-    if (a.scope === 'partner') {
-      const grouped = await Transaction.findAll({
-        where,
-        attributes: [
-          'finalSplitType',
-          [sequelize.fn('SUM', sequelize.col('my_share_amount')), 'my_share'],
-          [
-            sequelize.fn('SUM', sequelize.col('partner_share_amount')),
-            'partner_share',
-          ],
-          [sequelize.fn('COUNT', sequelize.col('id')), 'count'],
-        ],
-        group: ['finalSplitType'],
-        raw: true,
-      });
-      return { ok: true, data: { by_split_type: grouped } };
-    }
-    if (a.scope === 'business') {
-      const total = await Transaction.findOne({
-        where: { ...where, finalBusiness: true },
-        attributes: [
-          [sequelize.fn('SUM', sequelize.col('amount')), 'total_amount'],
-          [sequelize.fn('COUNT', sequelize.col('id')), 'count'],
-        ],
-        raw: true,
-      });
-      return { ok: true, data: total };
-    }
-    if (a.scope === 'monthly') {
-      const dialect = sequelize.getDialect();
-      const monthExpr =
-        dialect === 'postgres'
-          ? sequelize.fn('to_char', sequelize.col('date'), 'YYYY-MM')
-          : sequelize.fn('strftime', '%Y-%m', sequelize.col('date'));
-      const grouped = await Transaction.findAll({
-        where,
-        attributes: [
-          [monthExpr, 'month'],
-          [sequelize.fn('SUM', sequelize.col('amount')), 'total'],
-          [sequelize.fn('COUNT', sequelize.col('id')), 'count'],
-        ],
-        group: ['month'],
-        order: [[sequelize.literal('month'), 'ASC']],
-        raw: true,
-      });
-      return { ok: true, data: { by_month: grouped } };
-    }
-    return { ok: false, error: `unknown scope: ${a.scope}` };
+    return { ok: true, data: await SUMMARY_SCOPES[scope](period, ctx) };
   },
 });
 
@@ -330,14 +256,9 @@ registerTool('get_categories', {
     },
   },
   async execute(_args, ctx) {
-    // Mirror visibleTransactionWhere from src/auth/scope.ts: restrict to rows
-    // the user is allowed to see within their household. Otherwise this leaks
-    // category names from other household members' private transactions.
-    const tWhere: Record<string, unknown> = {
-      householdId: ctx.householdId,
-      finalCategory: { [Op.ne]: null },
-      [Op.or]: [{ visibility: 'shared' }, { createdByUserId: ctx.userId }],
-    };
+    // Only rows the user may see. Otherwise this leaks category names from
+    // other household members' private transactions.
+    const tWhere = { ...visibleTransactions(ctx), finalCategory: { [Op.ne]: null } };
     const txnRows = await Transaction.findAll({
       where: tWhere,
       attributes: [
