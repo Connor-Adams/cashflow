@@ -6,8 +6,15 @@
  *       — upsert the per-transaction review checklist + status
  *   GET /api/large-purchases/inbox
  *       — purchases above threshold that are NOT yet reviewed/dismissed
- *   GET /api/large-purchases/all
- *       — all flagged purchases (inbox + reviewed + dismissed)
+ *   GET /api/large-purchases/all?status=pending|reviewed|dismissed
+ *       — all flagged purchases (inbox + reviewed + dismissed), or just the
+ *         ones in the given review state
+ *
+ * Both listings return `count` (rows in this response) and `total` (rows that
+ * match), so a page that hits `limit` can say so.
+ *
+ * Purchases only: transfers, card payments, investment buys and the other
+ * `isNonSpend` flows are never listed.
  *
  * Threshold comparison: abs(amount) >= threshold. Threshold is pulled from
  * the user's CashflowSettings row (default 500). A threshold of 0 flags
@@ -16,8 +23,8 @@
  * Pure helpers (validateLargePurchaseReviewPatch, serializeLargePurchaseReview)
  * are exported so they can be unit-tested without spinning up a DB.
  */
-import { Router } from 'express';
-import { Op } from 'sequelize';
+import { Router, type Request } from 'express';
+import { Op, type WhereOptions } from 'sequelize';
 import {
   Transaction,
   TransactionLargePurchaseReview,
@@ -26,6 +33,7 @@ import {
 } from '../models';
 import { currentAuth } from '../auth/middleware';
 import { visibleTransactionWhere } from '../auth/scope';
+import { NON_SPEND_TXN_TYPES } from '../summary/classifyTransactionFlow';
 import {
   LARGE_PURCHASE_REVIEW_STATUSES,
   type LargePurchaseReviewStatus,
@@ -222,6 +230,10 @@ async function getUserThreshold(userId: number): Promise<number> {
   return Number(raw);
 }
 
+function isReviewStatus(raw: unknown): raw is LargePurchaseReviewStatus {
+  return (LARGE_PURCHASE_REVIEW_STATUSES as readonly unknown[]).includes(raw);
+}
+
 function parseLimit(raw: unknown): number {
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return 100;
@@ -298,25 +310,47 @@ router.patch('/transactions/:id/large-purchase-review', async (req, res, next) =
 
 // ---------- Shared listing helper ----------
 
-async function fetchLargePurchases(
-  req: Parameters<typeof visibleTransactionWhere>[0],
-  userId: number,
-  statusFilter?: LargePurchaseReviewStatus[],
-  limit = 100,
-) {
-  const threshold = await getUserThreshold(userId);
+/** SQL form of `isNonSpend`, negated: the rows that count as purchases. */
+const PURCHASE_ONLY: WhereOptions[] = [
+  { txnType: { [Op.notIn]: Array.from(NON_SPEND_TXN_TYPES) } },
+  {
+    [Op.or]: [
+      { '$account.account_type$': null },
+      { '$account.account_type$': { [Op.ne]: 'investment' } },
+    ],
+  } as WhereOptions,
+];
 
-  // Build the review join condition.
-  // For inbox: rows where review IS NULL or review.status = 'pending'
-  // For all: no status filter on the join — include all reviews.
-  // We fetch ALL transactions above threshold; then filter by status in JS
-  // to handle the NULL-review case correctly (LEFT JOIN).
-  const rows = await Transaction.findAll({
+/**
+ * A transaction with no review row is pending. The state is matched in SQL, not
+ * after the fetch: `limit` applies to the matching rows only, so any number of
+ * already-reviewed purchases can never push an unreviewed one out of the page.
+ */
+function reviewStatusWhere(status: LargePurchaseReviewStatus): WhereOptions {
+  const matches = { '$largePurchaseReview.status$': status };
+  if (status !== 'pending') return matches as WhereOptions;
+  return {
+    [Op.or]: [matches, { '$largePurchaseReview.transaction_id$': null }],
+  } as WhereOptions;
+}
+
+async function listLargePurchases(
+  req: Request,
+  status?: LargePurchaseReviewStatus,
+): Promise<{ data: LargePurchaseRowView[]; count: number; total: number; threshold: string }> {
+  const threshold = await getUserThreshold(currentAuth(req).user.id);
+  const { rows, count: total } = await Transaction.findAndCountAll({
     where: {
-      ...visibleTransactionWhere(req),
-      // Only debits (negative amounts) qualify as purchases.
-      amount: { [Op.lte]: -threshold },
-    },
+      // Separate Op.and members, because the visibility scope, the account
+      // rule and the review state each bring an OR of their own.
+      [Op.and]: [
+        visibleTransactionWhere(req),
+        // Only debits (negative amounts) qualify as purchases.
+        { amount: { [Op.lte]: -threshold } },
+        ...PURCHASE_ONLY,
+        ...(status ? [reviewStatusWhere(status)] : []),
+      ],
+    } as WhereOptions,
     attributes: [
       'id',
       'date',
@@ -338,44 +372,38 @@ async function fetchLargePurchases(
         required: false,
       },
     ],
-    order: [['amount', 'ASC']], // most negative (most expensive) first
-    limit,
+    // Most negative (most expensive) first; id keeps equal amounts stable.
+    order: [['amount', 'ASC'], ['id', 'DESC']],
+    limit: parseLimit(req.query.limit),
+    // Both joins are 1:1, so limiting the joined rows directly is safe, and it
+    // is what lets the where clause above reference the joined columns.
+    subQuery: false,
+    distinct: true,
   });
+  const data = rows.map(toListRow);
+  return { data, count: data.length, total, threshold: threshold.toFixed(4) };
+}
 
-  // Apply status filter in application code to handle NULL-review rows.
-  const filtered = statusFilter
-    ? rows.filter((r) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const review = (r as any).largePurchaseReview as
-          | TransactionLargePurchaseReview
-          | null
-          | undefined;
-        const status = review?.status ?? 'pending';
-        return (statusFilter as string[]).includes(status);
-      })
-    : rows;
-
-  return filtered.map((r) => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const review = (r as any).largePurchaseReview as
-      | TransactionLargePurchaseReview
-      | null
-      | undefined;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const account = (r as any).account as
-      | { id: number; name: string }
-      | null
-      | undefined;
-    return rowToLargePurchaseView({
-      id: r.id,
-      date: r.date,
-      merchantClean: r.merchantClean,
-      amount: r.amount,
-      currency: r.currency,
-      finalCategory: r.finalCategory,
-      account,
-      largePurchaseReview: review ?? null,
-    });
+function toListRow(r: Transaction): LargePurchaseRowView {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const review = (r as any).largePurchaseReview as
+    | TransactionLargePurchaseReview
+    | null
+    | undefined;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const account = (r as any).account as
+    | { id: number; name: string }
+    | null
+    | undefined;
+  return rowToLargePurchaseView({
+    id: r.id,
+    date: r.date,
+    merchantClean: r.merchantClean,
+    amount: r.amount,
+    currency: r.currency,
+    finalCategory: r.finalCategory,
+    account,
+    largePurchaseReview: review ?? null,
   });
 }
 
@@ -383,11 +411,7 @@ async function fetchLargePurchases(
 
 router.get('/large-purchases/inbox', async (req, res, next) => {
   try {
-    const { user } = currentAuth(req);
-    const limit = parseLimit(req.query.limit);
-    const data = await fetchLargePurchases(req, user.id, ['pending'], limit);
-    const threshold = await getUserThreshold(user.id);
-    res.json({ data, count: data.length, threshold: String(threshold.toFixed(4)) });
+    res.json(await listLargePurchases(req, 'pending'));
   } catch (e) {
     next(e);
   }
@@ -397,11 +421,14 @@ router.get('/large-purchases/inbox', async (req, res, next) => {
 
 router.get('/large-purchases/all', async (req, res, next) => {
   try {
-    const { user } = currentAuth(req);
-    const limit = parseLimit(req.query.limit);
-    const data = await fetchLargePurchases(req, user.id, undefined, limit);
-    const threshold = await getUserThreshold(user.id);
-    res.json({ data, count: data.length, threshold: String(threshold.toFixed(4)) });
+    const status = req.query.status;
+    if (status !== undefined && !isReviewStatus(status)) {
+      res.status(400).json({
+        error: `status must be one of: ${LARGE_PURCHASE_REVIEW_STATUSES.join(', ')}`,
+      });
+      return;
+    }
+    res.json(await listLargePurchases(req, status));
   } catch (e) {
     next(e);
   }

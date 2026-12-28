@@ -106,6 +106,21 @@ export class Transaction extends Model<
    * forgets to set it produces a row statements will leave alone.
    */
   declare sourceTier: CreationOptional<string>;
+  /**
+   * The import that inserted this row. `importBatch` is only its display label,
+   * which two imports in one month can share, so anything that must not reach
+   * another import's rows (a rollback) goes by this. NULL on hand-entered rows
+   * and on rows imported before the column existed.
+   */
+  declare importHistoryId: CreationOptional<number | null>;
+  /** The statement import that took this SimpleFIN row over, or NULL. */
+  declare promotedByImportHistoryId: CreationOptional<number | null>;
+  /**
+   * What the feed said about a taken-over row, as JSON. Read and written only by
+   * import/provisionalPromotion.ts. TEXT for the same reason as
+   * `importConfidenceFlags`.
+   */
+  declare provisionalSnapshot: CreationOptional<string | null>;
 
   declare readonly createdAt: CreationOptional<Date>;
   declare readonly updatedAt: CreationOptional<Date>;
@@ -389,6 +404,21 @@ export function initTransaction(sequelize: Sequelize): typeof Transaction {
         field: 'source_tier',
         allowNull: false,
         defaultValue: 'authoritative',
+      },
+      importHistoryId: {
+        type: DataTypes.INTEGER,
+        field: 'import_history_id',
+        allowNull: true,
+      },
+      promotedByImportHistoryId: {
+        type: DataTypes.INTEGER,
+        field: 'promoted_by_import_history_id',
+        allowNull: true,
+      },
+      provisionalSnapshot: {
+        type: DataTypes.TEXT,
+        field: 'provisional_snapshot',
+        allowNull: true,
       },
 
       importConfidence: {

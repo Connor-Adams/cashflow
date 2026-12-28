@@ -37,13 +37,17 @@ export function buildCsv(
   return `${BOM}${[headerLine, ...dataLines].join('\r\n')}\r\n`
 }
 
-/**
- * Trigger a file download for a CSV payload. Creates an object URL, attaches
- * a hidden <a> with the requested filename, clicks it, and revokes the URL.
- * Safe to call from a click handler — synchronous DOM work only.
- */
+/** Save a CSV string as a file. See {@link downloadBlob}. */
 export function downloadCsv(filename: string, csv: string): void {
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+  downloadBlob(filename, new Blob([csv], { type: 'text/csv;charset=utf-8;' }))
+}
+
+/**
+ * Trigger a file download. Creates an object URL, attaches a hidden <a> with the
+ * requested filename, clicks it, and revokes the URL. Safe to call from a click
+ * handler — synchronous DOM work only.
+ */
+export function downloadBlob(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url

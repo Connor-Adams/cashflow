@@ -19,6 +19,7 @@
  */
 import { Op, type WhereOptions } from 'sequelize';
 
+import { visibleToViewer } from '../auth/scope';
 import { PlannedEvent } from '../models/PlannedEvent';
 import { Account, Household, Transaction } from '../models';
 import { balanceAtDate } from '../networth/balanceAtDate';
@@ -91,6 +92,13 @@ export type AssembleForecastParams = {
   accountId?: number | null;
   /** Include detected recurring charges + income (default true). */
   includeRecurring?: boolean;
+  /**
+   * Count only what this member may see: shared accounts and transactions, and
+   * their own. Leave it out only for a household total that names no stream
+   * (goal and scenario projections, the cash-runway insight): the occurrences
+   * carry merchant names, and without a viewer those include private ones.
+   */
+  viewerUserId?: number;
 };
 
 export type AssembledForecast = {
@@ -115,7 +123,10 @@ export async function assembleForecast(
     : null;
 
   // ----- 1. Resolve in-scope accounts ------------------------------------
-  const accountWhere: WhereOptions = { householdId };
+  const accountWhere = {
+    householdId,
+    ...visibleToViewer(params.viewerUserId, 'ownerUserId'),
+  } as WhereOptions;
   if (accountIdFilter !== null) {
     (accountWhere as Record<string, unknown>).id = accountIdFilter;
   }
@@ -184,11 +195,12 @@ export async function assembleForecast(
   // ----- 4. Detected recurring charges + income --------------------------
   if (includeRecurring) {
     const txnSince = addDaysIso(dateFrom, -RECURRING_LOOKBACK_DAYS);
-    const txnWhere: WhereOptions = {
+    const txnWhere = {
       householdId,
+      ...visibleToViewer(params.viewerUserId, 'createdByUserId'),
       date: { [Op.gte]: txnSince, [Op.lt]: dateFrom },
       currency: forecastCurrency,
-    };
+    } as WhereOptions;
     if (accountIdFilter !== null) {
       (txnWhere as Record<string, unknown>).accountId = accountIdFilter;
     }

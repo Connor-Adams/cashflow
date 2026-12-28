@@ -721,19 +721,29 @@ export type SankeyDrilldownResponse = {
 }
 
 /**
- * Filter shape accepted by POST /api/transactions/bulk-patch-filter. Mirrors
- * the subset of GET /api/transactions query params relevant for narrowing
- * the bulk-apply scope. Field names match the backend query helper.
+ * Filter shape shared by GET /api/transactions, its /export and POST
+ * /api/transactions/bulk-patch-filter. Field names match the backend query
+ * helper, which refuses any it does not know. Built only by
+ * `buildTransactionFilter` in pages/transactionsFilter.ts.
  */
 export type TransactionFilterPayload = {
-  accountId?: number
+  accountId?: string
   reviewFlag?: boolean
   currency?: string
   category?: string
+  merchant?: string
   importBatch?: string
   dateFrom?: string
   dateTo?: string
   status?: import('@cashflow/shared').TransactionStatus
+  /** Comma-separated transaction ids. */
+  ids?: string
+  /** Comma-separated label ids; a row matches if it has any of them. */
+  labels?: string
+  autoSource?: string
+  autoConfidence?: string
+  txnType?: string
+  merchantCanonical?: string
 }
 
 /**
@@ -741,7 +751,8 @@ export type TransactionFilterPayload = {
  * body but limited to fields a household-wide override can sensibly set.
  */
 export type TransactionBulkPatch = {
-  categoryOverride?: string
+  /** By id, never by the picker's "Parent / Child" path. */
+  categoryOverrideId?: number | null
   businessOverride?: boolean
   splitOverride?: 'me' | 'partner' | 'shared'
   pctMeOverride?: number
@@ -754,6 +765,8 @@ export type TransactionBulkPatch = {
 /** Request body for POST /api/transactions/bulk-patch-filter. */
 export type BulkPatchFilterRequest = {
   filter: TransactionFilterPayload
+  /** Rows the user confirmed. The server refuses with 409 if it finds another number. */
+  expectedCount: number
   patch: TransactionBulkPatch
 }
 
@@ -1822,7 +1835,7 @@ export type DataExport = {
   expiresAt: string | null;
   byteSize: number | null;
   errorMessage: string | null;
-  /** Backend-generated signed download URL; present only when status=ready */
+  /** Signed download path without a host: prefix it with apiBase(). Present only when status=ready */
   downloadUrl: string | null;
 };
 

@@ -527,7 +527,7 @@ Every warning: severity, line key, message, suggested action.
 | Corp distributes > GRIP / CDA | Warning, illegal distribution flag |
 | Salary triggers EI on non-arms-length owner | Default no EI + warning + override toggle |
 | Two scenarios in same plan claim same shareholder's salary | Reject |
-| Rate table missing for projected year | Use most-recent year's rates + "extrapolated" warning |
+| Rate table missing for projected year | Refuse with 409 and a readable message; the UI does not offer the projection |
 
 ---
 

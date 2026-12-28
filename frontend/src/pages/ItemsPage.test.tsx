@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { ItemsPage } from './ItemsPage'
+import { ToastProvider } from '@/components/ui/toast'
 import * as api from '@/lib/api'
 import type { ItemRow } from '@cashflow/shared'
 
@@ -40,9 +41,11 @@ beforeEach(() => {
 function renderAt(url: string) {
   return render(
     <MemoryRouter initialEntries={[url]}>
-      <Routes>
-        <Route path="/items" element={<ItemsPage />} />
-      </Routes>
+      <ToastProvider>
+        <Routes>
+          <Route path="/items" element={<ItemsPage />} />
+        </Routes>
+      </ToastProvider>
     </MemoryRouter>,
   )
 }

@@ -61,3 +61,17 @@ test('nothing dirty → no-op', async () => {
   assert.equal(inst.data.finalCategory, 'Internet');
   assert.equal(inst.data.finalCategoryId, child);
 });
+
+test('a path string is replaced by the leaf name of the node it resolves to', async () => {
+  const inst = fakeInstance({ finalCategory: 'Work / internet', finalCategoryId: null }, new Set(['finalCategory']));
+  await reconcileCategoryField({ instance: inst, householdId, strField: 'finalCategory', idField: 'finalCategoryId' });
+  assert.equal(inst.data.finalCategory, 'Internet');
+  assert.equal(inst.data.finalCategoryId, child);
+});
+
+test('a path with no usable segment stores neither a name nor an id', async () => {
+  const inst = fakeInstance({ finalCategory: ' / ', finalCategoryId: null }, new Set(['finalCategory']));
+  await reconcileCategoryField({ instance: inst, householdId, strField: 'finalCategory', idField: 'finalCategoryId' });
+  assert.equal(inst.data.finalCategory, null);
+  assert.equal(inst.data.finalCategoryId, null);
+});

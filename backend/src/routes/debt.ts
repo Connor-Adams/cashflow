@@ -355,8 +355,9 @@ function planForScenario(
  * minimums + extra) until debts clear, so one recurring event with that amount
  * faithfully represents the household-level cash impact.
  *
- * Idempotent: any prior debt-sourced planned events for the household are
- * removed first, so re-saving a scenario does not accumulate duplicates.
+ * Idempotent: the household's still-planned debt events are removed first, so
+ * re-saving a scenario does not accumulate duplicates. Payments already marked
+ * paid or skipped are history and stay.
  */
 async function syncForecastDebtEvent(
   householdId: number,
@@ -367,7 +368,7 @@ async function syncForecastDebtEvent(
   startDate: string,
 ): Promise<void> {
   // Clear prior debt-sourced events for this household (single-scenario feed).
-  await PlannedEvent.destroy({ where: { householdId, source: 'debt' } });
+  await PlannedEvent.destroy({ where: { householdId, source: 'debt', status: 'planned' } });
 
   // Same CAD basis as the plan: sum FX-converted minimums (rows with no rate
   // are already out of the plan) so the forecast outflow never mixes currencies.

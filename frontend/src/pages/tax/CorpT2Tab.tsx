@@ -9,6 +9,7 @@ import { ScenarioTree } from './scenarios/ScenarioTree';
 import { CorpOverrideEditor, type OtherCorpOption } from './scenarios/CorpOverrideEditor';
 import { ComparisonView } from './scenarios/ComparisonView';
 import { YearStripNav } from './scenarios/YearStripNav';
+import { pickDefaultScenarioId, describeProvenance } from './scenarios/provenance';
 import { useStarterScenario } from './scenarios/useStarterScenario';
 import { AssumptionsEditor } from './scenarios/AssumptionsEditor';
 import type { Scenario } from '../../hooks/useScenarios';
@@ -27,9 +28,11 @@ import { EmptyState } from '@connor-adams/designsystem'
 interface CorpT2TabProps {
   /** The Tax page's selected year; corp scenarios are keyed by its start year. */
   year: number;
+  /** Years with a tax rate table, i.e. the ones a projection can reach. */
+  supportedYears: number[];
 }
 
-export function CorpT2Tab({ year }: CorpT2TabProps) {
+export function CorpT2Tab({ year, supportedYears }: CorpT2TabProps) {
   const { entities, error: entitiesError, reload: reloadEntities } = useTaxEntities();
 
   if (entitiesError) {
@@ -89,6 +92,7 @@ export function CorpT2Tab({ year }: CorpT2TabProps) {
             key={`${corpEntity.id}:${year}:${isPsbYear(corpEntity, year)}`}
             entityId={corpEntity.id}
             year={year}
+            supportedYears={supportedYears}
             otherCorps={otherCorps}
           />
         </>
@@ -232,10 +236,13 @@ function PersonalServicesBusinessToggle({ corpEntity, year, onSaved }: PersonalS
 interface WorkspaceProps {
   entityId: number;
   year: number;
+  supportedYears: number[];
   otherCorps: OtherCorpOption[];
 }
 
-function CorpT2ScenarioWorkspace({ entityId, year: yearProp, otherCorps }: WorkspaceProps) {
+function CorpT2ScenarioWorkspace({
+  entityId, year: yearProp, supportedYears, otherCorps,
+}: WorkspaceProps) {
   // Local `selectedYear` overlays the prop so the YearStripNav can pivot to a
   // chained year (year+1 projection, etc.) without round-tripping through
   // the page's year picker. The parent keys this component on the year, so a
@@ -266,16 +273,13 @@ function CorpT2ScenarioWorkspace({ entityId, year: yearProp, otherCorps }: Works
     create: createStarter,
   });
 
-  // Auto-select the most-recently-created leaf so the detail pane has content
-  // as soon as the bootstrap POST resolves (or the user logs in to an existing
-  // tree). Picks the latest fork if any, otherwise falls back to the baseline.
+  // Select the year's actuals so the detail pane has content as soon as the
+  // bootstrap POST resolves. The latest scenario may be a projection holding no
+  // transactions from the year on screen — see `pickDefaultScenarioId`.
   useEffect(() => {
     if (activeId !== null || loading) return;
-    if (scenarios.length === 0) return;
-    const latestFork = [...scenarios]
-      .reverse()
-      .find((s) => s.kind !== 'baseline');
-    setActiveId((latestFork ?? scenarios[0]).id);
+    const id = pickDefaultScenarioId(scenarios);
+    if (id !== null) setActiveId(id);
   }, [activeId, loading, scenarios]);
 
   // Prune deleted scenarios from the compare set so the comparison view never
@@ -389,6 +393,7 @@ function CorpT2ScenarioWorkspace({ entityId, year: yearProp, otherCorps }: Works
           activeYear={selectedYear}
           activeScenarioId={activeId}
           chain={chain.data ?? []}
+          supportedYears={supportedYears}
           onSelectYear={handleSelectYear}
           onProjectNextYear={handleProjectNextYear}
           isProjecting={isProjecting}
@@ -472,19 +477,18 @@ function ActiveCorpScenarioPanel({
   // which collapses Decimal instances to their string form (see
   // computeCorpScenario).
   const lines = (computed.lines ?? []) as CorpTaxLineDto[];
-  const isProjection = scenario.kind === 'projection_root';
+  const provenance = describeProvenance(scenario);
   return (
     <div>
       <header className="mb-3 flex items-baseline gap-3">
         <h3 className="m-0">{scenario.name}</h3>
-        <span className="muted">
-          {scenario.kind === 'baseline' ? 'baseline (actuals)' : scenario.kind}
-        </span>
+        <span className="muted">{provenance.label}</span>
+        {provenance.caveat && <span className="muted">{provenance.caveat}</span>}
         <Button variant="secondary" size="sm" onClick={onAddToCompare} className="ml-auto">
           {inCompare ? '✓ In compare' : '+ Add to compare'}
         </Button>
       </header>
-      {isProjection && (
+      {provenance.isProjection && (
         <div className="mb-3">
           <AssumptionsEditor
             assumptions={scenario.assumptions as { inflation?: number; investmentReturn?: number }}

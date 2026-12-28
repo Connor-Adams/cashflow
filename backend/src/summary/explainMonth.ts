@@ -24,7 +24,7 @@
 
 import { num } from '../util/numbers';
 import type { SubscriptionCadence } from '../models/PlannedEvent';
-import { classifyPositiveAmount, isNonSpend } from './classifyTransactionFlow';
+import { classifyFlow, countsTowardNetSpend, type FlowBucket } from './classifyTransactionFlow';
 
 /** Transaction row consumed by the aggregator. Mirrors the attribute list
  *  the route requests from Sequelize — kept here so editors get type
@@ -98,6 +98,8 @@ export interface Finding {
   meta: Record<string, unknown>;
 }
 
+/** Net spend in one category. Same sign as `MonthOverMonth.currentSpend`:
+ *  positive = money spent, negative = refunds outweighed purchases. */
 export interface CategoryDelta {
   category: string;
   current: number;
@@ -195,7 +197,21 @@ interface CurrencyBucket {
   currency: string;
   spend: number;
   income: number;
+  /** Net spend per category; the values sum to `spend`. */
   byCategory: Map<string, number>;
+}
+
+/** Where the dashboard headline files this row. Every figure in this report
+ *  that calls itself spend goes through here, so they agree with each other. */
+function flowOf(row: ExplainMonthTxnRow, amount: number): FlowBucket {
+  return classifyFlow({
+    amount,
+    txnType: row.txnType,
+    accountType: row.accountType ?? null,
+    merchantRaw: row.merchantRaw,
+    merchantClean: row.merchantClean,
+    category: row.finalCategory,
+  });
 }
 
 /** Compute per-currency totals from a list of transactions, using the
@@ -218,22 +234,8 @@ function tallyByCurrency(rows: ExplainMonthTxnRow[]): Map<string, CurrencyBucket
   for (const row of rows) {
     const amount = num(row.amount);
     if (amount == null || amount === 0) continue;
-    const accountType = row.accountType ?? null;
-    let flow: 'spend' | 'income' | 'credit';
-    if (amount < 0) {
-      if (isNonSpend(row.txnType, accountType)) continue;
-      flow = 'spend';
-    } else {
-      const bucket = classifyPositiveAmount({
-        txnType: row.txnType,
-        accountType,
-        merchantRaw: row.merchantRaw,
-        merchantClean: row.merchantClean,
-        category: row.finalCategory,
-      });
-      if (bucket !== 'credit') continue;
-      flow = row.txnType === 'income' ? 'income' : 'credit';
-    }
+    const flow = flowOf(row, amount);
+    if (flow !== 'income' && !countsTowardNetSpend(flow)) continue;
     const bucket = out.get(row.currency) ?? {
       currency: row.currency,
       spend: 0,
@@ -247,7 +249,7 @@ function tallyByCurrency(rows: ExplainMonthTxnRow[]): Map<string, CurrencyBucket
       bucket.spend -= amount;
       const cat = row.finalCategory ?? '(uncategorized)';
       const existing = bucket.byCategory.get(cat) ?? 0;
-      bucket.byCategory.set(cat, existing + amount);
+      bucket.byCategory.set(cat, existing - amount);
     }
     out.set(row.currency, bucket);
   }
@@ -355,7 +357,7 @@ function spendChangeFindings(
         transactionFilter: {
           dateFrom: bounds.from,
           dateTo: bounds.to,
-          category: cat.category === '(uncategorized)' ? undefined : cat.category,
+          category: cat.category,
           currency: mom.currency,
         },
         meta: {
@@ -380,7 +382,8 @@ function missingReceiptFindings(
     if (currencyFilter && txn.currency !== currencyFilter) continue;
     const amount = num(txn.amount);
     if (amount == null) continue;
-    if (amount >= 0) continue; // we only care about spend
+    // Only purchases need a receipt: a transfer or card payment never has one.
+    if (flowOf(txn, amount) !== 'spend') continue;
     const abs = Math.abs(amount);
     if (abs < threshold) continue;
     if (txn.receiptCount > 0) continue;
@@ -438,11 +441,8 @@ function subscriptionChangeFindings(
     if (cancelledThisMonth) reasonParts.push('cancelled this month');
     if (priceUp) reasonParts.push('price changed');
     const reason = reasonParts.join(', ');
-    const monthlyImpact = newThisMonth
-      ? -sub.amount * (sub.cadence === 'weekly' ? 4 : 1)
-      : cancelledThisMonth
-        ? sub.amount * (sub.cadence === 'weekly' ? 4 : 1)
-        : 0;
+    const perMonth = sub.amount * (sub.cadence === 'weekly' ? 4 : 1);
+    const monthlyImpact = newThisMonth ? perMonth : cancelledThisMonth ? -perMonth : 0;
     const sev: FindingSeverity =
       sub.annualizedCost >= 300 ? 'high' : sub.annualizedCost >= 120 ? 'medium' : 'low';
     out.push({
@@ -551,10 +551,12 @@ function businessSummaryFindings(
       if (currencyFilter && t.currency !== currencyFilter) continue;
       const amount = num(t.amount);
       if (amount == null) continue;
-      if (amount >= 0) continue; // business income (refunds) doesn't drive this summary
+      // Net spend, like the headline: purchases less refunds. Transfers, card
+      // payments and business income are not spend.
+      if (!countsTowardNetSpend(flowOf(t, amount))) continue;
       const e = out.get(t.currency) ?? { count: 0, spend: 0 };
       e.count += 1;
-      e.spend += Math.abs(amount);
+      e.spend -= amount;
       out.set(t.currency, e);
     }
     return out;

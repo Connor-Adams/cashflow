@@ -12,27 +12,26 @@ import crypto from 'node:crypto';
 import request from 'supertest';
 import type { Express } from 'express';
 
-export type MemberSession = {
-  userId: number;
+type Member = { userId: number };
+
+export type MemberSession = Member & {
   agent: ReturnType<typeof request.agent>;
 };
 
-export type TwoMemberHousehold = {
+export type TwoMemberHousehold<M extends Member = MemberSession> = {
   householdId: number;
-  alice: MemberSession;
-  bob: MemberSession;
-  root: MemberSession;
+  alice: M;
+  bob: M;
+  root: M;
 };
 
 async function addMember(
-  app: Express,
   householdId: number,
   name: string,
   globalRole: 'user' | 'superadmin',
-): Promise<MemberSession> {
+): Promise<Member> {
   const models = await import('../../src/models');
-  const { hashToken } = await import('../../src/auth/password');
-  // The session is minted below, so the password is never used to sign in.
+  // signIn mints the session, so the password is never used.
   const user = await models.User.create({
     email: `${name}-${crypto.randomUUID()}@example.com`,
     displayName: name,
@@ -42,25 +41,43 @@ async function addMember(
     passwordParams: '{}',
   } as never);
   await models.HouseholdMember.create({ householdId, userId: user.id, role: 'member' } as never);
+  return { userId: user.id };
+}
+
+async function signIn(app: Express, { userId }: Member): Promise<MemberSession> {
+  const { Session } = await import('../../src/models');
+  const { hashToken } = await import('../../src/auth/password');
   const token = crypto.randomBytes(32).toString('hex');
-  await models.Session.create({
-    userId: user.id,
+  await Session.create({
+    userId,
     tokenHash: hashToken(token),
     expiresAt: new Date(Date.now() + 60 * 60 * 1000),
   } as never);
   const agent = request.agent(app);
   agent.jar.setCookie(`cashflow_session=${token}; Path=/`);
-  return { userId: user.id, agent };
+  return { userId, agent };
 }
 
-export async function seedTwoMemberHousehold(app: Express): Promise<TwoMemberHousehold> {
+/** The household alone, for code that runs without a request (jobs, detectors). */
+export async function seedTwoMembers(): Promise<TwoMemberHousehold<Member>> {
   const { Household } = await import('../../src/models');
   const household = await Household.create({ name: 'Two members' } as never);
   return {
     householdId: household.id,
-    alice: await addMember(app, household.id, 'alice', 'user'),
-    bob: await addMember(app, household.id, 'bob', 'user'),
-    root: await addMember(app, household.id, 'root', 'superadmin'),
+    alice: await addMember(household.id, 'alice', 'user'),
+    bob: await addMember(household.id, 'bob', 'user'),
+    root: await addMember(household.id, 'root', 'superadmin'),
+  };
+}
+
+/** The household with everyone signed in to `app`. */
+export async function seedTwoMemberHousehold(app: Express): Promise<TwoMemberHousehold> {
+  const { householdId, alice, bob, root } = await seedTwoMembers();
+  return {
+    householdId,
+    alice: await signIn(app, alice),
+    bob: await signIn(app, bob),
+    root: await signIn(app, root),
   };
 }
 
@@ -101,4 +118,30 @@ export function memberTransaction(fields: Record<string, unknown>): Record<strin
     reviewFlag: false,
     ...fields,
   };
+}
+
+/** Store one such row. `amount` is signed: negative = spend. Returns its id. */
+export async function seedMemberTxn(args: {
+  householdId: number;
+  accountId: number;
+  createdByUserId: number | null;
+  visibility: 'shared' | 'private';
+  date: string;
+  amount: number;
+  merchant?: string;
+  category?: string | null;
+  overrides?: Record<string, unknown>;
+}): Promise<number> {
+  const { Transaction } = await import('../../src/models');
+  const { amount, merchant = 'Somewhere', category = 'Shopping', overrides, ...columns } = args;
+  const row = await Transaction.create(
+    memberTransaction({
+      ...columns,
+      merchantClean: merchant,
+      amount: amount.toFixed(4),
+      finalCategory: category,
+      ...overrides,
+    }) as never,
+  );
+  return row.id;
 }

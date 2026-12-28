@@ -28,6 +28,8 @@ export interface BuildCompletenessReportArgs {
   rates: RateTable;
   /** Injected for testability. */
   now?: Date;
+  /** Leave the private accounts of others unnamed. Omit for a superadmin. */
+  viewerUserId?: number;
 }
 
 /**
@@ -69,7 +71,7 @@ const FUND_LIKE_ASSET_TYPES: ReadonlySet<string | null> = new Set([
  * is worse than having no gate at all.
  */
 export async function buildCompletenessReport(
-  { entityId, year, facts, rates, now = new Date() }: BuildCompletenessReportArgs,
+  { entityId, year, facts, rates, now = new Date(), viewerUserId }: BuildCompletenessReportArgs,
 ): Promise<CompletenessReport> {
   const entity = await Entity.findByPk(entityId);
   if (!entity) throw new Error(`buildCompletenessReport: entity ${entityId} not found`);
@@ -110,7 +112,9 @@ export async function buildCompletenessReport(
     ),
     accounts: accounts.map((a): AccountRow => ({
       id: a.id,
-      name: a.name,
+      name: viewerUserId === undefined || a.visibility === 'shared' || a.ownerUserId === viewerUserId
+        ? a.name
+        : "Another member's account",
       accountType: a.accountType ?? '',
       closedAt: a.closedAt === null || a.closedAt === undefined ? null : String(a.closedAt),
       mergedIntoId: a.mergedIntoId ?? null,

@@ -19,7 +19,9 @@
  *   POST   /api/reimbursements/:id/unlink-repayment — un-link (reopen)
  *
  * Scope: transaction visibility via `visibleTransactionWhere`; the claim
- * collection is household-scoped via the denormalised `household_id` column.
+ * collection is household-scoped via the denormalised `household_id` column. A
+ * claim on the other member's private outlay is therefore listed, with
+ * `transaction` / `repaymentTransaction` null (see reimbursements/include.ts).
  *
  * KIND: every read here is `kind='principal'` only. The `reimbursements` table
  * also holds generated `kind='interest'` rows written by the line-of-credit
@@ -60,6 +62,7 @@ import {
   rankRepaymentCandidates,
   type CandidateTransaction,
 } from '../reimbursements/matching';
+import { claimInclude } from '../reimbursements/include';
 import { findOrCreateContactByName } from '../contacts/findOrCreateContact';
 import {
   REIMBURSEMENT_STATUSES,
@@ -72,22 +75,10 @@ import { PRINCIPAL_KIND } from '../contacts/runInterestAllocation';
 const router = Router();
 router.use(aiSuggestLimiter);
 
-// Eager-load shape shared by every read endpoint.
-const INCLUDE = [
-  { model: Contact, as: 'contact', attributes: ['id', 'name'], required: false },
-  {
-    model: Transaction,
-    as: 'transaction',
-    attributes: ['id', 'date', 'merchantClean', 'amount', 'currency'],
-    required: false,
-  },
-  {
-    model: Transaction,
-    as: 'repaymentTransaction',
-    attributes: ['id', 'date', 'merchantClean', 'amount', 'currency'],
-    required: false,
-  },
-];
+/** Eager-load shape of every claim sent to the caller; hides what they may not see. */
+function visibleInclude(req: Request) {
+  return claimInclude(visibleTransactionWhere(req));
+}
 
 function parseLimit(raw: unknown, fallback = 200, max = 500): number {
   if (raw == null || raw === '') return fallback;
@@ -184,7 +175,7 @@ router.post('/transactions/:id/reimbursable', async (req, res, next) => {
       createdByUserId: auth.user.id,
       notes: v.value.notes ?? null,
     });
-    const reloaded = await Reimbursement.findByPk(created.id, { include: INCLUDE });
+    const reloaded = await Reimbursement.findByPk(created.id, { include: visibleInclude(req) });
     res
       .status(201)
       .json({ data: serializeReimbursement(toRow(reloaded as Reimbursement)) });
@@ -292,7 +283,7 @@ router.post(
       });
 
       const reloaded = await Reimbursement.findByPk(result.claimId, {
-        include: INCLUDE,
+        include: visibleInclude(req),
       });
       res.status(201).json({
         contact: result.contact,
@@ -380,7 +371,7 @@ router.post('/transactions/:id/split', async (req, res, next) => {
     });
     const claims = await Reimbursement.findAll({
       where: { transactionId: txn.id, fromSplit: true },
-      include: INCLUDE,
+      include: visibleInclude(req),
       order: [['id', 'ASC']],
     });
     res.status(201).json({
@@ -488,7 +479,7 @@ router.get('/reimbursements', async (req, res, next) => {
 
     const rows = await Reimbursement.findAll({
       where,
-      include: INCLUDE,
+      include: visibleInclude(req),
       order: [
         ['due_date', 'ASC'],
         ['created_at', 'DESC'],
@@ -515,14 +506,15 @@ router.get('/reimbursements/summary', async (req, res, next) => {
       req.query.today,
       resolveHouseholdToday(currentAuth(req).household),
     );
-    // Full INCLUDE (not just contact): summarize() nets a received claim
-    // against its hydrated same-currency repayment transaction so a partial
-    // repayment doesn't credit the full claim face value.
+    // Transactions included (not just the contact), and unscoped: summarize()
+    // nets a received claim against its hydrated same-currency repayment
+    // transaction so a partial repayment doesn't credit the full claim face
+    // value. Only totals per party leave this handler.
     const rows = await Reimbursement.findAll({
       // Principal only: folding allocated interest into the outstanding
       // aggregate would double-count it against the People page's own tiles.
       where: { ...householdWhere(req), kind: PRINCIPAL_KIND },
-      include: INCLUDE,
+      include: claimInclude(),
     });
     const summary = summarize(rows.map(toRow), today);
     res.json({ ...summary, today });
@@ -554,7 +546,7 @@ router.get('/reimbursements/overdue', async (req, res, next) => {
           { status: 'overdue' },
         ],
       } as WhereOptions,
-      include: INCLUDE,
+      include: visibleInclude(req),
       order: [['due_date', 'ASC']],
       limit: parseLimit(req.query.limit),
     });
@@ -631,7 +623,7 @@ router.put('/reimbursements/:id', async (req, res, next) => {
       res.status(404).json({ error: 'Not found' });
       return;
     }
-    const reloaded = await Reimbursement.findByPk(out.id, { include: INCLUDE });
+    const reloaded = await Reimbursement.findByPk(out.id, { include: visibleInclude(req) });
     res.json({ data: serializeReimbursement(toRow(reloaded as Reimbursement)) });
   } catch (e) {
     next(e);
@@ -806,7 +798,7 @@ router.post('/reimbursements/:id/link-repayment', async (req, res, next) => {
       });
       return;
     }
-    const reloaded = await Reimbursement.findByPk(out.id, { include: INCLUDE });
+    const reloaded = await Reimbursement.findByPk(out.id, { include: visibleInclude(req) });
     res.json({ data: serializeReimbursement(toRow(reloaded as Reimbursement)) });
   } catch (e) {
     // The partial-unique index is the last-line backstop: if two requests race
@@ -845,7 +837,7 @@ router.post('/reimbursements/:id/unlink-repayment', async (req, res, next) => {
       res.status(404).json({ error: 'Not found' });
       return;
     }
-    const reloaded = await Reimbursement.findByPk(out.id, { include: INCLUDE });
+    const reloaded = await Reimbursement.findByPk(out.id, { include: visibleInclude(req) });
     res.json({ data: serializeReimbursement(toRow(reloaded as Reimbursement)) });
   } catch (e) {
     next(e);
@@ -863,7 +855,7 @@ async function loadOwned(req: Request): Promise<Reimbursement | null> {
   // discarded on the allocator's next delete-then-insert run.
   return Reimbursement.findOne({
     where: { id, ...householdWhere(req), kind: PRINCIPAL_KIND },
-    include: INCLUDE,
+    include: visibleInclude(req),
   });
 }
 

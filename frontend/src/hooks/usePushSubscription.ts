@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { postJson } from '@/lib/api'
 import { getAppConfig } from '@/lib/appConfig'
+import { apiBase } from '@/lib/runtimeConfig'
 
 /**
  * Browser web-push subscription lifecycle, shared by the dashboard's "Enable
@@ -150,7 +151,7 @@ export function usePushSubscription(): PushSubscriptionState {
         if (json.endpoint) {
           // DELETE carries the endpoint in the body, which the shared
           // `deleteReq` helper doesn't support — issue the request directly.
-          await fetch('/api/push/subscriptions', {
+          await fetch(`${apiBase()}/api/push/subscriptions`, {
             method: 'DELETE',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },

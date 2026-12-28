@@ -2,7 +2,7 @@
 //
 // Year strip nav (P9 Task 7). Renders a horizontal strip of year buttons —
 // one per year in the multi-year scenario chain — followed by a "+ Project
-// next year" action. The active year is highlighted; clicking another year
+// next year" action, when that year has tax rates to project with. The active year is highlighted; clicking another year
 // calls `onSelectYear(year, scenarioId)` so the parent can swap the active
 // scenario id without losing the rest of its UI state.
 //
@@ -41,6 +41,8 @@ interface Props {
   activeYear: number;
   activeScenarioId: number | null;
   chain: ChainEntryShape[];
+  /** Years with a tax rate table; no projection is offered outside them. */
+  supportedYears: number[];
   onSelectYear: (year: number, scenarioId: number) => void;
   onProjectNextYear: () => void;
   isProjecting: boolean;
@@ -51,6 +53,7 @@ export function YearStripNav({
   activeYear,
   activeScenarioId,
   chain,
+  supportedYears,
   onSelectYear,
   onProjectNextYear,
   isProjecting,
@@ -109,16 +112,22 @@ export function YearStripNav({
         </ul>
       )}
 
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        onClick={onProjectNextYear}
-        disabled={isProjecting || chain.length === 0}
-        className="ml-auto border-dashed"
-      >
-        {isProjecting ? 'Projecting…' : '+ Project next year'}
-      </Button>
+      {supportedYears.includes(activeYear + 1) ? (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={onProjectNextYear}
+          disabled={isProjecting || chain.length === 0}
+          className="ml-auto border-dashed"
+        >
+          {isProjecting ? 'Projecting…' : '+ Project next year'}
+        </Button>
+      ) : (
+        <span className="ml-auto text-sm text-muted-foreground">
+          No tax rates for {activeYear + 1} yet
+        </span>
+      )}
     </nav>
   );
 }

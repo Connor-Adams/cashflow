@@ -97,7 +97,15 @@ export type CorpDividendPaid = {
   source: string;
   date: string;
   amount: Decimal;
-  kind: 'eligible' | 'non_eligible';
+  /** A capital dividend is tax-free to the recipient and is paid from the CDA. */
+  kind: 'eligible' | 'non_eligible' | 'capital';
+  /**
+   * The recipient is already settled: their own return reports it (the other leg
+   * of the transfer is classified on a personal entity), or an ownerComp lever
+   * routes it to them. A household plan sends only the unattributed rest to the
+   * corporation's linked owner. The T2 ignores this.
+   */
+  attributed?: boolean;
 };
 
 export type CorpCarryforwards = {
@@ -121,7 +129,11 @@ export type CorpTaxYearFacts = {
   };
   capitalGainEvents: CapGainEvent[];
   dividendsPaid: CorpDividendPaid[];
-  salaryPaid: Decimal;                  // T4 box 14 from corp to owner
+  /**
+   * T4 box 14 from corp to its shareholders. Not in `activeBusinessIncome`;
+   * buildT2 deducts it as its own line.
+   */
+  salaryPaid: Decimal;
   carryforwards: CorpCarryforwards;
   /**
    * The corporation's active business this year is a personal services business
@@ -172,6 +184,7 @@ export type CorpTaxReturn = {
   fiscalYear: CorpFiscalYear;
   lines: TaxLine[];
   totals: {
+    /** After salary paid, except in a PSB year (see personalServicesBusinessIncome). */
     activeBusinessIncome: Decimal;
     sbdEligibleIncome: Decimal;   // post-AAII grind
     generalRateIncome: Decimal;
@@ -186,6 +199,10 @@ export type CorpTaxReturn = {
     netTaxPayable: Decimal;
     gripEnding: Decimal;
     cdaEnding: Decimal;
+    /** Non-capital losses left for next year: opening − used + this year's loss. */
+    nonCapLossEnding: Decimal;
+    /** Net capital losses (at the inclusion rate) left for next year. */
+    netCapitalLossEnding: Decimal;
     erdtohEnding: Decimal;
     nerdtohEnding: Decimal;
   };

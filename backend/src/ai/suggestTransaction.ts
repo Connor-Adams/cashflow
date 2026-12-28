@@ -1,5 +1,6 @@
 import type { Transaction as TxnModel } from '../models/Transaction';
 
+import { visibleTransactionSql } from '../auth/scope';
 import { sequelize } from '../models';
 import { QueryTypes } from 'sequelize';
 import { num } from '../util/numbers';
@@ -170,9 +171,17 @@ export type TransactionSuggestionContext = {
   pastCorrections: PastCorrection[];
 };
 
+/**
+ * What the model is shown about `txn`. The similar transactions are quoted in
+ * full (merchant, amount, date) and stored on the suggestion, so they come only
+ * from rows `viewerUserId` may see; leave it out for a superadmin. Rules,
+ * merchant memory and past corrections are the household's: they add categories
+ * for this same merchant, never another row's merchant or amount.
+ */
 export async function buildTransactionSuggestionContext(
   txn: TxnModel,
   hints: string[],
+  viewerUserId?: number,
 ): Promise<TransactionSuggestionContext> {
   const householdId = txn.householdId;
   const targetMerchant = normalizeForSimilarity(txn.merchantClean || txn.merchantRaw);
@@ -197,6 +206,7 @@ export async function buildTransactionSuggestionContext(
        FROM transactions
        WHERE id != ?
          AND (? IS NULL OR household_id = ?)
+         AND ${visibleTransactionSql(viewerUserId)}
          AND reviewed_at IS NOT NULL
          AND final_category IS NOT NULL
        ORDER BY date DESC
@@ -312,13 +322,14 @@ export function buildCorrectionsPromptSection(corrections: PastCorrection[]): st
 export async function suggestTransactionFieldsTracked(
   txn: TxnModel,
   hints: string[],
+  viewerUserId?: number,
 ): Promise<{
   suggestion: AiSuggestion;
   inputSnapshot: TransactionSuggestionContext;
   meta: OpenAiJsonResult;
   promptVersion: string;
 }> {
-  const context = await buildTransactionSuggestionContext(txn, hints);
+  const context = await buildTransactionSuggestionContext(txn, hints, viewerUserId);
   const categories = hints.length ? hints.join(', ') : '(none yet; invent short labels)';
   const correctionsSection = buildCorrectionsPromptSection(context.pastCorrections);
   const user = [

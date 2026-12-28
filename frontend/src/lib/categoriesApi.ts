@@ -13,6 +13,15 @@ export function resolveCategoryPath(path: string): Promise<ResolvedCategoryPath>
   return postJson<ResolvedCategoryPath>('/api/categories/resolve-path', { path });
 }
 
+/**
+ * The category name to store for what a user picked. Pickers offer full paths,
+ * but a rule keeps the name of the category itself.
+ */
+export async function categoryNameFromPath(input: string): Promise<string | null> {
+  const picked = input.trim();
+  return picked.includes('/') ? (await resolveCategoryPath(picked)).name : picked;
+}
+
 /** Every node's full path, depth-first, sorted ascending. */
 export function flattenTreeToPaths(nodes: CategoryTreeNode[]): string[] {
   const out: string[] = [];

@@ -277,24 +277,9 @@ test('GET /: includes status and filters by pending/posted/cleared', async () =>
   }
 });
 
-test('GET /: ?accountId=abc (NaN) documents current 500 (real bug — see PR body)', async () => {
-  // CURRENT BEHAVIOR (BUG): parseInt('abc', 10) is NaN; the route does
-  // `where.accountId = parseInt(String(source.accountId), 10)`, which then
-  // makes Sequelize emit `WHERE account_id = NaN`, and SQLite responds
-  // with `no such column: NaN` → 500.
-  //
-  // FOLLOW-UP NEEDED: `buildTransactionFilterWhere` should either drop
-  // NaN-parsed numeric query params or 400 on them, mirroring the way
-  // /bulk-ai-suggest / /bulk-patch reject non-integer ids.
-  //
-  // Until that fix, this test pins the current behavior so the bug is
-  // visible to anyone reading the suite.
+test('GET /: ?accountId=abc is rejected with 400', async () => {
   const res = await agentA.get('/api/transactions').query({ accountId: 'abc' });
-  assert.equal(
-    res.status,
-    500,
-    `Expected the documented 500 from NaN coercion — if you got ${res.status}, the bug may have been fixed; flip this test to assert 200/[]`,
-  );
+  assert.equal(res.status, 400);
 });
 
 test('GET /: ?dateFrom= (empty string) is ignored and returns all rows', async () => {
@@ -711,6 +696,7 @@ test('POST /bulk-patch-filter: household B touches zero of household A rows', as
 
   const res = await agentB.post('/api/transactions/bulk-patch-filter').send({
     filter: { category: 'XSecretCat' },
+    expectedCount: 0,
     patch: { businessOverride: true },
   });
   assert.equal(res.status, 200);
@@ -756,6 +742,7 @@ test('POST /bulk-patch-filter: >1000 matched rows returns 422 with matched/max/e
   );
   const res = await agentA.post('/api/transactions/bulk-patch-filter').send({
     filter: { importBatch: batch },
+    expectedCount: 1001,
     patch: { categoryOverride: 'Should Not Apply' },
   });
   assert.equal(res.status, 422);
@@ -768,6 +755,40 @@ test('POST /bulk-patch-filter: >1000 matched rows returns 422 with matched/max/e
     where: { importBatch: batch, finalCategory: 'Should Not Apply' },
   });
   assert.equal(matched, 0, '422 response must not have written any rows');
+});
+
+test('POST /bulk-patch-filter: refuses with 409 when the confirmed count is stale, no writes', async () => {
+  const batch = 'stale-count-batch';
+  for (const day of ['01', '02']) {
+    await createTxn({
+      householdId: householdAId,
+      accountId: accountAId,
+      date: `2026-07-${day}`,
+      amount: -5,
+      importBatch: batch,
+      merchantRaw: `Stale ${day}`,
+    });
+  }
+  const send = (expectedCount: number) =>
+    agentA.post('/api/transactions/bulk-patch-filter').send({
+      // Runs the row-locking read with the uncategorized SQL on Postgres.
+      filter: { importBatch: batch, category: '(uncategorized)' },
+      expectedCount,
+      patch: { businessOverride: true },
+    });
+  const stale = await send(1);
+  assert.equal(stale.status, 409);
+  const models = await import('../../src/models');
+  const patched = () => models.Transaction.count({ where: { importBatch: batch, finalBusiness: true } });
+  assert.equal(await patched(), 0, '409 response must not have written any rows');
+
+  const byMerchant = await agentA.get('/api/transactions').query({ importBatch: batch, merchant: 'Stale 01' });
+  assert.equal(byMerchant.status, 200);
+  assert.equal(byMerchant.body.total, 1);
+
+  const current = await send(2);
+  assert.equal(current.status, 200);
+  assert.equal(await patched(), 2);
 });
 
 // ---------------- Filter combinatorics ----------------
