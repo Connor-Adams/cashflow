@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import { Account, Contact, Reimbursement, Transaction } from '../models';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere } from '../auth/scope';
+import { householdWhere, visibleTransactionWhere } from '../auth/scope';
 import { resolveHouseholdToday } from '../time/householdToday';
 import { apiReadLimiter, apiWriteLimiter } from './apiRateLimit';
 import { findOrCreateContactByName } from '../contacts/findOrCreateContact';
+import { claimInclude } from '../reimbursements/include';
 import {
   summarizeOpenForContact,
   summarize,
@@ -176,21 +177,7 @@ router.get('/:id', apiReadLimiter, async (req, res, next) => {
       // allocator, not hand-logged claims; surfacing them here would double-count
       // interest into the open-reimbursement aggregate.
       where: { ...householdWhere(req), contactId: id, kind: PRINCIPAL_KIND },
-      include: [
-        { model: Contact, as: 'contact', attributes: ['id', 'name'], required: false },
-        {
-          model: Transaction,
-          as: 'transaction',
-          attributes: ['id', 'date', 'merchantClean', 'amount', 'currency'],
-          required: false,
-        },
-        {
-          model: Transaction,
-          as: 'repaymentTransaction',
-          attributes: ['id', 'date', 'merchantClean', 'amount', 'currency'],
-          required: false,
-        },
-      ],
+      include: claimInclude(visibleTransactionWhere(req)),
       order: [
         ['due_date', 'ASC'],
         ['created_at', 'DESC'],
