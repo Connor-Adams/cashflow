@@ -161,20 +161,23 @@ function renderText(data: WeeklyDigestData): string {
     lines.push('');
     lines.push('Budgets');
     for (const b of data.budgets) {
-      const status =
-        b.spent >= b.amount
-          ? `OVER by ${formatCurrency(b.spent - b.amount, b.currency)}`
-          : `${formatCurrency(b.remaining, b.currency)} remaining`;
       lines.push(
         `  ${budgetLabel(b)}: ${formatCurrency(b.spent, b.currency)} of ${formatCurrency(
           b.amount,
           b.currency,
-        )} — ${status}`,
+        )} — ${budgetStatus(b).text}`,
       );
     }
   }
   lines.push('');
   return lines.join('\n');
+}
+
+/** Over only by a whole cent or more: a budget spent to the cent is not over. */
+function budgetStatus(b: WeeklyDigestData['budgets'][number]): { over: boolean; text: string } {
+  const cents = Math.round((b.amount - b.spent) * 100);
+  const amount = formatCurrency(Math.abs(cents) / 100, b.currency);
+  return cents < 0 ? { over: true, text: `OVER by ${amount}` } : { over: false, text: `${amount} remaining` };
 }
 
 function renderHtml(data: WeeklyDigestData): string {
@@ -276,12 +279,10 @@ function sectionPending(data: WeeklyDigestData): string {
 function sectionBudgets(data: WeeklyDigestData): string {
   const rows = data.budgets
     .map((b) => {
-      const over = b.spent >= b.amount;
+      const { over, text } = budgetStatus(b);
       const status = over
-        ? `<span style="color:#b91c1c">OVER by ${escapeHtml(
-            formatCurrency(b.spent - b.amount, b.currency),
-          )}</span>`
-        : `${escapeHtml(formatCurrency(b.remaining, b.currency))} remaining`;
+        ? `<span style="color:#b91c1c">${escapeHtml(text)}</span>`
+        : escapeHtml(text);
       return (
         `<tr><td style="padding:6px 0">${escapeHtml(budgetLabel(b))}</td>` +
         `<td style="padding:6px 0;text-align:right">${escapeHtml(
