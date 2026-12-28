@@ -483,7 +483,8 @@ router.get('/:id/projection', async (req, res, next) => {
     // resolves a SINGLE currency (the household's largest-balance cash
     // currency) — we do NOT force it to the goal's currency. When the goal's
     // currency differs from that forecast currency we surface "can't validate"
-    // rather than faking an FX conversion.
+    // rather than faking an FX conversion. Every member's accounts count: the
+    // goal is the household's, and only the monthly total leaves this handler.
     const dateTo = addDaysIso(today, GOAL_FORECAST_WINDOW_DAYS);
     const assembled = await assembleForecast({
       householdId: currentAuth(req).household.id,

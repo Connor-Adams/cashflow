@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { Op } from 'sequelize';
 import { currentAuth } from '../auth/middleware';
-import { visibleTransactionWhere } from '../auth/scope';
+import { viewerOf, visibleTransactionWhere } from '../auth/scope';
 import { Account, Entity, TaxReturn, TaxSlip, Carryforward, ShareholderLoan, InstalmentPayment, Transaction, sequelize } from '../models';
 import { buildPersonalFacts } from '../tax/builders/buildPersonalFacts';
 import { buildCorpFacts } from '../tax/builders/buildCorpFacts';
@@ -18,6 +18,7 @@ import { rollCorpCarryforwards } from '../tax/services/rollCorpCarryforwards';
 import { buildReconciliationReport } from '../tax/reconciliation/buildReport';
 import { computeShareholderLoanBalance } from '../tax/services/shareholderLoanBalance';
 import { resolvePersonalEntity } from '../tax/services/personalEntityOwner';
+import { withVisibleInputs } from '../tax/services/visibleInputs';
 import { parseSlipAmount } from '../tax/util/parseSlipAmount';
 import { assertDistributionDirection, entityKindsFor } from '../tax/util/distributionDirection';
 import { apiReadLimiter, apiWriteLimiter } from './apiRateLimit';
@@ -83,6 +84,14 @@ router.get('/classification-queue', async (req, res, next) => {
       ? await Transaction.findAll({ where: { id: { [Op.in]: linkedIds } } })
       : [];
     const linkedById = new Map(linkedTxns.map((t) => [t.id, t]));
+    // A draw the caller received is theirs to classify even when the corp leg is
+    // private to the other member. The pair stays; that leg goes out unnamed.
+    const namedIds = new Set(
+      (await Transaction.findAll({
+        where: { ...visibleTransactionWhere(req), id: { [Op.in]: linkedIds } },
+        attributes: ['id'],
+      })).map((t) => t.id),
+    );
     const corpDistributions: Array<{ personal: Transaction; corp: Transaction }> = [];
     for (const leg of personalLegs) {
       const other = linkedById.get(leg.linkedTransactionId as number);
@@ -125,7 +134,10 @@ router.get('/classification-queue', async (req, res, next) => {
     res.json({
       corpDistributions: corpDistributions.map((d) => ({
         personal: slim(d.personal as Transaction),
-        corp: slim(d.corp as Transaction),
+        corp: {
+          ...slim(d.corp as Transaction),
+          ...(namedIds.has(d.corp.id) ? {} : { merchantClean: null, accountName: null }),
+        },
       })),
       payroll: payroll.map(slim),
     });
@@ -551,14 +563,15 @@ router.get('/personal/:year/return', apiReadLimiter, async (req, res, next) => {
     // Deliberately not part of `factsHash`: import coverage changes without any fact
     // changing.
     const completeness = await buildCompletenessReport({
-      entityId: entity.id, year, facts, rates,
+      entityId: entity.id, year, facts, rates, viewerUserId: viewerOf(req),
     });
+    const { lines } = await withVisibleInputs(req, result);
 
     if (result.cached) {
       res.json({
         cached: true,
         computedAt: result.computedAt,
-        lines: result.lines,
+        lines,
         totals: result.totals,
         warnings: result.warnings,
         completeness,
@@ -579,7 +592,7 @@ router.get('/personal/:year/return', apiReadLimiter, async (req, res, next) => {
     res.json({
       cached: false,
       computedAt: result.computedAt,
-      lines: result.lines,
+      lines,
       totals: result.totals,
       warnings: result.warnings,
       completeness,
@@ -1085,7 +1098,7 @@ router.get('/corp/:fiscalYear/return', async (req, res, next) => {
     res.json({
       cached: result.cached,
       computedAt: result.computedAt,
-      lines: result.lines,
+      lines: (await withVisibleInputs(req, result)).lines,
       totals: result.totals,
       warnings: result.warnings,
     });

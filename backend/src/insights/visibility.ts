@@ -20,9 +20,11 @@ import { Transaction } from '../models';
 import { isSuperadmin } from '../auth/scope';
 import { currentAuth } from '../auth/middleware';
 
-/** The subset of an `Insight` needed to resolve its backing transactions. */
+/** The subset of an `Insight` needed to decide who may see it. */
 export type InsightVisibilityFields = {
   type: string;
+  /** Who dismissed it, on a money leak; null on a detector's finding. */
+  userId?: number | null;
   entityType: string | null;
   entityId: number | null;
   metadata: unknown;
@@ -40,6 +42,24 @@ const TRANSACTION_AGGREGATE_TYPES: ReadonlySet<string> = new Set([
   'unusual_category_spend',
   'category_trend',
 ]);
+
+/** `Insight.entityType` of a dismissed money leak (see routes/moneyLeaks.ts). */
+export const LEAK_ENTITY_TYPE = 'money_leak';
+
+/**
+ * Leaks found in the transactions of whoever dismissed them. The row names the
+ * merchant, or quotes the spend, and records no transaction ids. The other leak
+ * types come from subscriptions, which the household shares.
+ */
+const TRANSACTION_LEAK_TYPES: ReadonlySet<string> = new Set(['recurring_fee', 'delivery_fee_high']);
+
+function isLeakOfAnotherMember(row: InsightVisibilityFields, userId: number): boolean {
+  return (
+    row.entityType === LEAK_ENTITY_TYPE
+    && TRANSACTION_LEAK_TYPES.has(row.type)
+    && row.userId !== userId
+  );
+}
 
 function hasUnknownBacking(row: InsightVisibilityFields): boolean {
   return (
@@ -114,6 +134,8 @@ async function filterInsightsByTransactionScope<T extends InsightVisibilityField
  *
  * - No backing transaction ids → passes through as a household-level fact,
  *   except for a finding that must have some ({@link hasUnknownBacking}).
+ * - A money leak dismissed from another member's own transactions is dropped
+ *   ({@link isLeakOfAnotherMember}).
  * - Has backing ids → kept only if EVERY one of them is visible to `req`'s
  *   user under the same rule `visibleTransactionWhere` applies to reads.
  *   Deliberately conservative: a partially-visible insight would still leak
@@ -159,5 +181,8 @@ export async function filterInsightsVisibleToUser<T extends InsightVisibilityFie
     ...(opts.householdIds ? { householdId: { [Op.in]: [...opts.householdIds] } } : {}),
     [Op.or]: [{ visibility: 'shared' }, { createdByUserId: userId }],
   } as WhereOptions;
-  return filterInsightsByTransactionScope(scope, rows);
+  return filterInsightsByTransactionScope(
+    scope,
+    rows.filter((row) => !isLeakOfAnotherMember(row, userId)),
+  );
 }

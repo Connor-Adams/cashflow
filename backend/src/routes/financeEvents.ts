@@ -13,7 +13,9 @@
  *   ?offset=0                   (default 0)
  *   ?order=asc|desc             (default desc — newest first)
  *
- * Responses are paginated and ordered by createdAt, id (asc/desc).
+ * Responses are paginated and ordered by createdAt, id (asc/desc). Events on a
+ * transaction the caller may not see are dropped from the fetched page, as in
+ * the audit log, so `total` is an upper bound.
  *
  * Rate limit: shared aiSuggestLimiter (60s window, ~20 req/min default,
  * NODE_ENV=test bypass) — required for any list query that hits the
@@ -28,6 +30,7 @@ import { Router } from 'express';
 import { Op, type WhereOptions } from 'sequelize';
 import { FinanceEvent } from '../models';
 import { householdWhere } from '../auth/scope';
+import { scopeAuditRowsToVisibility } from '../audit/visibility';
 import { aiSuggestLimiter } from './aiRateLimit';
 
 const router = Router();
@@ -180,11 +183,13 @@ router.get('/', aiSuggestLimiter, async (req, res, next) => {
       offset: parsed.offset,
     });
 
+    const visible = await scopeAuditRowsToVisibility(req, rows);
+
     res.json({
-      total: count,
+      total: count - (rows.length - visible.length),
       limit: parsed.limit,
       offset: parsed.offset,
-      items: rows.map(serialize),
+      items: visible.map(serialize),
     });
   } catch (e) {
     next(e);
@@ -195,10 +200,8 @@ router.get('/', aiSuggestLimiter, async (req, res, next) => {
  * Convenience: full event stream for one entity in replay order
  * (createdAt ASC). Used by projections / undo handlers / agent context.
  *
- * Empty list (not 404) when the entity has no events. Distinguishing
- * "no events" from "no access" would require N extra queries per
- * entity type; the household scope already prevents cross-household
- * reads.
+ * Empty list (not 404) when the entity has no events, or only events the
+ * caller may not see.
  */
 router.get(
   '/entity/:entityType/:entityId',
@@ -229,7 +232,7 @@ router.get(
         limit: LIMIT_MAX,
       });
 
-      res.json({ items: rows.map(serialize) });
+      res.json({ items: (await scopeAuditRowsToVisibility(req, rows)).map(serialize) });
     } catch (e) {
       next(e);
     }

@@ -31,6 +31,7 @@
  * rewrites the accumulated carry.
  */
 import { Op, type WhereOptions } from 'sequelize';
+import { visibleToViewer } from '../auth/scope';
 import { Account, BudgetExclusion, Transaction } from '../models';
 import type {
   BudgetTargetPeriod,
@@ -212,20 +213,16 @@ export async function loadBudgetSpend(args: {
   maxLookbackPeriods?: number;
   /**
    * Count only the transactions this user may see: shared ones and their own.
-   * For output addressed to one member, such as the weekly digest. A
-   * 'personal', 'partner' or 'business' budget otherwise sums every member's
-   * private rows.
+   * A 'personal', 'partner' or 'business' budget otherwise sums every member's
+   * private rows, so leave it out only for a superadmin.
    */
   viewerUserId?: number;
 }): Promise<BudgetSpendResult> {
   const { budget, tree, viewerUserId } = args;
   const householdScope: WhereOptions = {
     householdId: budget.householdId,
-    // Under Op.and, because `scopeWhereClause` may bring an Op.or of its own.
-    ...(viewerUserId === undefined
-      ? {}
-      : { [Op.and]: [{ [Op.or]: [{ visibility: 'shared' }, { createdByUserId: viewerUserId }] }] }),
-  };
+    ...visibleToViewer(viewerUserId, 'createdByUserId'),
+  } as WhereOptions;
   const now = args.now ?? new Date();
   const bounds = currentPeriodBounds(budget.period, now);
 

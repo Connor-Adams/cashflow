@@ -26,9 +26,23 @@ export function householdWhere(req: Request): WhereOptions {
   return { householdId: household.id };
 }
 
+/** The column that says whose row it is. */
+type OwnerColumn = 'createdByUserId' | 'ownerUserId' | 'uploadedByUserId';
+
+/**
+ * The member a response is for, to hand to code that takes no request.
+ * `undefined` for a superadmin, who sees everybody's rows.
+ */
+export function viewerOf(req: Request): number | undefined {
+  return isSuperadmin(req) ? undefined : currentAuth(req).user.id;
+}
+
 /**
  * The household privacy rule: a row is visible to a member when it is shared,
- * or when it is theirs. `ownerColumn` names the column that says whose it is.
+ * or when it is theirs. This is the form for code that holds a viewer id rather
+ * than a request; it does NOT limit rows to a household. An `undefined` viewer
+ * sees every row, so pass one only for a superadmin or for a figure that is
+ * meant to cover the whole household.
  *
  * The rule sits inside `Op.and`, not in a top-level `Op.or`. Callers spread
  * this into a larger where clause, and an `Op.or` of their own (a text match, a
@@ -37,16 +51,33 @@ export function householdWhere(req: Request): WhereOptions {
  * append with `addAnd` (util/addAnd.ts); assigning the key would drop the rule
  * the same way.
  */
-export function sharedOrOwnedWhere(
-  req: Request,
-  ownerColumn: 'createdByUserId' | 'ownerUserId' | 'uploadedByUserId',
+export function visibleToViewer(
+  viewerUserId: number | undefined,
+  ownerColumn: OwnerColumn,
 ): WhereOptions {
-  if (isSuperadmin(req)) return {};
-  const { household, user } = currentAuth(req);
+  if (viewerUserId === undefined) return {};
   return {
-    householdId: household.id,
-    [Op.and]: [{ [Op.or]: [{ visibility: 'shared' }, { [ownerColumn]: user.id }] }],
+    [Op.and]: [{ [Op.or]: [{ visibility: 'shared' }, { [ownerColumn]: viewerUserId }] }],
   } as WhereOptions;
+}
+
+/**
+ * {@link visibleToViewer} for raw SQL over `transactions`, as a condition to
+ * AND in. `table` is the name or alias the query gives the table. The viewer id
+ * is written into the SQL, so the condition fits a query with named, positional
+ * or no replacements.
+ */
+export function visibleTransactionSql(
+  viewerUserId: number | undefined,
+  table = 'transactions',
+): string {
+  if (viewerUserId === undefined) return '1 = 1';
+  return `(${table}.visibility = 'shared' OR ${table}.created_by_user_id = ${Number(viewerUserId)})`;
+}
+
+/** {@link visibleToViewer} for the member making the request, in their household. */
+export function sharedOrOwnedWhere(req: Request, ownerColumn: OwnerColumn): WhereOptions {
+  return { ...householdWhere(req), ...visibleToViewer(viewerOf(req), ownerColumn) } as WhereOptions;
 }
 
 export function visibleTransactionWhere(req: Request): WhereOptions {

@@ -129,6 +129,8 @@ async function seedReviewedTransactions(params: {
     const row = await Transaction.create({
       householdId: hh,
       accountId: acct,
+      // No creator is set, so a private row would be nobody's to see.
+      visibility: 'shared',
       currency: 'CAD',
       date: `2026-04-${String((i % 28) + 1).padStart(2, '0')}`,
       merchantRaw: params.merchantClean,

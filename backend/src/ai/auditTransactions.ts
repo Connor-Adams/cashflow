@@ -99,6 +99,7 @@ function compactContext(context: TransactionSuggestionContext): Record<string, u
 export async function auditTransactionsForMislabels(
   txns: TxnModel[],
   categoryHints: string[],
+  viewerUserId?: number,
 ): Promise<{
   issues: TransactionAuditIssue[];
   inputSnapshot: Record<string, unknown>;
@@ -106,7 +107,7 @@ export async function auditTransactionsForMislabels(
   promptVersion: string;
 }> {
   const contexts = await Promise.all(
-    txns.map((txn) => buildTransactionSuggestionContext(txn, categoryHints)),
+    txns.map((txn) => buildTransactionSuggestionContext(txn, categoryHints, viewerUserId)),
   );
   const inputSnapshot = {
     categoryHints,

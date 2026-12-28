@@ -1,7 +1,7 @@
 import { Router, type Request } from 'express';
 import { Account } from '../models';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere } from '../auth/scope';
+import { viewerOf, visibleAccountWhere } from '../auth/scope';
 import { resolveHouseholdToday, type HasTimezone } from '../time/householdToday';
 import {
   buildForecast,
@@ -93,7 +93,9 @@ function serializeOccurrence(o: ForecastOccurrence): SerializedOccurrence {
 }
 
 /**
- * GET /api/forecast — projected cashflow over a date range.
+ * GET /api/forecast — projected cashflow over a date range, from the accounts
+ * and transactions the caller may see (like net worth). Planned events and
+ * subscriptions have no owner and are always the household's.
  *
  * Query parameters:
  *   - dateFrom (YYYY-MM-DD, default today)
@@ -156,7 +158,7 @@ router.get('/', async (req, res, next) => {
     // eligible. Do that check up front against the same eligibility rules.
     if (accountIdFilter !== null) {
       const scoped = await Account.findAll({
-        where: { ...householdWhere(req), id: accountIdFilter },
+        where: { ...visibleAccountWhere(req), id: accountIdFilter },
       });
       const eligible = scoped.filter((a) => {
         if (FORECAST_EXCLUDED_TYPES.has(a.accountType)) return false;
@@ -182,6 +184,7 @@ router.get('/', async (req, res, next) => {
       currency: currencyFilter,
       accountId: accountIdFilter,
       includeRecurring,
+      viewerUserId: viewerOf(req),
     });
     const forecastCurrency = assembled.currency;
     const allOccurrences = assembled.occurrences;
@@ -254,6 +257,7 @@ router.get('/safe-to-spend', async (req, res, next) => {
     const result = await computeSafeToSpend({
       userId: user.id,
       householdId: household.id,
+      viewerUserId: viewerOf(req),
       currency,
       asOfDate,
     });
@@ -264,6 +268,7 @@ router.get('/safe-to-spend', async (req, res, next) => {
     const surplus = await computeSurplus({
       userId: user.id,
       householdId: household.id,
+      viewerUserId: viewerOf(req),
       asOfDate,
       result,
     });

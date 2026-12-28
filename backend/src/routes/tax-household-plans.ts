@@ -15,6 +15,7 @@ import { HouseholdPlan, Scenario } from '../models';
 import { sequelize } from '../db';
 import { computeHouseholdPlan } from '../tax/scenarios/computeHouseholdPlan';
 import { assertPlanMembers } from '../tax/scenarios/planMembers';
+import { withVisibleInputs } from '../tax/services/visibleInputs';
 
 const router = Router();
 
@@ -103,9 +104,11 @@ router.get('/', async (req, res, next) => {
 // P8a's `/compare`.
 router.get(
   '/:id/compute',
-  withOwnedPlan(async (_req, res, plan) => {
-    const result = await computeHouseholdPlan(plan.id);
-    res.json(result);
+  withOwnedPlan(async (req, res, plan) => {
+    const { corp, personal, ...result } = await computeHouseholdPlan(plan.id);
+    const readable = (list: typeof corp) =>
+      Promise.all(list.map(async (r) => ({ ...r, computed: await withVisibleInputs(req, r.computed) })));
+    res.json({ ...result, corp: await readable(corp), personal: await readable(personal) });
   }),
 );
 
