@@ -27,6 +27,7 @@ import {
   normalizeCounterpartyName,
 } from '../ai/counterpartyPromotions';
 import { aiSuggestLimiter } from './aiRateLimit';
+import { apiReadLimiter } from './apiRateLimit';
 import { getOpenAiConfig } from '../config/openai';
 import { COUNTERPARTY_ROLES, isCounterpartyRole } from '../contacts/counterpartyRole';
 import { markInterestAllocationPending } from '../contacts/interestAllocationCoordinator';
@@ -1230,7 +1231,7 @@ router.get('/category-hints', async (_req, res, next) => {
  *
  * AC coverage: #1–#9, #12, #13.
  */
-router.get('/export', async (req, res, next) => {
+router.get('/export', apiReadLimiter, async (req, res, next) => {
   try {
     const where = await buildTransactionFilterWhere(req, req.query as Record<string, unknown>);
 
