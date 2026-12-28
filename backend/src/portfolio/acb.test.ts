@@ -773,36 +773,66 @@ test('spin_off with out-of-range pct (0 or >1) emits a warning and is ignored', 
   APPROX(over.finalState.totalCost, 1000);
 });
 
-test('merger disposes the source position, cash component is proceeds', () => {
-  // BUY 10 @ $1000 → totalCost $1000, ACB $100.
-  // merger cashComponent $5/share → cashProceeds = 5*10 = $50.
-  // realized event: proceeds $50, costRemoved $1000, gain -$950. Position zeroed.
+// Merger = rollover (ITA 85.1(1), 87(4)): the shares received take over the old cost
+// base, so no gain or loss arises on them. CRA Folios S4-F5-C1 ¶1.9, S4-F7-C1.
+test('share-for-share merger closes the source with no realized gain or loss', () => {
+  // The reported case: 100 shares costing $5,000. This used to book a $5,000 loss
+  // while the new security also received the $5,000 basis.
+  const r = computeAcb([
+    act('2026-01-15', 'buy', 100, 5000),
+    merger('2026-06-15', 50, null),
+  ]);
+  assert.deepEqual(r.realizedEvents, []);
+  APPROX(r.realizedTotal, 0);
+  APPROX(r.finalState.quantity, 0);
+  APPROX(r.finalState.totalCost, 0);
+  assert.equal(r.finalState.asOf, '2026-06-15');
+});
+
+test('merger cash comes out of the cost base first, so it realizes no loss', () => {
+  // BUY 10 @ $1000. Cash $5/share → $50 of proceeds against $50 of cost. The other
+  // $950 moves to the new security (written by the activities route).
   const r = computeAcb([
     act('2024-01-15', 'buy', 10, 1000),
     merger('2024-06-15', 10, 5),
   ]);
   assert.equal(r.realizedEvents.length, 1);
-  APPROX(r.realizedEvents[0].proceeds, 50);
-  APPROX(r.realizedEvents[0].costRemoved, 1000);
-  APPROX(r.realizedEvents[0].realizedGain, -950);
-  APPROX(r.realizedTotal, -950);
+  const [ev] = r.realizedEvents;
+  APPROX(ev.proceeds, 50);
+  APPROX(ev.costRemoved, 50);
+  APPROX(ev.realizedGain, 0);
+  APPROX(ev.qtySold * ev.acbPerUnitAtSale, ev.costRemoved, 'the event row stays coherent');
+  APPROX(r.realizedTotal, 0);
   APPROX(r.finalState.quantity, 0);
   APPROX(r.finalState.totalCost, 0);
 });
 
-test('merger with no cash component disposes at zero proceeds (full loss of basis carried)', () => {
-  // BUY 10 @ $1000 → totalCost $1000. merger no cash → proceeds $0,
-  // realized -$1000 (the basis transfers to the recipient via the route;
-  // the source stream records a zero-proceeds disposition).
+test('merger cash above the cost base is a gain, and only the excess', () => {
+  // BUY 10 @ $1000. Cash $120/share → $1,200 of proceeds, all $1,000 of cost used.
   const r = computeAcb([
     act('2024-01-15', 'buy', 10, 1000),
-    merger('2024-06-15', 10, null),
+    merger('2024-06-15', 10, 120),
   ]);
   assert.equal(r.realizedEvents.length, 1);
-  APPROX(r.realizedEvents[0].proceeds, 0);
-  APPROX(r.realizedEvents[0].realizedGain, -1000);
+  APPROX(r.realizedEvents[0].proceeds, 1200);
+  APPROX(r.realizedEvents[0].costRemoved, 1000);
+  APPROX(r.realizedTotal, 200);
   APPROX(r.finalState.quantity, 0);
-  APPROX(r.finalState.totalCost, 0);
+});
+
+test('a merger and the later sale of the new shares deduct the cost base once', () => {
+  // The two streams the activities route writes: the source ends at the merger, the
+  // recipient starts with the carried basis (1,000 − 50 cash = 950).
+  const source = computeAcb([
+    act('2024-01-15', 'buy', 10, 1000),
+    merger('2024-06-15', 8, 5),
+  ]);
+  const recipient = computeAcb([
+    act('2024-06-15', 'transfer_in', 8, 950),
+    act('2025-02-01', 'sell', 8, 1100),
+  ]);
+  // 1,000 paid; 50 + 1,100 received.
+  APPROX(source.realizedTotal + recipient.realizedTotal, 150);
 });
 
 test('merger on a zero (closed) position emits a warning and is ignored', () => {

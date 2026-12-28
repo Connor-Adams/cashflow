@@ -27,9 +27,13 @@
  *  - `spin_off` reduces the parent's total cost by `costBasisAllocationPct`
  *    (quantity unchanged, no disposition); the recipient security's
  *    allocated basis is injected onto its own stream by the caller.
- *  - `merger` disposes the source position entirely — `cashComponent` per
- *    share is proceeds against the cost base (a realized event) and the
- *    residual basis transfers to the acquirer via the caller.
+ *  - `merger` closes the source position as a rollover (ITA s.85.1(1),
+ *    s.87(4)): the shares received take over the old cost base, injected onto
+ *    the recipient's own stream by the caller, so they realize nothing.
+ *    `cashComponent` per share is a partial disposition whose cost is taken
+ *    from the cost base first, as in s.86(1): only cash above the whole cost
+ *    base is a gain, and a merger never realizes a loss. See the branch for
+ *    what this does not cover.
  *  - `acb_adjustment` is a synthetic cost-base adjustment: amount is added
  *    to totalCost with no quantity change. Used by the tax builders to add
  *    a denied superficial loss back to the substituted shares' ACB
@@ -71,9 +75,9 @@ export type AcbActivity = {
   costBasisAllocationPct?: number | null;
   /**
    * Cash received per share in a `merger`, in addition to the new
-   * security. Treated as disposition proceeds against the source
-   * position's cost base. Optional — absent means the basis transfers in
-   * full to the recipient and the source is disposed at zero proceeds.
+   * security. Reduces the cost base that moves to the recipient; any cash
+   * above the whole cost base is a realized gain. Optional — absent means
+   * the full basis moves to the recipient and nothing is realized.
    */
   cashComponent?: number | null;
   /**
@@ -96,7 +100,10 @@ export type AcbLotState = {
   acbPerUnit: number;
 };
 
-/** Recorded for every SELL that resolves against a non-zero position. */
+/**
+ * Recorded for every SELL that resolves against a non-zero position, for return of
+ * capital above the cost base, and for the cash part of a merger.
+ */
 export type AcbRealizedEvent = {
   activityId: number;
   tradeDate: string;
@@ -467,12 +474,21 @@ export function computeAcb(activities: AcbActivity[]): AcbResult {
       };
       timeline.push(state);
     } else if (type === 'merger') {
-      // Merger / acquisition (source side): the source holding is disposed
-      // entirely. Any cash received (`cashComponent` per share) is treated
-      // as proceeds against the full cost base, producing a realized event;
-      // the residual cost base transfers to the acquiring security via a
-      // basis-injection activity written onto its stream by the caller.
-      // After a merger the source position is closed.
+      // Merger / acquisition (source side): a rollover. The shareholder is
+      // deemed to dispose of the old shares at their cost base and to acquire
+      // the new ones at that same cost (s.85.1(1), CRA Folio S4-F5-C1 ¶1.9;
+      // s.87(4) for an amalgamation, Folio S4-F7-C1), so the share part has no
+      // realized event. The caller writes the carried basis onto the acquiring
+      // security's stream, as cost base minus cash, floored at zero; the cost
+      // removed here is the other half of that same split.
+      //
+      // Cash uses up the cost base before it is a gain, as s.86(1) does by
+      // reducing the cost of the new shares by the non-share consideration.
+      // Two cases need facts this activity does not carry: an offer that names
+      // the fraction of each share exchanged for cash, whose gain or loss is
+      // measured on that fraction (S4-F5-C1 ¶1.7), and an exchange that does
+      // not qualify for a rollover, which is a sale at fair market value.
+      // https://www.canada.ca/en/revenue-agency/services/tax/technical-information/income-tax/income-tax-folios-index/series-4-businesses/series-4-businesses-folio-5-tax-deferred-rollovers/income-tax-folio-s4-f5-c1-share-share-exchange.html
       if (state.quantity <= EPS) {
         warnings.push(
           `MERGER activity ${activity.id} on ${activity.tradeDate} applied to zero position; ignored`
@@ -481,19 +497,23 @@ export function computeAcb(activities: AcbActivity[]): AcbResult {
       }
       const perShareCash = Math.abs(activity.cashComponent ?? 0);
       const cashProceeds = perShareCash * state.quantity;
-      const costRemoved = state.totalCost;
-      const realizedGain = cashProceeds - costRemoved;
-      realizedEvents.push({
-        activityId: activity.id,
-        tradeDate: activity.tradeDate,
-        qtySold: state.quantity,
-        proceeds: cashProceeds,
-        acbPerUnitAtSale: state.acbPerUnit,
-        costRemoved,
-        realizedGain,
-        currency: activity.currency || currency,
-      });
-      realizedTotal += realizedGain;
+      if (cashProceeds > EPS) {
+        const costRemoved = Math.min(cashProceeds, state.totalCost);
+        const realizedGain = cashProceeds - costRemoved;
+        realizedEvents.push({
+          activityId: activity.id,
+          tradeDate: activity.tradeDate,
+          qtySold: state.quantity,
+          proceeds: cashProceeds,
+          // Per old share, the cost the cash used up — not the full per-unit
+          // ACB, most of which moved to the new security.
+          acbPerUnitAtSale: costRemoved / state.quantity,
+          costRemoved,
+          realizedGain,
+          currency: activity.currency || currency,
+        });
+        realizedTotal += realizedGain;
+      }
       state = {
         asOf: activity.tradeDate,
         quantity: 0,

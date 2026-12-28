@@ -94,7 +94,9 @@ test('the version covers every logic change shipped to the engine', () => {
   //     deductible %, slip withholding, pension dedup).
   // 5 — self-employed CPP split per Schedule 8: enhanced share deducted on
   //     L22200, only base employee half credited on L31000, payable on L42100.
-  assert.ok(ENGINE_VERSION >= 5, `ENGINE_VERSION is ${ENGINE_VERSION}; expected >= 5`);
+  // 7 — corporate loss years, corporate salary deduction, CPP shared between
+  //     employment and self-employment income.
+  assert.ok(ENGINE_VERSION >= 7, `ENGINE_VERSION is ${ENGINE_VERSION}; expected >= 7`);
 });
 
 test('the key is deterministic', () => {
