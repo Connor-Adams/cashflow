@@ -1041,6 +1041,16 @@ export async function resolvePdfAccountFromHeader(
   });
   let accountCreated = false;
 
+  // The institution moved the account to a new number and the statement names
+  // the old one: the account is still keyed on that. Re-key it, since later
+  // statements print only the new number.
+  if (!account && !wsWsid && header.previousAccountSuffix) {
+    account = await Account.findOne({
+      where: { householdId, shortCode: header.previousAccountSuffix },
+    });
+    if (account) await account.update({ shortCode: matchKey });
+  }
+
   // Fallback: if shortCode not found, try to find by name + accountType
   // (accounts from CSV may have different shortCode but same name/type). Scope
   // the match by corp-vs-personal: a corp statement (corp accountHolder, e.g.
