@@ -211,44 +211,10 @@ export function LargePurchasesPage() {
           items={TAB_ITEMS}
         />
 
-        {tab === 'inbox' && (
-          <div role="tabpanel">
-            <PurchaseTable
-              rows={rows}
-              loading={loading}
-              err={err}
-              onReview={openReview}
-            />
-          </div>
-        )}
-
-        {tab === 'reviewed' && (
-          <div role="tabpanel">
-            <PurchaseTable
-              rows={rows}
-              loading={loading}
-              err={err}
-              onReview={openReview}
-            />
-          </div>
-        )}
-
-        {tab === 'dismissed' && (
-          <div role="tabpanel">
-            <PurchaseTable
-              rows={rows}
-              loading={loading}
-              err={err}
-              onReview={openReview}
-            />
-          </div>
-        )}
-
-        {!loading && !err && total > rows.length && (
-          <p className="mt-3 text-sm text-muted-foreground">
-            Showing the {rows.length} largest of {total}.
-          </p>
-        )}
+        <div role="tabpanel">
+          <PurchaseTable rows={rows} loading={loading} err={err} onReview={openReview} />
+          {!loading && !err && <CapNotice shown={rows.length} total={total} />}
+        </div>
       </Card>
 
       {reviewing && form && (
@@ -262,6 +228,16 @@ export function LargePurchasesPage() {
         />
       )}
     </>
+  )
+}
+
+/** Says so when the server's row cap cut the list short. */
+function CapNotice({ shown, total }: { shown: number; total: number }) {
+  if (total <= shown) return null
+  return (
+    <p className="mt-3 text-sm text-muted-foreground">
+      Showing the {shown} largest of {total}.
+    </p>
   )
 }
 

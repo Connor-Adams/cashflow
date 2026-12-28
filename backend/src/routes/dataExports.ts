@@ -18,7 +18,7 @@
  * Express 4 does not catch a rejected async handler: an uncaught database error
  * here ends the whole process. Every handler hands its errors to `next`.
  */
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { Op } from 'sequelize';
 import { DataExport } from '../models/DataExport';
 import { requireAuth, currentAuth } from '../auth/middleware';
@@ -45,7 +45,7 @@ type ExportRow = {
   downloadUrl: string | null;
 };
 
-function serializeExport(row: DataExport, req: import('express').Request): ExportRow {
+function serializeExport(row: DataExport, req: Request): ExportRow {
   const auth = currentAuth(req);
   let downloadUrl: string | null = null;
 
@@ -101,6 +101,18 @@ async function failInterruptedExports(userId: number): Promise<void> {
 function parseExportId(raw: string): number | null {
   const id = /^\d+$/.test(raw) ? Number(raw) : 0;
   return id > 0 && Number.isSafeInteger(id) ? id : null;
+}
+
+/** The caller's export named by `:id`, or null after answering 400/404. */
+async function findOwnExport(req: Request, res: Response): Promise<DataExport | null> {
+  const id = parseExportId(req.params.id);
+  if (id === null) {
+    res.status(400).json({ error: 'Invalid export id' });
+    return null;
+  }
+  const row = await DataExport.findOne({ where: { id, userId: currentAuth(req).user.id } });
+  if (!row) res.status(404).json({ error: 'Not found' });
+  return row;
 }
 
 // ---------------------------------------------------------------------------
@@ -182,21 +194,8 @@ router.post('/export', async (req, res, next) => {
 
 router.get('/export/:id', async (req, res, next) => {
   try {
-    const auth = currentAuth(req);
-    const id = parseExportId(req.params.id);
-    if (id === null) {
-      res.status(400).json({ error: 'Invalid export id' });
-      return;
-    }
-
-    const row = await DataExport.findOne({
-      where: { id, userId: auth.user.id },
-    });
-
-    if (!row) {
-      res.status(404).json({ error: 'Not found' });
-      return;
-    }
+    const row = await findOwnExport(req, res);
+    if (!row) return;
 
     res.json(serializeExport(row, req));
   } catch (e) {
@@ -210,25 +209,12 @@ router.get('/export/:id', async (req, res, next) => {
 
 router.get('/export/:id/download', async (req, res, next) => {
   try {
-    const auth = currentAuth(req);
-    const id = parseExportId(req.params.id);
-    if (id === null) {
-      res.status(400).json({ error: 'Invalid export id' });
-      return;
-    }
-
-    const row = await DataExport.findOne({
-      where: { id, userId: auth.user.id },
-    });
-
-    if (!row) {
-      res.status(404).json({ error: 'Not found' });
-      return;
-    }
+    const row = await findOwnExport(req, res);
+    if (!row) return;
 
     // Verify signature (AC #6)
     const { exp, sig } = req.query as Record<string, string | undefined>;
-    const verifyResult = verifySignedParams(id, auth.user.id, exp, sig);
+    const verifyResult = verifySignedParams(row.id, currentAuth(req).user.id, exp, sig);
 
     if (!verifyResult.ok) {
       if (verifyResult.reason === 'expired') {
