@@ -11,6 +11,7 @@ import { Op, type WhereOptions } from 'sequelize';
  * it with the clause it was copied from.
  */
 export function addAnd(where: object, ...conditions: WhereOptions[]): void {
+  if (conditions.length === 0) return;
   const target = where as Record<symbol, unknown>;
   const existing = target[Op.and];
   const kept = existing === undefined ? [] : Array.isArray(existing) ? existing : [existing];

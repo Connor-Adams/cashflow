@@ -29,3 +29,9 @@ test('does not touch the clause a spread copy came from', () => {
   addAnd({ ...scope }, { b: 2 });
   assert.deepEqual(andOf(scope), [{ a: 1 }]);
 });
+
+test('adding nothing leaves the clause as it was', () => {
+  const where = { householdId: 1 };
+  addAnd(where);
+  assert.equal(Object.getOwnPropertySymbols(where).length, 0);
+});
