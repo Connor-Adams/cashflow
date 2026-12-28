@@ -20,14 +20,13 @@ import { readZipEntry } from '../../test/integration/_setup/readZipEntry';
 import {
   seedMemberAccount,
   seedMemberTxn,
-  seedTwoMemberHousehold,
-  type TwoMemberHousehold,
+  seedTwoMembers,
 } from '../../test/helpers/twoMemberHousehold';
 
 const SECRET = 'BOBSECRET';
 const { sequelize } = models;
 
-let hh: TwoMemberHousehold;
+let hh: Awaited<ReturnType<typeof seedTwoMembers>>;
 let alicesZip = '';
 let bobsZip = '';
 /** Ids Alice's archive must contain, by file. */
@@ -55,7 +54,7 @@ async function seedMemberData(
   tag: string,
 ): Promise<Record<string, number>> {
   const { householdId } = hh;
-  const accountId = await seedMemberAccount({ householdId, ownerUserId: userId, visibility, name: tag });
+  const accountId = (await seedMemberAccount(householdId, userId, { visibility, name: tag })).id;
   const transactionId = await seedMemberTxn({
     householdId,
     accountId,
@@ -137,7 +136,7 @@ before(async () => {
   // Left for the OS to clear: a few KB of ZIP in the system temp directory.
   process.env.EXPORTS_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'cashflow-export-test-'));
   await sequelize.sync({ force: true });
-  hh = await seedTwoMemberHousehold();
+  hh = await seedTwoMembers();
   const { householdId, alice, bob } = hh;
 
   const own = await seedMemberData(alice.userId, 'private', 'alice-own');

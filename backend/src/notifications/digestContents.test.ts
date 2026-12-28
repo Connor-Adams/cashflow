@@ -18,25 +18,19 @@ import { resetTestDb } from '../../test/helpers/resetTestDb';
 import {
   seedMemberAccount,
   seedMemberTxn,
-  seedTwoMemberHousehold,
-  type TwoMemberHousehold,
+  seedTwoMembers,
 } from '../../test/helpers/twoMemberHousehold';
 
 /** A Monday; the reporting week is Mon 2026-05-11 to Sun 2026-05-17. */
 const AS_OF = new Date('2026-05-18T09:00:00Z');
 
-let hh: TwoMemberHousehold;
+let hh: Awaited<ReturnType<typeof seedTwoMembers>>;
 let accountId = 0;
 
 beforeEach(async () => {
   await resetTestDb(sequelize);
-  hh = await seedTwoMemberHousehold();
-  accountId = await seedMemberAccount({
-    householdId: hh.householdId,
-    ownerUserId: hh.bob.userId,
-    visibility: 'private',
-    name: 'Bob card',
-  });
+  hh = await seedTwoMembers();
+  accountId = (await seedMemberAccount(hh.householdId, hh.bob.userId, { visibility: 'private', name: 'Bob card' })).id;
 });
 
 const spend = (args: {

@@ -15,8 +15,7 @@ import { resetTestDb } from '../../test/helpers/resetTestDb';
 import {
   seedMemberAccount,
   seedMemberTxn,
-  seedTwoMemberHousehold,
-  type TwoMemberHousehold,
+  seedTwoMembers,
 } from '../../test/helpers/twoMemberHousehold';
 
 const NOW = new Date('2026-05-15T12:00:00Z');
@@ -34,18 +33,13 @@ const SERIES: Array<[date: string, amount: number]> = [
   ['2026-05-03', -400],
 ];
 
-let hh: TwoMemberHousehold;
+let hh: Awaited<ReturnType<typeof seedTwoMembers>>;
 let accountId = 0;
 
 beforeEach(async () => {
   await resetTestDb(sequelize);
-  hh = await seedTwoMemberHousehold();
-  accountId = await seedMemberAccount({
-    householdId: hh.householdId,
-    ownerUserId: hh.bob.userId,
-    visibility: 'private',
-    name: 'Bob card',
-  });
+  hh = await seedTwoMembers();
+  accountId = (await seedMemberAccount(hh.householdId, hh.bob.userId, { visibility: 'private', name: 'Bob card' })).id;
 });
 
 const bobTxn = (

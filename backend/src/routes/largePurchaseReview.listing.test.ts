@@ -5,8 +5,6 @@
  */
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import request from 'supertest';
-import type { Express } from 'express';
 import { sequelize, TransactionLargePurchaseReview } from '../models';
 import {
   seedMemberAccount,
@@ -15,7 +13,6 @@ import {
   type TwoMemberHousehold,
 } from '../../test/helpers/twoMemberHousehold';
 
-let app: Express;
 let hh: TwoMemberHousehold;
 let card = 0;
 
@@ -32,9 +29,7 @@ const purchase = (merchant: string, amount: number, overrides: Record<string, un
   });
 
 async function list(path: string): Promise<{ data: Array<{ merchant: string }>; count: number; total: number }> {
-  const res = await request(app)
-    .get(`/api/large-purchases/${path}`)
-    .set('Cookie', `cashflow_session=${hh.alice.token}`);
+  const res = await hh.alice.agent.get(`/api/large-purchases/${path}`);
   assert.equal(res.status, 200, JSON.stringify(res.body));
   return res.body;
 }
@@ -44,20 +39,10 @@ const merchants = (body: { data: Array<{ merchant: string }> }) => body.data.map
 before(async () => {
   process.env.NODE_ENV = 'test';
   await sequelize.sync({ force: true });
-  hh = await seedTwoMemberHousehold();
-  card = await seedMemberAccount({
-    householdId: hh.householdId,
-    ownerUserId: hh.alice.userId,
-    visibility: 'private',
-    name: 'Alice card',
-  });
-  const brokerage = await seedMemberAccount({
-    householdId: hh.householdId,
-    ownerUserId: hh.alice.userId,
-    visibility: 'private',
-    name: 'Alice TFSA',
-    accountType: 'investment',
-  });
+  const app = (await import('../app')).default;
+  hh = await seedTwoMemberHousehold(app);
+  card = (await seedMemberAccount(hh.householdId, hh.alice.userId, { visibility: 'private', name: 'Alice card' })).id;
+  const brokerage = (await seedMemberAccount(hh.householdId, hh.alice.userId, { visibility: 'private', name: 'Alice TFSA', accountType: 'investment' })).id;
 
   // More already-handled purchases than the default page of 100, all larger
   // than everything still waiting for review.
@@ -88,7 +73,6 @@ before(async () => {
     merchant: 'Secret Jeweller',
   });
 
-  app = (await import('../app')).default;
 });
 
 test('the inbox still shows new purchases when 100 bigger ones are already reviewed', async () => {
@@ -120,8 +104,6 @@ test('/all lists purchases only, never transfers, card payments or investment bu
 });
 
 test('/all rejects an unknown status', async () => {
-  const res = await request(app)
-    .get('/api/large-purchases/all?status=approved')
-    .set('Cookie', `cashflow_session=${hh.alice.token}`);
+  const res = await hh.alice.agent.get('/api/large-purchases/all?status=approved');
   assert.equal(res.status, 400);
 });

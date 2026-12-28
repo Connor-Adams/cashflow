@@ -19,11 +19,12 @@
  *                       once it lands; until then this returns just business
  *                       rows, gracefully)
  *
- * Cross-household isolation is enforced upstream by the router by passing the
- * household scope via `householdId` — this module is pure aggregation.
+ * Isolation is enforced upstream: the router passes `visibleTransactionWhere(req)`
+ * as `householdScope`, and every filter here is ANDed onto it.
  */
 import { Op, type WhereOptions } from 'sequelize';
 import { Receipt, TaxCategory, Transaction } from '../models';
+import { addAnd } from '../util/addAnd';
 import { NON_SPEND_TXN_TYPES } from './classifyTransactionFlow';
 
 export type ReceiptCompletenessFilter = 'all' | 'business' | 'tax-relevant';
@@ -117,10 +118,9 @@ async function buildSpendWhere(
     if (labels.length === 0) {
       baseWhere.finalBusiness = true;
     } else {
-      baseWhere[Op.or] = [
-        { finalBusiness: true },
-        { finalCategory: { [Op.in]: labels } },
-      ];
+      addAnd(baseWhere, {
+        [Op.or]: [{ finalBusiness: true }, { finalCategory: { [Op.in]: labels } }],
+      });
     }
   }
   return baseWhere as WhereOptions;

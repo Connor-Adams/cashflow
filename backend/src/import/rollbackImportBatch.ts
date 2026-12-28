@@ -136,8 +136,8 @@ export interface PreviewRollbackArgs {
   batchLabel: string;
   /** Household scope `{ householdId: <n> }` or `{}` for superadmin. */
   householdScope: WhereOptions;
-  /** Per-transaction visibility scope `{ householdId, [Op.or]: [...] }` for
-   *  regular users; `{}` for superadmin. */
+  /** Per-transaction visibility scope: `visibleTransactionWhere(req)`, which is
+   *  `{}` for superadmin. */
   transactionScope: WhereOptions;
 }
 

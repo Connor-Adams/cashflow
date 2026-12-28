@@ -8,7 +8,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import request from 'supertest';
 import type { Express } from 'express';
 import { sequelize, DataExport, Household, HouseholdMember } from '../models';
 import { runUserDataExport } from '../jobs/definitions/userDataExport';
@@ -27,13 +26,13 @@ before(async () => {
 
 beforeEach(async () => {
   await resetTestDb(sequelize);
-  hh = await seedTwoMemberHousehold();
+  hh = await seedTwoMemberHousehold(app);
 });
 
 afterEach(() => mock.restoreAll());
 
 const send = (method: 'get' | 'post', url: string) =>
-  request(app)[method](`/api/me${url}`).set('Cookie', `cashflow_session=${hh.alice.token}`);
+  hh.alice.agent[method](`/api/me${url}`);
 
 async function seedExport(status: 'queued' | 'running', minutesAgo: number): Promise<number> {
   const row = await DataExport.create({ userId: hh.alice.userId, status } as never);
