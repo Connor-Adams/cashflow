@@ -9,6 +9,7 @@ import { ScenarioTree } from './scenarios/ScenarioTree';
 import { CorpOverrideEditor, type OtherCorpOption } from './scenarios/CorpOverrideEditor';
 import { ComparisonView } from './scenarios/ComparisonView';
 import { YearStripNav } from './scenarios/YearStripNav';
+import { pickDefaultScenarioId, describeProvenance } from './scenarios/provenance';
 import { useStarterScenario } from './scenarios/useStarterScenario';
 import { AssumptionsEditor } from './scenarios/AssumptionsEditor';
 import type { Scenario } from '../../hooks/useScenarios';
@@ -272,16 +273,13 @@ function CorpT2ScenarioWorkspace({
     create: createStarter,
   });
 
-  // Auto-select the most-recently-created leaf so the detail pane has content
-  // as soon as the bootstrap POST resolves (or the user logs in to an existing
-  // tree). Picks the latest fork if any, otherwise falls back to the baseline.
+  // Select the year's actuals so the detail pane has content as soon as the
+  // bootstrap POST resolves. The latest scenario may be a projection holding no
+  // transactions from the year on screen — see `pickDefaultScenarioId`.
   useEffect(() => {
     if (activeId !== null || loading) return;
-    if (scenarios.length === 0) return;
-    const latestFork = [...scenarios]
-      .reverse()
-      .find((s) => s.kind !== 'baseline');
-    setActiveId((latestFork ?? scenarios[0]).id);
+    const id = pickDefaultScenarioId(scenarios);
+    if (id !== null) setActiveId(id);
   }, [activeId, loading, scenarios]);
 
   // Prune deleted scenarios from the compare set so the comparison view never
@@ -479,19 +477,18 @@ function ActiveCorpScenarioPanel({
   // which collapses Decimal instances to their string form (see
   // computeCorpScenario).
   const lines = (computed.lines ?? []) as CorpTaxLineDto[];
-  const isProjection = scenario.kind === 'projection_root';
+  const provenance = describeProvenance(scenario);
   return (
     <div>
       <header className="mb-3 flex items-baseline gap-3">
         <h3 className="m-0">{scenario.name}</h3>
-        <span className="muted">
-          {scenario.kind === 'baseline' ? 'baseline (actuals)' : scenario.kind}
-        </span>
+        <span className="muted">{provenance.label}</span>
+        {provenance.caveat && <span className="muted">{provenance.caveat}</span>}
         <Button variant="secondary" size="sm" onClick={onAddToCompare} className="ml-auto">
           {inCompare ? '✓ In compare' : '+ Add to compare'}
         </Button>
       </header>
-      {isProjection && (
+      {provenance.isProjection && (
         <div className="mb-3">
           <AssumptionsEditor
             assumptions={scenario.assumptions as { inflation?: number; investmentReturn?: number }}
