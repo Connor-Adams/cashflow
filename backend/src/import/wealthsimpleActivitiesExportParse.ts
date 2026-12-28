@@ -25,6 +25,9 @@ import type { NormalizedInvestmentActivity } from './statementTypes';
  * fingerprint match is impossible.
  */
 
+/** `usedProfileId` of a preview parsed from this format. */
+export const WS_ACTIVITIES_EXPORT_PROFILE = 'wealthsimple_activities_export';
+
 export type WsActivitiesExportRow = {
   transaction_date: string;
   settlement_date: string;

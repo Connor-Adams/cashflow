@@ -12,7 +12,7 @@ import {
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { upsertAccountCardIdentifier } from '../models/AccountCardIdentifier';
 import { hashContent, rowFingerprint, stableFingerprint } from './fingerprint';
-import { openImportRun } from './importRun';
+import { findPriorImports, importedElsewhereWarnings, openImportRun } from './importRun';
 import { planCashRows } from './planCashRows';
 import { loadAllRules } from './applyRules';
 import { resolveProfileIdForImport } from './inferProfile';
@@ -30,6 +30,7 @@ import {
   commitStatementImport,
   findOrCreateSecurity,
 } from './commitStatementImport';
+import { isActivitiesExportHeaders } from './wealthsimpleActivitiesExportParse';
 import { parseWsHoldingsCsv } from './wealthsimpleHoldingsParse';
 import { wsRecordsHaveSecurityActivity } from './wealthsimpleInvestParse';
 import { assertUnderRoot } from './pathUtils';
@@ -147,6 +148,52 @@ export type ImportCsvFileOpts = {
 };
 
 /**
+ * Import a file that only `parseStatementFile` can read (a PDF, a Wealthsimple
+ * activities export) through the statement commit path.
+ *
+ * TODO(import-pdf-audit-gap): commitStatementImport is called without a
+ * try/catch, so if it throws (a DB error, a constraint violation) no
+ * ImportHistory record is written. Only parser errors leave a 'failed' one.
+ * Fix: catch, write a 'failed' ImportHistory, rethrow.
+ */
+async function importThroughStatementParser(
+  opts: ImportCsvFileOpts,
+  file: {
+    fileName: string;
+    contentHash: string;
+    accountId: number;
+    failure: { batchLabel: string; reason: string };
+  },
+): Promise<Record<string, unknown>> {
+  const { fileName, contentHash, accountId, failure } = file;
+  const parsed = await parseStatementFile({
+    buffer: opts.buffer,
+    fileName,
+    accountId,
+    batchLabel: opts.batchLabel,
+    householdId: opts.householdId,
+  });
+  if ('error' in parsed) {
+    // Write an audit record so import history reflects the failure (mirrors CSV parse-failure path).
+    await ImportHistory.create({
+      fileName,
+      filePathSafe: fileName,
+      contentHash,
+      batchLabel: failure.batchLabel,
+      status: 'failed',
+      rowCount: 0,
+      errorMessage: parsed.error,
+      startedAt: new Date(),
+      finishedAt: new Date(),
+      householdId: opts.householdId ?? null,
+      createdByUserId: opts.userId ?? null,
+    });
+    return { file: fileName, skipped: true, reason: failure.reason, message: parsed.error };
+  }
+  return commitStatementImport(parsed, opts.userId ?? null, opts.householdId ?? null);
+}
+
+/**
  * Import one CSV from memory. Either pass `accountId` (web upload) or rely on
  * `CardName_YYYY_MM.csv` filename (folder scan).
  */
@@ -155,12 +202,13 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   const buf = opts.buffer;
   const contentHash = hashContent(buf);
 
-  const prior = await ImportHistory.findOne({
-    where: {
-      contentHash,
-      status: 'success',
-      ...(opts.householdId != null ? { householdId: opts.householdId } : {}),
-    },
+  const chosenAccountId =
+    opts.accountId != null && opts.accountId !== '' ? Number(opts.accountId) : NaN;
+  const { here: prior, elsewhere } = await findPriorImports({
+    contentHash,
+    householdId: opts.householdId,
+    accountId: Number.isNaN(chosenAccountId) ? null : chosenAccountId,
+    statuses: ['success'],
   });
   const priorRows = prior?.rowCount;
   // TODO(import-all-dups-rerun): re-importing a file whose first run dedup'd
@@ -186,49 +234,15 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   // delegation lives here rather than in the route handler or a separate entry point.
   const ext = path.extname(name).toLowerCase();
   if (ext === '.pdf') {
-    const accountIdNum =
-      opts.accountId != null && opts.accountId !== '' ? Number(opts.accountId) : NaN;
-    if (Number.isNaN(accountIdNum)) {
+    if (Number.isNaN(chosenAccountId)) {
       return { file: name, skipped: true, reason: 'invalid_account', error: 'Invalid accountId for PDF' };
     }
-    const parsed = await parseStatementFile({
-      buffer: opts.buffer,
+    return importThroughStatementParser(opts, {
       fileName: name,
-      accountId: accountIdNum,
-      batchLabel: opts.batchLabel,
-      householdId: opts.householdId,
+      contentHash,
+      accountId: chosenAccountId,
+      failure: { batchLabel: 'pdf-parse-error', reason: 'pdf_parse_error' },
     });
-    if ('error' in parsed) {
-      // Write an audit record so import history reflects the failure (mirrors CSV parse-failure path).
-      await ImportHistory.create({
-        fileName: name,
-        filePathSafe: name,
-        contentHash,
-        batchLabel: 'pdf-parse-error',
-        status: 'failed',
-        rowCount: 0,
-        errorMessage: parsed.error,
-        startedAt: new Date(),
-        finishedAt: new Date(),
-        householdId: opts.householdId ?? null,
-        createdByUserId: opts.userId ?? null,
-      });
-      return {
-        file: name,
-        skipped: true,
-        reason: 'pdf_parse_error',
-        message: parsed.error,
-      };
-    }
-    // TODO(import-pdf-audit-gap): commitStatementImport is called without a
-    // try/catch — if it throws (e.g., DB error, constraint violation, transient
-    // failure), the function unwinds and NO ImportHistory record is written.
-    // The CSV path writes a 'failed' ImportHistory for parser errors; the PDF
-    // path only writes one for parser errors (above) but not commit-time
-    // failures. Fix: wrap in try/catch and write a 'failed' ImportHistory with
-    // batchLabel='pdf-commit-error' on throw, mirroring the parse-error path.
-    const result = await commitStatementImport(parsed, opts.userId ?? null, opts.householdId ?? null);
-    return result;
   }
 
   const rules = await loadAllRules(opts.householdId);
@@ -377,6 +391,17 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
     }
   }
 
+  if (isActivitiesExportHeaders(headers)) {
+    // None of the CSV profiles below fit this format, which holds trades and
+    // dividends for several accounts rather than one account's cash rows.
+    return importThroughStatementParser(opts, {
+      fileName: name,
+      contentHash,
+      accountId: account.id,
+      failure: { batchLabel: 'parse-error', reason: 'parse_error' },
+    });
+  }
+
   const defaultCurrency =
     account.defaultCurrency || env.defaultCurrency || 'CAD';
 
@@ -409,8 +434,8 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
     const v = mapped.value;
     return [{ ...v, sourceRowFingerprint: rowFingerprint({ accountId: account.id, ...v }) }];
   });
-  /** What the cash-row plan wants the user to know; see planCashRows. */
-  const planWarnings: string[] = [];
+  /** What this run wants the user to check. */
+  const planWarnings: string[] = importedElsewhereWarnings(elsewhere);
   let nearDuplicateNotes: string[] = [];
 
   await sequelize.transaction(async (t) => {

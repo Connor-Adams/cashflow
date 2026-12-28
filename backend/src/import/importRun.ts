@@ -1,4 +1,4 @@
-import type { Transaction as SequelizeTransaction } from 'sequelize';
+import { Op, type Transaction as SequelizeTransaction, type WhereOptions } from 'sequelize';
 import { Account, ImportHistory } from '../models';
 
 /** Which file is being imported, into what, by whom. */
@@ -50,4 +50,61 @@ export async function openImportRun(
     },
     { transaction: t },
   );
+}
+
+export interface PriorImports {
+  /** An import of the same file into this account. */
+  here: ImportHistory | null;
+  /** When there is none here: one into a different account of the household. */
+  elsewhere: ImportHistory | null;
+}
+
+/**
+ * Find finished imports of the same file content.
+ *
+ * Per account, because one file can hold several: a Wealthsimple activities
+ * export is imported once for each. Imports from before the account was recorded
+ * have none, and count for every account. Pass a null `accountId` when the file
+ * itself picks the account, which makes the same file the same account.
+ */
+export async function findPriorImports(args: {
+  contentHash: string;
+  householdId: number | null | undefined;
+  accountId: number | null;
+  statuses: string[];
+}): Promise<PriorImports> {
+  const { contentHash, householdId, accountId, statuses } = args;
+  const sameFile = {
+    contentHash,
+    status: { [Op.in]: statuses },
+    ...(householdId != null ? { householdId } : {}),
+  };
+  if (accountId == null) {
+    return { here: await ImportHistory.findOne({ where: sameFile }), elsewhere: null };
+  }
+  const here = await ImportHistory.findOne({
+    where: {
+      ...sameFile,
+      accountId: { [Op.or]: [{ [Op.is]: null }, accountId] },
+    } as WhereOptions,
+  });
+  const elsewhere = here
+    ? null
+    : await ImportHistory.findOne({
+        where: { ...sameFile, accountId: { [Op.ne]: accountId }, rowCount: { [Op.gt]: 0 } },
+      });
+  return { here, elsewhere };
+}
+
+/**
+ * The same file in two accounts is usually a wrong pick in the upload form, and
+ * nothing else would catch it: dedup only looks inside one account.
+ */
+export function importedElsewhereWarnings(elsewhere: ImportHistory | null): string[] {
+  if (!elsewhere) return [];
+  return [
+    `This file was also imported into another account on ${elsewhere.startedAt
+      .toISOString()
+      .slice(0, 10)}. If this is the wrong account, roll this import back.`,
+  ];
 }

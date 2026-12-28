@@ -18,6 +18,7 @@ import { parseWsInvestRow, type WsRow } from './wealthsimpleInvestParse';
 import {
   parseActivitiesExportRow,
   isActivitiesExportHeaders,
+  WS_ACTIVITIES_EXPORT_PROFILE,
   isAsOfFooterRow,
   type WsActivitiesExportRow,
 } from './wealthsimpleActivitiesExportParse';
@@ -598,11 +599,22 @@ export async function parseStatementFile(opts: {
           },
         });
       });
+      // The "As of" footer has no account id.
+      const coveredIds = [
+        ...new Set(records.map((r) => String(r['account_id'] ?? '').trim()).filter(Boolean)),
+      ];
+      if (nonMatchingAccount > 0 && base.investmentActivities.length + skippedCashSide === 0) {
+        return {
+          ok: false,
+          error:
+            `Nothing in this file belongs to ${account.name}. It covers ${coveredIds.join(', ')}. ` +
+            "Pick one of those accounts, or set this account's short code to its Wealthsimple id.",
+        };
+      }
       if (nonMatchingAccount > 0) {
         base.warnings.push(
-          `Filtered ${nonMatchingAccount} row(s) for other accounts (file covers ${
-            new Set(records.map((r) => String(r['account_id'] ?? ''))).size
-          } accounts; upload one file per account).`,
+          `Left out ${nonMatchingAccount} row(s) for other accounts. This file covers ` +
+            `${coveredIds.length} accounts: import it again for each of the others.`,
         );
       }
       if (skippedCashSide > 0) {
@@ -613,7 +625,7 @@ export async function parseStatementFile(opts: {
       const preview = {
         ...base,
         usedParser: 'csv' as const,
-        usedProfileId: 'wealthsimple_activities_export',
+        usedProfileId: WS_ACTIVITIES_EXPORT_PROFILE,
         profileInferred: true,
         headers,
         rows: previewRows,

@@ -1,17 +1,15 @@
-import { Op } from 'sequelize';
 import type { Transaction as SequelizeTransaction } from 'sequelize';
 import {
   Account,
   AccountRatePeriod,
   HoldingSnapshot,
-  ImportHistory,
   InvestmentActivity,
   Security,
   sequelize,
 } from '../models';
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { loadAllRules } from './applyRules';
-import { openImportRun } from './importRun';
+import { findPriorImports, importedElsewhereWarnings, openImportRun } from './importRun';
 import { planCashRows } from './planCashRows';
 import { normalizeSourceRef } from './normalizeSourceRef';
 import { findExistingInvestmentByFuzzyMatch } from './fuzzyDedupInvestmentActivity';
@@ -21,6 +19,7 @@ import {
   convertIncomeActivityToAccountCurrency,
   type ConvertedActivityCurrency,
 } from './convertActivityCurrency';
+import { WS_ACTIVITIES_EXPORT_PROFILE } from './wealthsimpleActivitiesExportParse';
 import { ensureFxRate } from '../fx/bankOfCanada';
 import { assertStatementReconciles } from './reconciliationGate';
 import { captureStatementBalance } from './captureStatementBalance';
@@ -461,12 +460,11 @@ export async function commitStatementImport(
   if (!account) {
     throw Object.assign(new Error('Account no longer exists'), { status: 404 });
   }
-  const prior = await ImportHistory.findOne({
-    where: {
-      contentHash: preview.contentHash,
-      status: { [Op.in]: ['success', 'partial'] },
-      ...(account.householdId != null ? { householdId: account.householdId } : {}),
-    },
+  const { here: prior, elsewhere } = await findPriorImports({
+    contentHash: preview.contentHash,
+    householdId: account.householdId,
+    accountId: account.id,
+    statuses: ['success', 'partial'],
   });
   if (prior && isAlreadyFullyImported(prior, preview)) {
     // Transactions are what this short-circuit exists to suppress, and it
@@ -524,8 +522,11 @@ export async function commitStatementImport(
   let insertedInvestmentActivities = 0;
   let insertedHoldings = 0;
   let skippedDuplicates = 0;
-  /** What the cash-row plan wants the user to know; see planCashRows. */
-  const planWarnings: string[] = [];
+  /** What this run wants the user to check, besides what the parser found. */
+  const planWarnings: string[] =
+    preview.usedProfileId === WS_ACTIVITIES_EXPORT_PROFILE
+      ? [] // meant to be imported once per account
+      : importedElsewhereWarnings(elsewhere);
   let ratePeriodsWritten = 0;
   /**
    * Rows the deterministic stages could not resolve (review_flag still true),
