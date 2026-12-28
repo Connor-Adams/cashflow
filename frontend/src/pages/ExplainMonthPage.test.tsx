@@ -106,6 +106,36 @@ describe('ExplainMonthPage', () => {
     ).toBeInTheDocument()
   })
 
+  it("links a finding to its own merchant's transactions, not the whole day", async () => {
+    const page = (await vi.mocked(getJson)('')) as { findings: Array<Record<string, unknown>> }
+    vi.mocked(getJson).mockResolvedValueOnce({
+      ...page,
+      findings: [
+        {
+          ...page.findings[0],
+          transactionFilter: {
+            dateFrom: '2026-05-08',
+            dateTo: '2026-05-08',
+            merchant: 'H&M #12',
+            currency: 'CAD',
+          },
+        },
+      ],
+    })
+    renderPage()
+    await screen.findByText('Dining up $200 vs last month')
+    const hrefs = screen
+      .getAllByRole('link', { name: 'View transactions' })
+      .map((link) => link.getAttribute('href')!)
+    expect(hrefs).toHaveLength(1)
+    expect(Object.fromEntries(new URL(hrefs[0], 'http://x').searchParams)).toEqual({
+      dateFrom: '2026-05-08',
+      dateTo: '2026-05-08',
+      merchant: 'H&M #12',
+      currency: 'CAD',
+    })
+  })
+
   it('renders the empty state with a View transactions CTA when there are no findings (#799)', async () => {
     vi.mocked(getJson).mockResolvedValueOnce({
       month: '2026-05',
