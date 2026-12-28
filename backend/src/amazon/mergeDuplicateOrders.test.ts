@@ -561,6 +561,16 @@ test('titles that differ only in punctuation are the same product', async () => 
   assert.deepEqual(items.map((i) => i.title), [FULL_TITLE]);
 });
 
+test('an item without a price is the same product as its priced copy', async () => {
+  // The bookmarklet does not always find an item's price on the order page.
+  const unpriced = { title: 'Widget', totalPrice: null };
+  const priced = { title: 'Widget', totalPrice: '10.00' };
+  for (const [householdId, a, b] of [[42, unpriced, priced], [43, priced, unpriced]] as const) {
+    const items = await mergeItems(householdId, [a], [b]);
+    assert.deepEqual(items.map((i) => Number(i.totalPrice)), [10]);
+  }
+});
+
 test('items that only might be the same product are both kept', async () => {
   const kept = async (householdId: number, a: SeedItem[], b: SeedItem[]) =>
     (await mergeItems(householdId, a, b)).length;

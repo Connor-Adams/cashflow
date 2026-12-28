@@ -2,7 +2,7 @@ import { Op } from 'sequelize';
 import { sequelize } from '../db';
 import { ExternalOrder, ExternalOrderItem, TransactionOrderLink, Receipt, ExternalOrderTender } from '../models';
 import { logger } from '../observability/logger';
-import { normalizeTitle } from './normalizeAmazonOrder';
+import { isFullerTitle, pairSameProducts } from './pairOrderItems';
 
 /**
  * Fold Amazon orders that share a vendorOrderId into one row.
@@ -42,9 +42,10 @@ import { normalizeTitle } from './normalizeAmazonOrder';
  *    to whichever row existed at the time.
  *  - Items are unioned onto the survivor, one line per product. A losing item
  *    whose twin the survivor already holds is folded into that twin: the same
- *    title, line price and quantity, or the same price and quantity with one
- *    title a truncation of the other (the email cuts long titles short, the CSV
- *    does not). See `pairSameProducts`. Anything less certain is kept, so an
+ *    title, quantity and price (or no price on one copy), or the same quantity
+ *    and price with one title a truncation of the other (the email cuts long
+ *    titles short, the CSV does not). See `pairSameProducts` in
+ *    pairOrderItems.ts. Anything less certain is kept, so an
  *    order can still list a product twice. That does not inflate spend:
  *    `splitTxnByItems` caps an order's items at what the order cost.
  *
@@ -138,7 +139,7 @@ export async function mergeDuplicateAmazonOrders(args: {
             // Copy what only the losing item knows before discarding it, so a
             // nightly merge never silently deletes a user's choice.
             const patch = missingItemFields(twin, item);
-            if (normalizeTitle(item.title).length > normalizeTitle(twin.title).length) patch.title = item.title;
+            if (isFullerTitle(item.title, twin.title)) patch.title = item.title;
             if (Object.keys(patch).length > 0) await twin.update(patch as never, { transaction: t });
             await item.destroy({ transaction: t });
           }
@@ -226,6 +227,7 @@ const COALESCED_ITEM_FIELDS = [
   ['displayName', 'displayNameConfidence'],
   ['itemNumber'],
   ['unitPrice'],
+  ['totalPrice'],
 ] as const;
 
 /** The facts the survivor's item lacks and its losing twin carries. A value the
@@ -237,67 +239,6 @@ function missingItemFields(survivorItem: ExternalOrderItem, loserItem: ExternalO
     for (const field of group) patch[field] = loserItem[field];
   }
   return patch;
-}
-
-type ProductLine = Pick<ExternalOrderItem, 'title' | 'quantity' | 'unitPrice' | 'totalPrice'>;
-
-/**
- * Pair each losing item with the survivor's item for the same product. Every
- * item is used at most once, so an order that really lists one product on two
- * lines keeps both. Truncated titles pair only when neither side has a second
- * candidate: two variants can share a price and the start of a title.
- */
-function pairSameProducts<T extends ProductLine>(survivorItems: T[], loserItems: T[]): Map<T, T> {
-  const twins = new Map<T, T>();
-  const free = new Set(survivorItems);
-  for (const item of loserItems) {
-    const twin = [...free].find((s) => s.title === item.title && sameLine(s, item));
-    if (!twin) continue;
-    twins.set(item, twin);
-    free.delete(twin);
-  }
-
-  const unpaired = loserItems.filter((item) => !twins.has(item));
-  for (const item of unpaired) {
-    const candidates = [...free].filter((s) => isTruncatedTwin(s, item));
-    if (candidates.length !== 1) continue;
-    if (unpaired.filter((other) => isTruncatedTwin(candidates[0], other)).length !== 1) continue;
-    twins.set(item, candidates[0]);
-  }
-  return twins;
-}
-
-function linePriceCents(item: ProductLine): number | null {
-  const total = numberOrNull(item.totalPrice);
-  if (total != null) return Math.round(total * 100);
-  const unit = numberOrNull(item.unitPrice);
-  return unit == null ? null : Math.round(unit * item.quantity * 100);
-}
-
-function sameLine(a: ProductLine, b: ProductLine): boolean {
-  return a.quantity === b.quantity && linePriceCents(a) === linePriceCents(b);
-}
-
-function isTruncatedTwin(a: ProductLine, b: ProductLine): boolean {
-  return (
-    linePriceCents(a) != null &&
-    sameLine(a, b) &&
-    (isTruncationOf(a.title, b.title) || isTruncationOf(b.title, a.title))
-  );
-}
-
-/** Fewer characters than this ("USB C Cable") name a kind of product, not one. */
-const MIN_TRUNCATED_TITLE = 20;
-
-/** Whether `short` is `long` or its beginning, ignoring case and punctuation
- * (which also drops a trailing "..."). */
-function isTruncationOf(short: string, long: string): boolean {
-  const start = normalizeTitle(short);
-  const full = normalizeTitle(long);
-  if (start.length < MIN_TRUNCATED_TITLE || start.length > full.length) return false;
-  // "Size 1" is not the start of "Size 10".
-  const cutsANumber = /\d$/.test(start) && /^\d/.test(full.slice(start.length));
-  return full.startsWith(start) && !cutsANumber;
 }
 
 function numberOrNull(value: unknown): number | null {
