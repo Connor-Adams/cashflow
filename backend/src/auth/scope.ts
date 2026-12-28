@@ -1,5 +1,5 @@
 import type { Request } from 'express';
-import { Op } from 'sequelize';
+import { literal, Op } from 'sequelize';
 import type { WhereOptions } from 'sequelize';
 import { currentAuth } from './middleware';
 
@@ -86,6 +86,25 @@ export function visibleTransactionWhere(req: Request): WhereOptions {
 
 export function visibleAccountWhere(req: Request): WhereOptions {
   return sharedOrOwnedWhere(req, 'ownerUserId');
+}
+
+/**
+ * Import history has no `visibility` of its own. A member sees the imports they
+ * ran and those into an account they may see, as in the personal data export.
+ */
+export function visibleImportWhere(req: Request): WhereOptions {
+  if (isSuperadmin(req)) return {};
+  const { household, user } = currentAuth(req);
+  const visibleAccounts = literal(
+    `(SELECT id FROM accounts WHERE household_id = ${Number(household.id)} ` +
+      `AND (visibility = 'shared' OR owner_user_id = ${Number(user.id)}))`,
+  );
+  return {
+    householdId: household.id,
+    [Op.and]: [
+      { [Op.or]: [{ createdByUserId: user.id }, { accountId: { [Op.in]: visibleAccounts } }] },
+    ],
+  } as WhereOptions;
 }
 
 /**

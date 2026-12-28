@@ -271,6 +271,7 @@ test('GET /api/import/history extends rows with clean/needsReview counts', async
     finishedAt: new Date('2026-03-01T00:00:01Z'),
     householdId: primaryHouseholdId,
     createdByUserId: null,
+    accountId: primaryAccountId,
   });
 
   const res = await primaryAgent.get('/api/import/history');

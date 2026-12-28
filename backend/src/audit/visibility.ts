@@ -15,10 +15,11 @@
  * entity, or — for a since-deleted entity — only if the caller was the actor
  * who performed the mutation (they already saw the value). A `receipt` row
  * quotes the file name and follows the transaction the receipt is attached to.
- * Every other entity type (rule, settlement, ai_suggestion, import) is
- * household-shared by design, so the existing `householdId` scope already
- * suffices and those rows pass through untouched. Superadmins bypass the gate, mirroring every
- * other scope helper.
+ * An `import` row names the uploaded file and is kept for whoever ran the import.
+ * Every other entity type (rule, settlement, ai_suggestion) is household-shared
+ * by design, so the existing `householdId` scope already suffices and those rows
+ * pass through untouched. Superadmins bypass the gate, mirroring every other
+ * scope helper.
  */
 import type { Request } from 'express';
 import { Op } from 'sequelize';
@@ -83,6 +84,8 @@ export function isAuditRowVisible(
   ctx: AuditVisibilityContext,
 ): boolean {
   if (ctx.isSuperadmin) return true;
+  // Names the file, and sometimes the account, but not which import it was.
+  if (row.entityType === 'import') return row.actorUserId === ctx.userId;
   const entity = gatingEntity(row);
   if (!entity) return true;
   // Bulk / id-less mutations carry only aggregate metadata (counts / id lists),
