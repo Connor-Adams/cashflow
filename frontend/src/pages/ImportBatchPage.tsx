@@ -273,6 +273,7 @@ export function ImportBatchPage() {
       <AICleanupPanel batchId={batchLabel} currency={DEFAULT_IMPORT_BATCH_CURRENCY} />
       <RollbackDialog
         open={rollbackOpen}
+        importId={row.id}
         batchLabel={row.batchLabel}
         onClose={() => setRollbackOpen(false)}
         onRolledBack={(result) => {

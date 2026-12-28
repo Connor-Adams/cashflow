@@ -13,6 +13,7 @@ export type RollbackBlocker = {
   code:
     | 'already_rolled_back'
     | 'not_found'
+    | 'ambiguous_label'
     | 'cross_batch_link'
     | 'external_order_link'
     | 'linked_receipt'
@@ -22,8 +23,8 @@ export type RollbackBlocker = {
 }
 
 export type RollbackImpact = {
-  batchLabel: string
-  importHistoryId: number | null
+  importHistoryId: number
+  batchLabel: string | null
   canRollback: boolean
   blockers: RollbackBlocker[]
   transactionCount: number
@@ -47,6 +48,7 @@ export type RollbackImpact = {
 }
 
 export type RollbackResult = {
+  importHistoryId: number
   batchLabel: string
   deletedTransactions: number
   deletedReceipts: number
@@ -61,6 +63,9 @@ export type RollbackResult = {
 
 type RollbackDialogProps = {
   open: boolean
+  /** ImportHistory id: what gets rolled back. */
+  importId: number
+  /** Shown in the title only. Two imports in one month can share a label. */
   batchLabel: string
   onClose: () => void
   /** Fires after a successful rollback (HTTP 200). Parent should refresh
@@ -84,6 +89,7 @@ type RollbackDialogProps = {
  */
 export function RollbackDialog({
   open,
+  importId,
   batchLabel,
   onClose,
   onRolledBack,
@@ -102,14 +108,14 @@ export function RollbackDialog({
     setLoading(true)
     setError(null)
     void getJson<RollbackImpact>(
-      `/api/import/history/${encodeURIComponent(batchLabel)}/rollback-preview`,
+      `/api/import/batches/${importId}/rollback-preview`,
     )
       .then((data) => setImpact(data))
       .catch((e: unknown) => {
         setError(e instanceof Error ? e.message : 'Could not load rollback preview')
       })
       .finally(() => setLoading(false))
-  }, [open, batchLabel])
+  }, [open, importId])
 
   async function handleRollback() {
     if (!impact || !impact.canRollback) return
@@ -117,7 +123,7 @@ export function RollbackDialog({
     setError(null)
     try {
       const result = await postJson<RollbackResult>(
-        `/api/import/history/${encodeURIComponent(batchLabel)}/rollback`,
+        `/api/import/batches/${importId}/rollback`,
       )
       onRolledBack(result)
       onClose()
@@ -135,9 +141,9 @@ export function RollbackDialog({
       title={<>Roll back import “{batchLabel}”?</>}
       description={
         <>
-          This deletes the transactions created by this import batch and the
-          dependent records they spawned. Manual transactions and other
-          batches are preserved.
+          This deletes the transactions this import created and the dependent
+          records they spawned. Manual transactions and other imports are
+          preserved, including ones with the same label.
         </>
       }
       footer={
@@ -247,6 +253,8 @@ function labelFor(code: RollbackBlocker['code']): string {
       return 'Already rolled back'
     case 'not_found':
       return 'Not found'
+    case 'ambiguous_label':
+      return 'Shared label'
     case 'cross_batch_link':
       return 'Cross-batch link'
     case 'external_order_link':

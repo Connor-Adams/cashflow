@@ -12,6 +12,7 @@ import {
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { upsertAccountCardIdentifier } from '../models/AccountCardIdentifier';
 import { hashContent, rowFingerprint, stableFingerprint } from './fingerprint';
+import { openImportRun } from './importRun';
 import { planCashRows } from './planCashRows';
 import { loadAllRules } from './applyRules';
 import { resolveProfileIdForImport } from './inferProfile';
@@ -413,6 +414,22 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   let nearDuplicateNotes: string[] = [];
 
   await sequelize.transaction(async (t) => {
+    const history = await openImportRun(
+      {
+        fileName: name,
+        contentHash,
+        batchLabel: importBatch,
+        startedAt,
+        householdId: opts.householdId ?? account.householdId ?? null,
+        createdByUserId: opts.userId ?? account.ownerUserId ?? null,
+        // #231: structured batch metadata so the batch detail view can
+        // surface account + profile + per-stage counts without rebuilding
+        // them from the wire.
+        accountId: account.id,
+        profileId,
+      },
+      t,
+    );
     const plan = await planCashRows({ accountId: account.id, rows: mappedRows, t });
     planWarnings.push(...plan.warnings);
     nearDuplicateNotes = plan.nearDuplicateWarnings;
@@ -490,6 +507,7 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
           householdId: opts.householdId ?? account.householdId ?? null,
           createdByUserId: opts.userId ?? account.ownerUserId ?? null,
           importBatch,
+          importHistoryId: history.id,
           solePartnerContactId: solePartnerId,
           accountIsCorp: accountEntity?.kind === 'corp',
         },
@@ -533,29 +551,17 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
     const errMsg =
       rowErrors > 0 ? `${rowErrors} row(s) could not be parsed` : null;
 
-    await ImportHistory.create(
+    await history.update(
       {
-        fileName: name,
-        filePathSafe: name,
-        contentHash,
-        batchLabel: importBatch,
         status,
         rowCount: inserted,
         errorMessage: errMsg,
-        startedAt,
         finishedAt: new Date(),
-        householdId: opts.householdId ?? account.householdId ?? null,
-        createdByUserId: opts.userId ?? account.ownerUserId ?? null,
-        // #231: structured batch metadata so the batch detail view can
-        // surface account + profile + per-stage counts without rebuilding
-        // them from the wire.
-        accountId: account.id,
-        profileId,
         insertedCount: inserted,
         skippedDuplicateCount: skippedDup,
         rowErrorsCount: rowErrors,
       },
-      { transaction: t }
+      { transaction: t },
     );
   });
 
@@ -1171,6 +1177,21 @@ export async function importWsHoldingsFile(opts: {
   const accountsTouched = new Set<number>();
 
   await sequelize.transaction(async (t) => {
+    const history = await openImportRun(
+      {
+        fileName: file,
+        contentHash,
+        batchLabel: importBatch,
+        startedAt,
+        householdId: opts.householdId,
+        createdByUserId: opts.userId,
+        // #231: holdings imports target many accounts in a single batch, so no
+        // single account owns it.
+        accountId: null,
+        profileId: null,
+      },
+      t,
+    );
     for (const row of rows) {
       const account = await resolveByShortCode(row.accountShortCode);
       if (!account) {
@@ -1220,6 +1241,8 @@ export async function importWsHoldingsFile(opts: {
           row.unrealizedGainLoss == null ? null : String(row.unrealizedGainLoss);
         existing.currency = row.currency;
         existing.importBatch = importBatch;
+        // importHistoryId stays with the import that created the snapshot:
+        // rolling this one back must not delete what was there before it.
         await existing.save({ transaction: t });
         updated += 1;
       } else {
@@ -1242,6 +1265,7 @@ export async function importWsHoldingsFile(opts: {
             sourceReference: null,
             sourceRowFingerprint: fingerprint,
             importBatch,
+            importHistoryId: history.id,
           },
           { transaction: t },
         );
@@ -1250,25 +1274,14 @@ export async function importWsHoldingsFile(opts: {
       accountsTouched.add(account.id);
     }
 
-    await ImportHistory.create(
+    await history.update(
       {
-        fileName: file,
-        filePathSafe: file,
-        contentHash,
-        batchLabel: importBatch,
         status: errors.length > 0 ? 'partial' : 'success',
         rowCount: inserted + updated,
         errorMessage: errors.length > 0 ? errors.join('; ') : null,
-        startedAt,
         finishedAt: new Date(),
-        householdId: opts.householdId,
-        createdByUserId: opts.userId,
-        // #231: holdings imports target many accounts in a single batch; we
-        // capture skippedUnknownAccount as the duplicate-equivalent and
-        // leave accountId NULL because no single account owns the batch.
-        accountId: null,
-        profileId: null,
         insertedCount: inserted + updated,
+        // Rows for accounts we do not have stand in for duplicates here.
         skippedDuplicateCount: skippedUnknownAccount,
         rowErrorsCount: errors.length,
       },

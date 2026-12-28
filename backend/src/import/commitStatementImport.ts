@@ -11,6 +11,7 @@ import {
 } from '../models';
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { loadAllRules } from './applyRules';
+import { openImportRun } from './importRun';
 import { planCashRows } from './planCashRows';
 import { normalizeSourceRef } from './normalizeSourceRef';
 import { findExistingInvestmentByFuzzyMatch } from './fuzzyDedupInvestmentActivity';
@@ -141,11 +142,14 @@ async function resolveActivityCurrencies(
   return out;
 }
 
+/** What every row this import writes carries: its display label and its id. */
+type RowSource = { importBatch: string; importHistoryId: number };
+
 async function createInvestmentActivity(
   row: NormalizedInvestmentActivity,
   conv: ConvertedActivityCurrency,
   account: Account,
-  preview: StatementPreview,
+  source: RowSource,
   t: SequelizeTransaction
 ): Promise<InvestmentActivity | 'duplicate'> {
   const security = row.security
@@ -176,7 +180,7 @@ async function createInvestmentActivity(
           currency: conv.currency ?? row.currency,
           sourceReference: normalizeSourceRef(row.sourceReference),
           sourceRowFingerprint: row.sourceRowFingerprint,
-          importBatch: preview.importBatch,
+          ...source,
         },
         { transaction: sp }
       )
@@ -190,7 +194,7 @@ async function createInvestmentActivity(
 async function createHolding(
   row: NormalizedHoldingSnapshot,
   account: Account,
-  preview: StatementPreview,
+  source: RowSource,
   t: SequelizeTransaction
 ): Promise<'inserted' | 'duplicate'> {
   const security = await findOrCreateSecurity(row.security, account.householdId, t);
@@ -214,7 +218,7 @@ async function createHolding(
           currency: row.currency,
           sourceReference: normalizeSourceRef(row.sourceReference),
           sourceRowFingerprint: row.sourceRowFingerprint,
-          importBatch: preview.importBatch,
+          ...source,
         },
         { transaction: sp }
       );
@@ -539,6 +543,22 @@ export async function commitStatementImport(
   );
 
   await sequelize.transaction(async (t) => {
+    const history = await openImportRun(
+      {
+        fileName: preview.fileName,
+        contentHash: preview.contentHash,
+        batchLabel: preview.importBatch,
+        startedAt,
+        householdId: account.householdId,
+        createdByUserId: userId ?? account.ownerUserId,
+        // #231: structured batch metadata. usedProfileId / accountId come
+        // from the preview record (CSV preview path) or are null for PDF.
+        accountId: account.id,
+        profileId: preview.usedProfileId ?? null,
+      },
+      t,
+    );
+    const source: RowSource = { importBatch: preview.importBatch, importHistoryId: history.id };
     const plan = await planCashRows({ accountId: account.id, rows: preview.transactions, t });
     planWarnings.push(...plan.warnings, ...plan.nearDuplicateWarnings);
     for (const [i, row] of preview.transactions.entries()) {
@@ -619,7 +639,7 @@ export async function commitStatementImport(
           account,
           householdId: account.householdId ?? null,
           createdByUserId: userId ?? account.ownerUserId,
-          importBatch: preview.importBatch,
+          ...source,
           overrideBusiness,
           accountIsCorp: accountEntity?.kind === 'corp',
           sourceTier: preview.sourceTier,
@@ -706,7 +726,7 @@ export async function commitStatementImport(
       }
       const conv = activityCurrencies.get(row);
       if (!conv) throw new Error('activity currency not resolved before the import transaction');
-      const created = await createInvestmentActivity(row, conv, account, preview, t);
+      const created = await createInvestmentActivity(row, conv, account, source, t);
       if (created === 'duplicate') {
         skippedDuplicates += 1;
         if (insertedActivityFingerprints.has(row.sourceRowFingerprint)) identicalActivities += 1;
@@ -728,7 +748,7 @@ export async function commitStatementImport(
       );
     }
     for (const row of preview.holdings) {
-      const status = await createHolding(row, account, preview, t);
+      const status = await createHolding(row, account, source, t);
       if (status === 'inserted') insertedHoldings += 1;
       else skippedDuplicates += 1;
     }
@@ -770,29 +790,18 @@ export async function commitStatementImport(
           overriddenBlockingErrors.map((e) => e.message).join('; '),
       );
     }
-    await ImportHistory.create(
+    await history.update(
       {
-        fileName: preview.fileName,
-        filePathSafe: preview.fileName,
-        contentHash: preview.contentHash,
-        batchLabel: preview.importBatch,
         status: historyStatus,
         rowCount: inserted,
         errorMessage: errorParts.length > 0 ? errorParts.join(' | ') : null,
         acceptedUnreconciled,
-        startedAt,
         finishedAt: new Date(),
-        householdId: account.householdId,
-        createdByUserId: userId ?? account.ownerUserId,
-        // #231: structured batch metadata. usedProfileId / accountId come
-        // from the preview record (CSV preview path) or are null for PDF.
-        accountId: account.id,
-        profileId: preview.usedProfileId ?? null,
         insertedCount: inserted,
         skippedDuplicateCount: skippedDuplicates,
         rowErrorsCount: preview.rowErrors,
       },
-      { transaction: t }
+      { transaction: t },
     );
   });
 
