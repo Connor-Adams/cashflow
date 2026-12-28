@@ -7,7 +7,9 @@ import { Security } from '../models/Security';
 import { SecurityDailyPrice } from '../models/SecurityDailyPrice';
 import { HoldingSnapshot } from '../models/HoldingSnapshot';
 import { FxRate } from '../models/FxRate';
+import { dividendDedupDays } from '../config/env';
 import { toUnits, fromUnits } from '../util/numbers';
+import { reinvestmentsWithDividendRow, securityFlowCad } from './securityFlows';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
@@ -15,6 +17,9 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 // position is treated as unpriced. Keeps a position valued across weekends,
 // holidays and short feed gaps without resurrecting arbitrarily stale prices.
 const CARRY_FORWARD_MAX_DAYS = 10;
+
+// Float residue left by replaying fractional buys and sells is not a position.
+const UNITS_EPSILON = 1e-9;
 
 function toIsoDate(d: Date): string {
   return d.toISOString().slice(0, 10);
@@ -68,10 +73,16 @@ export function applyActivityQty(qty: Map<string, number>, a: InvestmentActivity
   }
 }
 
-// Activity types that represent EXTERNAL money/asset movement (deposits,
-// withdrawals, in-kind transfers). These are TWR/XIRR cash-flow events;
-// buys/sells/dividends are internal and excluded.
-const CASH_FLOW_ACTIVITY_TYPES = new Set(['transfer', 'transfer_in', 'transfer_out']);
+/** Group rows by key, keeping their order (so date-ordered input stays ordered). */
+function groupBy<T>(rows: T[], keyOf: (row: T) => string): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const row of rows) {
+    const list = out.get(keyOf(row));
+    if (list) list.push(row);
+    else out.set(keyOf(row), [row]);
+  }
+  return out;
+}
 
 export interface BuildDailySnapshotsArgs {
   householdId: number;
@@ -105,8 +116,10 @@ async function resolveDateRange(
   const accounts = await Account.findAll({ where: { householdId, accountType: 'investment' }, attributes: ['id'] });
   if (accounts.length === 0) return null;
   const acctIds = accounts.map((a) => a.id);
+  // Start at the first security trade. Cash rows before it would only store $0
+  // days, and the benchmark line is scaled from the first snapshot's value.
   const earliest = await InvestmentActivity.findOne({
-    where: { accountId: { [Op.in]: acctIds } },
+    where: { accountId: { [Op.in]: acctIds }, securityId: { [Op.ne]: null } },
     order: [['tradeDate', 'ASC']],
   });
   if (!earliest) return null;
@@ -118,45 +131,43 @@ export async function buildDailySnapshotsForHousehold(args: BuildDailySnapshotsA
   const range = await resolveDateRange(householdId, args.fromDate, args.toDate);
   if (!range) return { daysBuilt: 0, daysSkipped: 0, partialDays: 0, errors: [] };
   const { from, to } = range;
+  if (from > to) return { daysBuilt: 0, daysSkipped: 0, partialDays: 0, errors: [] };
 
   const accounts = await Account.findAll({ where: { householdId, accountType: 'investment' } });
   if (accounts.length === 0) return { daysBuilt: 0, daysSkipped: 0, partialDays: 0, errors: [] };
   const acctIds = accounts.map((a) => a.id);
 
-  const allActivities = await InvestmentActivity.findAll({
-    where: { accountId: { [Op.in]: acctIds }, tradeDate: { [Op.lte]: to } },
-    order: [['tradeDate', 'ASC']],
+  // Only security-linked rows matter: the rest move cash, which snapshots do not
+  // measure (see securityFlows.ts).
+  const activities = await InvestmentActivity.findAll({
+    where: {
+      accountId: { [Op.in]: acctIds },
+      securityId: { [Op.ne]: null },
+      tradeDate: { [Op.lte]: to },
+    },
+    order: [['tradeDate', 'ASC'], ['id', 'ASC']],
   });
+  const activitiesByDate = groupBy(activities, (a) => a.tradeDate);
+  const dividendRecorded = reinvestmentsWithDividendRow(activities, dividendDedupDays);
 
-  const touchedSecurityIds = [...new Set(
-    allActivities.map((a) => a.securityId).filter((id): id is number => id != null),
-  )];
+  const touchedSecurityIds = [...new Set(activities.map((a) => a.securityId as number))];
   const securities = touchedSecurityIds.length > 0
     ? await Security.findAll({ where: { id: { [Op.in]: touchedSecurityIds } } })
     : [];
   const secById = new Map(securities.map((s) => [s.id, s]));
 
-  const allPrices = touchedSecurityIds.length > 0
-    ? await SecurityDailyPrice.findAll({
-        where: { securityId: { [Op.in]: touchedSecurityIds }, date: { [Op.lte]: to } },
-      })
-    : [];
-  const priceByKey = new Map<string, number>();
-  // Per-security ascending [date, price] arrays for carry-forward lookups.
+  // Per-security ascending prices for exact and carry-forward lookups.
   // Valuation uses the unadjusted close: adjClose is deflated by subsequent
   // dividends (and shifts every refetch), so it understates historical MV and
   // injects fake day-over-day jumps at rebuild boundaries. adjClose belongs
   // in return-only contexts (e.g. the benchmark series).
-  const pricesBySec = new Map<number, Array<{ date: string; price: number }>>();
-  for (const p of allPrices) {
-    priceByKey.set(`${p.securityId}:${p.date}`, Number(p.close));
-    const arr = pricesBySec.get(p.securityId) ?? [];
-    arr.push({ date: p.date, price: Number(p.close) });
-    pricesBySec.set(p.securityId, arr);
-  }
-  for (const arr of pricesBySec.values()) {
-    arr.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-  }
+  const allPrices = touchedSecurityIds.length > 0
+    ? await SecurityDailyPrice.findAll({
+        where: { securityId: { [Op.in]: touchedSecurityIds }, date: { [Op.lte]: to } },
+        order: [['date', 'ASC']],
+      })
+    : [];
+  const pricesBySec = groupBy(allPrices, (p) => String(p.securityId));
 
   // Broker-reported holding values, used as a last-resort fallback when a held
   // security has no daily price (e.g. mutual funds, cash ETFs). Keyed by
@@ -167,138 +178,198 @@ export async function buildDailySnapshotsForHousehold(args: BuildDailySnapshotsA
           accountId: { [Op.in]: acctIds },
           securityId: { [Op.in]: touchedSecurityIds },
           statementDate: { [Op.lte]: to },
+          marketValue: { [Op.ne]: null },
         },
+        order: [['statementDate', 'ASC'], ['id', 'ASC']],
       })
     : [];
-  const holdingsByKey = new Map<string, Array<{ date: string; marketValue: number }>>();
-  for (const h of allHoldings) {
-    if (h.securityId == null || h.marketValue == null) continue;
-    const k = `${h.accountId}:${h.securityId}`;
-    const arr = holdingsByKey.get(k) ?? [];
-    arr.push({ date: h.statementDate, marketValue: Number(h.marketValue) });
-    holdingsByKey.set(k, arr);
-  }
-  for (const arr of holdingsByKey.values()) {
-    arr.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-  }
+  const holdingsByKey = groupBy(
+    allHoldings.map((h) => ({
+      key: `${h.accountId}:${h.securityId}`,
+      date: h.statementDate,
+      quantity: Number(h.quantity),
+      marketValue: Number(h.marketValue),
+      currency: h.currency,
+    })),
+    (h) => h.key,
+  );
 
-  // Account currency comes from defaultCurrency (maps to `default_currency` column).
-  // Fall back to 'CAD' if unset.
-  const accountCurrencies = [
-    ...new Set(accounts.map((a) => a.defaultCurrency ?? 'CAD').filter((c) => c !== 'CAD')),
-  ];
-  const allFx = accountCurrencies.length > 0
+  // Every currency a position, statement or trade is denominated in. A USD stock
+  // in a CAD account needs the USD rate even though the account does not.
+  const foreignCurrencies = [...new Set([
+    ...accounts.map((a) => a.defaultCurrency ?? 'CAD'),
+    ...securities.map((s) => s.currency),
+    ...allHoldings.map((h) => h.currency),
+    ...activities.map((a) => a.currency),
+  ])].filter((c) => c !== 'CAD');
+  const allFx = foreignCurrencies.length > 0
     ? await FxRate.findAll({
-        where: { fromCurrency: { [Op.in]: accountCurrencies }, toCurrency: 'CAD', ratedDate: { [Op.lte]: to } },
+        where: { fromCurrency: { [Op.in]: foreignCurrencies }, toCurrency: 'CAD', ratedDate: { [Op.lte]: to } },
+        order: [['ratedDate', 'ASC']],
       })
     : [];
-  // Per-currency ascending [date, rate] arrays. BoC publishes business days
-  // only, so weekend/holiday snapshots must carry the last published rate
-  // forward (a missing exact-date row is NOT missing data — the prior
-  // business day's rate IS the rate in effect).
-  const fxByCurrency = new Map<string, Array<{ date: string; rate: number }>>();
-  for (const f of allFx) {
-    const arr = fxByCurrency.get(f.fromCurrency) ?? [];
-    arr.push({ date: f.ratedDate, rate: Number(f.rate) });
-    fxByCurrency.set(f.fromCurrency, arr);
-  }
-  for (const arr of fxByCurrency.values()) {
-    arr.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-  }
+  // BoC publishes business days only, so weekend/holiday snapshots must carry
+  // the last published rate forward (a missing exact-date row is NOT missing
+  // data — the prior business day's rate IS the rate in effect).
+  const fxByCurrency = groupBy(
+    allFx.map((f) => ({ currency: f.fromCurrency, date: f.ratedDate, rate: Number(f.rate) })),
+    (f) => f.currency,
+  );
+  /** Null when no rate has been published yet. Callers must not fall back to parity. */
+  const rateToCad = (currency: string, d: string): { rate: number; date: string } | null =>
+    currency === 'CAD' ? { rate: 1, date: d } : floorByDate(fxByCurrency.get(currency), d);
 
-  // Running qty per (accountId, securityId).
+  // Running units per `${accountId}:${securityId}`.
   const qty = new Map<string, number>();
-  const activitiesByDate = new Map<string, InvestmentActivity[]>();
-  for (const a of allActivities) {
-    // Seed positions opened before the build window so a narrow/incremental
-    // range still values them (allActivities is ordered by tradeDate ASC).
-    if (a.tradeDate < from) {
-      applyActivityQty(qty, a);
-      continue;
+  // Units traded since the position's newest statement. A broker value is as of
+  // its statement date, so later trades have to move it too.
+  const unitsSinceStatement = new Map<string, number>();
+  // Positions that have been valued since they were opened. A position enters
+  // the measured portfolio the first day it can be valued, at that day's value:
+  // counting a purchase whose shares add no value would read as a loss, and
+  // their first price as a gain.
+  const measured = new Set<string>();
+  const keysByAccount = groupBy(
+    [...new Set(activities.map((a) => `${a.accountId}:${a.securityId}`))],
+    (key) => key.split(':')[0],
+  );
+
+  /** Price per unit and the units it applies to, in the quote's own currency. */
+  const quotePosition = (key: string, d: string) => {
+    const securityId = Number(key.split(':')[1]);
+    const sec = secById.get(securityId);
+    const symbol = sec?.symbol ?? `sec_${securityId}`;
+
+    // 1. The day's close, or the most recent one within the staleness window.
+    const last = floorByDate(pricesBySec.get(String(securityId)), d);
+    if (sec && last && daysBetween(last.date, d) <= CARRY_FORWARD_MAX_DAYS) {
+      return {
+        symbol,
+        unitPrice: Number(last.close),
+        units: qty.get(key) ?? 0,
+        currency: sec.currency,
+        caveat: last.date === d ? null : `stale_price:${symbol}@${last.date}`,
+      };
     }
-    const list = activitiesByDate.get(a.tradeDate) ?? [];
-    list.push(a);
-    activitiesByDate.set(a.tradeDate, list);
-  }
+
+    // 2. The broker-reported holding value (mutual funds, cash ETFs and anything
+    //    without a daily price feed), adjusted for units traded since. The
+    //    broker's own unit count is used, not `qty`: an imported history that
+    //    starts mid-way leaves `qty` short of the real position.
+    const statement = floorByDate(holdingsByKey.get(key), d);
+    if (statement) {
+      return {
+        symbol,
+        unitPrice: statement.quantity > 0 ? statement.marketValue / statement.quantity : 0,
+        units: Math.max(0, statement.quantity + (unitsSinceStatement.get(key) ?? 0)),
+        currency: statement.currency,
+        caveat: `broker_value:${symbol}`,
+      };
+    }
+
+    // 3. Unpriced: contributes nothing and flags the day partial.
+    return { symbol, unitPrice: null, units: 0, currency: 'CAD', caveat: `no_price:${symbol}` };
+  };
 
   let daysBuilt = 0;
   let partialDays = 0;
   const errors: string[] = [];
   const now = new Date();
 
-  for (let d = from; d <= to; d = addDays(d, 1)) {
-    // Apply today's activities to qty map BEFORE valuing.
-    const todays = activitiesByDate.get(d) ?? [];
-    for (const a of todays) {
-      applyActivityQty(qty, a);
+  // Replay from the first trade even when only the tail is stored: which positions
+  // are measured, and the units traded since a statement, depend on the days
+  // before `from`. An incremental run then stores what a full rebuild would.
+  const firstTradeDate = activities[0]?.tradeDate ?? from;
+  for (let d = firstTradeDate < from ? firstTradeDate : from; d <= to; d = addDays(d, 1)) {
+    // Apply today's activities BEFORE valuing, noting where each position opened.
+    const openingUnits = new Map<string, number>();
+    const tradesByKey = new Map<string, Array<{ activity: InvestmentActivity; unitsMoved: number }>>();
+    for (const activity of activitiesByDate.get(d) ?? []) {
+      const key = `${activity.accountId}:${activity.securityId}`;
+      const before = qty.get(key) ?? 0;
+      if (!openingUnits.has(key)) openingUnits.set(key, before);
+      applyActivityQty(qty, activity);
+      const unitsMoved = (qty.get(key) ?? 0) - before;
+      tradesByKey.set(key, [...(tradesByKey.get(key) ?? []), { activity, unitsMoved }]);
+      // A split renames units rather than trading them.
+      if (activity.activityType !== 'split') {
+        unitsSinceStatement.set(key, (unitsSinceStatement.get(key) ?? 0) + unitsMoved);
+      }
     }
 
     let dayHasPartial = false;
     for (const acct of accounts) {
       const acctCurrency = acct.defaultCurrency ?? 'CAD';
+      const acctFx = rateToCad(acctCurrency, d);
+      const reasons = new Set<string>();
+      const toCad = (amount: number, currency: string): number | null => {
+        const fx = rateToCad(currency, d);
+        if (!fx) {
+          reasons.add(`no_fx:${currency}`);
+          return null;
+        }
+        // A rate older than the carry-forward window still beats leaving the
+        // position out, but the day is flagged so it can be rebuilt.
+        if (daysBetween(fx.date, d) > CARRY_FORWARD_MAX_DAYS) reasons.add(`stale_fx:${currency}@${fx.date}`);
+        return amount * fx.rate;
+      };
+
       let mvNativeU = 0;
-      const reasons: string[] = [];
+      let mvCadU = 0;
+      let cashFlowCadU = 0;
+      for (const key of keysByAccount.get(String(acct.id)) ?? []) {
+        const statement = floorByDate(holdingsByKey.get(key), d);
+        if (statement?.date === d) unitsSinceStatement.set(key, 0);
 
-      const heldKeys = [...qty.keys()].filter((k) => k.startsWith(`${acct.id}:`));
-      for (const key of heldKeys) {
-        const q = qty.get(key) ?? 0;
-        if (q === 0) continue;
-        const securityId = Number(key.split(':')[1]);
-        const sec = secById.get(securityId);
-        const symbol = sec?.symbol ?? `sec_${securityId}`;
+        const units = qty.get(key) ?? 0;
+        const held = Math.abs(units) > UNITS_EPSILON;
+        const trades = tradesByKey.get(key) ?? [];
+        if (!held && trades.length === 0) continue;
 
-        // 1. Exact daily price for the day.
-        const exact = priceByKey.get(`${securityId}:${d}`);
-        if (exact != null) {
-          mvNativeU += toUnits(q * exact);
-          continue;
+        const quote = quotePosition(key, d);
+        const value = quote.unitPrice == null ? null : quote.unitPrice * quote.units;
+        let valueCad: number | null = 0;
+        if (held) {
+          valueCad = value == null ? null : toCad(value, quote.currency);
+          if (quote.caveat) reasons.add(quote.caveat);
+          if (valueCad != null) mvCadU += toUnits(valueCad);
+          if (value != null && quote.currency === acctCurrency) mvNativeU += toUnits(value);
+          else if (valueCad != null && acctFx) mvNativeU += toUnits(valueCad / acctFx.rate);
+          else if (valueCad != null) reasons.add(`no_fx:${acctCurrency}`);
         }
 
-        // 2. Carry forward the most recent price within the staleness window.
-        const carried = floorByDate(pricesBySec.get(securityId), d);
-        if (carried != null && daysBetween(carried.date, d) <= CARRY_FORWARD_MAX_DAYS) {
-          mvNativeU += toUnits(q * carried.price);
-          reasons.push(`stale_price:${symbol}@${carried.date}`);
-          continue;
+        // Opened (or reopened) today: measured from its opening trades if those
+        // account for every unit being valued. Otherwise it is unpriced, or was
+        // held before the imported history starts (a reinvestment cannot open a
+        // position), and it enters at its value below.
+        if (held && Math.abs(openingUnits.get(key) ?? units) <= UNITS_EPSILON) {
+          const unitsOpened = trades
+            .filter((t) => t.activity.activityType !== 'reinvestment')
+            .reduce((sum, t) => sum + t.unitsMoved, 0);
+          if (valueCad != null && Math.abs(quote.units - unitsOpened) <= UNITS_EPSILON) measured.add(key);
+          else measured.delete(key);
         }
 
-        // 3. Fall back to the broker-reported holding value (mutual funds, cash
-        //    ETFs and anything without a daily price feed).
-        const broker = floorByDate(holdingsByKey.get(key), d);
-        if (broker != null) {
-          mvNativeU += toUnits(broker.marketValue);
-          reasons.push(`broker_value:${symbol}`);
-          continue;
-        }
-
-        // 4. Unpriced: contributes nothing and flags the day partial.
-        reasons.push(`no_price:${symbol}`);
-      }
-
-      let fxRate = 1;
-      if (acctCurrency !== 'CAD') {
-        const lookup = floorByDate(fxByCurrency.get(acctCurrency), d);
-        if (lookup == null) {
-          reasons.push(`no_fx:${acctCurrency}`);
-        } else {
-          fxRate = lookup.rate;
-          // A rate older than the carry-forward window still beats valuing at
-          // parity (rate 1), but the day is flagged so it can be rebuilt.
-          if (daysBetween(lookup.date, d) > CARRY_FORWARD_MAX_DAYS) {
-            reasons.push(`stale_fx:${acctCurrency}@${lookup.date}`);
+        if (measured.has(key)) {
+          for (const { activity, unitsMoved } of trades) {
+            cashFlowCadU += toUnits(securityFlowCad(activity, {
+              unitsMoved,
+              toCad,
+              marketValueCad: (moved) =>
+                quote.unitPrice == null ? null : toCad(quote.unitPrice * moved, quote.currency),
+              dividendRecorded: dividendRecorded.has(activity.id),
+            }));
           }
+        } else if (held && valueCad != null) {
+          measured.add(key);
+          cashFlowCadU += toUnits(valueCad);
         }
       }
+      if (d < from) continue;
 
-      const cashFlowNative = fromUnits(todays
-        .filter((a) => a.accountId === acct.id && CASH_FLOW_ACTIVITY_TYPES.has(a.activityType))
-        .reduce((s, a) => s + toUnits(Number(a.amount ?? '0')), 0));
-
-      const mvNative = fromUnits(mvNativeU);
-      const mvCad = mvNative * fxRate;
-      const cashFlowCad = cashFlowNative * fxRate;
-      const isPartial = reasons.length > 0;
+      const isPartial = reasons.size > 0;
       if (isPartial) dayHasPartial = true;
+      const cashFlowCad = fromUnits(cashFlowCadU);
 
       try {
         await PortfolioDailySnapshot.upsert(
@@ -306,14 +377,15 @@ export async function buildDailySnapshotsForHousehold(args: BuildDailySnapshotsA
             householdId,
             accountId: acct.id,
             date: d,
-            marketValueNative: String(mvNative.toFixed(4)),
+            marketValueNative: fromUnits(mvNativeU).toFixed(4),
             currency: acctCurrency,
-            fxRateToCad: String(fxRate.toFixed(6)),
-            marketValueCad: String(mvCad.toFixed(4)),
-            cashFlowNative: String(cashFlowNative.toFixed(4)),
-            cashFlowCad: String(cashFlowCad.toFixed(4)),
+            // 0 = no rate yet. The CAD columns are then what could be converted.
+            fxRateToCad: (acctFx?.rate ?? 0).toFixed(6),
+            marketValueCad: fromUnits(mvCadU).toFixed(4),
+            cashFlowNative: (acctFx ? cashFlowCad / acctFx.rate : 0).toFixed(4),
+            cashFlowCad: cashFlowCad.toFixed(4),
             isPartial,
-            missingDataReasons: isPartial ? reasons : null,
+            missingDataReasons: isPartial ? [...reasons] : null,
             computedAt: now,
           },
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -323,6 +395,7 @@ export async function buildDailySnapshotsForHousehold(args: BuildDailySnapshotsA
         errors.push(`upsert failed for ${acct.id}:${d}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+    if (d < from) continue;
     if (dayHasPartial) partialDays++;
     daysBuilt++;
   }
