@@ -220,7 +220,8 @@ export function DataTab() {
         <div>
           <h2 className="text-base font-semibold">Your data</h2>
           <p className="mt-1 text-sm text-muted-foreground">
-            Cashflow stores everything you do here. Download a portable copy anytime.
+            Download a copy of your own records and the ones shared with your household.
+            Other members&apos; private records are not included.
           </p>
         </div>
         <Button
