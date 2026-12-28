@@ -544,7 +544,9 @@ export async function runBackfill(
               }
               txn.set({
                 merchantClean: f.merchantClean,
-                merchantCanonical: f.merchantCanonical,
+                // Merchant Cleanup stores the user's own name in this column, so
+                // finding no known brand is no reason to clear it.
+                merchantCanonical: f.merchantCanonical ?? txn.merchantCanonical,
                 txnType,
                 autoSource: f.autoSource,
                 autoConfidence: f.autoConfidence,
