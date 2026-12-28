@@ -123,6 +123,9 @@
     "unlisted-dependencies": "error",
     "unresolved-imports": "error",
     "duplicate-exports": "error",
-    "circular-dependencies": "error"
+    "circular-dependencies": "error",
+    "complexity-cyclomatic": "warn",
+    "complexity-cognitive": "warn",
+    "complexity-crap": "warn"
   }
 }
