@@ -210,9 +210,22 @@ export async function loadBudgetSpend(args: {
   tree: CategoryTree;
   now?: Date;
   maxLookbackPeriods?: number;
+  /**
+   * Count only the transactions this user may see: shared ones and their own.
+   * For output addressed to one member, such as the weekly digest. A
+   * 'personal', 'partner' or 'business' budget otherwise sums every member's
+   * private rows.
+   */
+  viewerUserId?: number;
 }): Promise<BudgetSpendResult> {
-  const { budget, tree } = args;
-  const householdScope = { householdId: budget.householdId };
+  const { budget, tree, viewerUserId } = args;
+  const householdScope: WhereOptions = {
+    householdId: budget.householdId,
+    // Under Op.and, because `scopeWhereClause` may bring an Op.or of its own.
+    ...(viewerUserId === undefined
+      ? {}
+      : { [Op.and]: [{ [Op.or]: [{ visibility: 'shared' }, { createdByUserId: viewerUserId }] }] }),
+  };
   const now = args.now ?? new Date();
   const bounds = currentPeriodBounds(budget.period, now);
 
@@ -384,8 +397,10 @@ export type BudgetStatusItem = ProgressItem & {
 export async function loadBudgetStatuses(args: {
   budgets: BudgetSpendInput[];
   now?: Date;
+  /** See {@link loadBudgetSpend}. */
+  viewerUserId?: number;
 }): Promise<BudgetStatusItem[]> {
-  const { budgets } = args;
+  const { budgets, viewerUserId } = args;
   if (budgets.length === 0) return [];
   const now = args.now ?? new Date();
 
@@ -406,6 +421,7 @@ export async function loadBudgetStatuses(args: {
         budget,
         tree: treeByHousehold.get(budget.householdId)!,
         now,
+        viewerUserId,
       });
       const elapsed = periodElapsedPercent(now, bounds);
       return {

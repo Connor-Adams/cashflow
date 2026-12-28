@@ -49,6 +49,7 @@ const baseData: WeeklyDigestData = {
     {
       budgetId: 1,
       name: 'Total',
+      period: 'monthly',
       amount: 500,
       spent: 350,
       remaining: 150,

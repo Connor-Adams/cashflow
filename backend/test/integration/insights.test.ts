@@ -207,6 +207,13 @@ test('GET /api/insights?type= filters by insight type', async () => {
   // run tests. The seeded fixtures only produce that one type, so seed a second,
   // distinct type directly — otherwise the filter has nothing to isolate against.
   const models = await import('../../src/models');
+  const spikeTxnId = await createTransaction(
+    primaryHouseholdId,
+    primaryAccountId,
+    new Date().toISOString().slice(0, 10),
+    'SpikeShop',
+    -10,
+  );
   await models.Insight.create({
     householdId: primaryHouseholdId,
     userId: primaryUserId,
@@ -218,7 +225,8 @@ test('GET /api/insights?type= filters by insight type', async () => {
     entityId: null,
     status: 'open',
     fingerprint: 'seed:type-filter:merchant_spend_spike',
-    metadata: {},
+    // Without its contributing ids a spike is hidden from every member.
+    metadata: { transactionIds: [spikeTxnId] },
     detectedAt: new Date(),
   });
 
@@ -302,33 +310,48 @@ test('PATCH /api/insights/:id 404s when targeting another household', async () =
 
 // ---- Settlement imbalance end-to-end ------------------------------------
 
-test('POST /api/insights/run picks up settlement imbalance from partner_settlements', async () => {
+test('POST /api/insights/run reports the partner balance, not the settlement rows', async () => {
   const models = await import('../../src/models');
+  const settlementInsight = async () => {
+    const run = await primaryAgent.post('/api/insights/run');
+    assert.equal(run.status, 200);
+    const list = await primaryAgent.get('/api/insights?status=open&type=settlement_imbalance');
+    return (list.body.data as Array<{ metadata: { netAmount: number; direction: string } }>)[0];
+  };
+
+  // The contact's half of a purchase the user paid for.
+  const splitTxnId = await createTransaction(
+    primaryHouseholdId,
+    primaryAccountId,
+    '2026-05-01',
+    'Hotel',
+    -1400,
+  );
+  await models.Transaction.update(
+    {
+      ownershipType: 'contact',
+      ownershipContactId: primaryContactId,
+      myShareAmount: '-700.0000',
+      partnerShareAmount: '-700.0000',
+    },
+    { where: { id: splitTxnId } },
+  );
+  const owed = await settlementInsight();
+  assert.ok(owed, 'expected settlement_imbalance insight');
+  assert.equal(owed.metadata.netAmount, 700);
+  assert.equal(owed.metadata.direction, 'partner_owes_you');
+
+  // Paying it off clears the insight instead of raising the opposite one.
   await models.PartnerSettlement.create({
     householdId: primaryHouseholdId,
     contactId: primaryContactId,
-    direction: 'i_paid_partner',
+    direction: 'partner_paid_me',
     currency: 'CAD',
-    amount: '500.0000',
-    settledDate: '2026-05-01',
-    notes: null,
-  });
-  await models.PartnerSettlement.create({
-    householdId: primaryHouseholdId,
-    contactId: primaryContactId,
-    direction: 'i_paid_partner',
-    currency: 'CAD',
-    amount: '200.0000',
+    amount: '700.0000',
     settledDate: '2026-05-02',
     notes: null,
   });
-  const run = await primaryAgent.post('/api/insights/run');
-  assert.equal(run.status, 200);
-  const list = await primaryAgent.get('/api/insights');
-  const settlement = (list.body.data as Array<{ type: string; metadata: { netAmount: number } }>)
-    .find((i) => i.type === 'settlement_imbalance');
-  assert.ok(settlement, 'expected settlement_imbalance insight');
-  assert.equal(settlement!.metadata.netAmount, 700);
+  assert.equal(await settlementInsight(), undefined);
 });
 
 // Make unused variables visible to satisfy lint

@@ -134,10 +134,11 @@ async function createTxn(
 /** Insight-shaped literal: only the three fields the filter reads. */
 function insight(
   label: string,
-  fields: { entityType?: string | null; entityId?: number | null; metadata?: unknown },
+  fields: { type?: string; entityType?: string | null; entityId?: number | null; metadata?: unknown },
 ) {
   return {
     label,
+    type: fields.type ?? 'cash_runway_low',
     entityType: fields.entityType ?? null,
     entityId: fields.entityId ?? null,
     metadata: fields.metadata ?? null,
@@ -207,7 +208,7 @@ test('the same rule holds for metadata.transactionIds, not just entityId', async
 });
 
 test('an insight with no backing transactions passes through to both partners', async () => {
-  // cash_runway_low / settlement_imbalance shape: a household-level fact.
+  // cash_runway_low shape: a household-level fact.
   const rows = [insight('runway', {})];
 
   assert.deepEqual(
@@ -217,6 +218,35 @@ test('an insight with no backing transactions passes through to both partners', 
   assert.deepEqual(
     (await filterInsightsVisibleTo(fakeReq(PARTNER), rows)).map((r) => r.label),
     ['runway'],
+  );
+});
+
+test('an aggregate finding that does not name its transactions is hidden from everyone', async () => {
+  // Rows stored before the detectors recorded contributing ids. The title
+  // names a merchant or category and nothing says whose spend it was.
+  const shared = await createTxn(ME, 'shared');
+  const rows = [
+    insight('spike', { type: 'merchant_spend_spike', metadata: { currentIds: [shared] } }),
+    insight('trend', { type: 'category_trend' }),
+    insight('category', { type: 'unusual_category_spend', metadata: {} }),
+    // entityId alone covers this month only, not the months it is compared with.
+    insight('recurring', {
+      type: 'recurring_increase',
+      entityType: 'transaction',
+      entityId: shared,
+      metadata: { supportingTransactionIds: [shared] },
+    }),
+    insight('refreshed', { type: 'merchant_spend_spike', metadata: { transactionIds: [shared] } }),
+  ];
+
+  assert.deepEqual(
+    (await filterInsightsVisibleTo(fakeReq(ME), rows)).map((r) => r.label),
+    ['refreshed'],
+  );
+  assert.deepEqual(
+    await filterInsightsVisibleTo(fakeReq(ME), rows.slice(0, 1)),
+    [],
+    'also when no row in the batch names a transaction',
   );
 });
 

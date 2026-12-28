@@ -56,6 +56,14 @@ const TAB_ITEMS: TabItem[] = [
   { value: 'dismissed', label: 'Dismissed' },
 ]
 
+/** Each tab asks the server for its own review state: the response is capped, so
+ *  filtering a mixed list here would drop rows that never made it into it. */
+const ENDPOINT: Record<TabKey, string> = {
+  inbox: '/api/large-purchases/inbox',
+  reviewed: '/api/large-purchases/all?status=reviewed',
+  dismissed: '/api/large-purchases/all?status=dismissed',
+}
+
 const COLUMN_COUNT = 6
 
 /** Checklist fields shown in the review dialog. */
@@ -107,6 +115,7 @@ export function LargePurchasesPage() {
   const { showToast } = useToast()
   const [tab, setTab] = useState<TabKey>('inbox')
   const [rows, setRows] = useState<LargePurchaseRowView[]>([])
+  const [total, setTotal] = useState(0)
   const [threshold, setThreshold] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState<string | null>(null)
@@ -114,37 +123,20 @@ export function LargePurchasesPage() {
   const [form, setForm] = useState<ReviewFormState | null>(null)
   const [saving, setSaving] = useState(false)
 
-  const endpointForTab = useCallback((which: TabKey): string => {
-    switch (which) {
-      case 'inbox':
-        return '/api/large-purchases/inbox'
-      case 'reviewed':
-      case 'dismissed':
-        // All endpoint, then we filter in the response to show only the right status.
-        return '/api/large-purchases/all'
-    }
-  }, [])
-
   const refresh = useCallback(async () => {
     setLoading(true)
     setErr(null)
     try {
-      const res = await getJson<LargePurchaseListResponse>(endpointForTab(tab))
+      const res = await getJson<LargePurchaseListResponse>(ENDPOINT[tab])
       setThreshold(res.threshold)
-      // For inbox tab the API already filters; for reviewed/dismissed we filter here.
-      if (tab === 'reviewed') {
-        setRows(res.data.filter((r) => r.review.status === 'reviewed'))
-      } else if (tab === 'dismissed') {
-        setRows(res.data.filter((r) => r.review.status === 'dismissed'))
-      } else {
-        setRows(res.data)
-      }
+      setRows(res.data)
+      setTotal(res.total)
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Failed to load')
     } finally {
       setLoading(false)
     }
-  }, [tab, endpointForTab])
+  }, [tab])
 
   useEffect(() => {
     void refresh()
@@ -219,38 +211,10 @@ export function LargePurchasesPage() {
           items={TAB_ITEMS}
         />
 
-        {tab === 'inbox' && (
-          <div role="tabpanel">
-            <PurchaseTable
-              rows={rows}
-              loading={loading}
-              err={err}
-              onReview={openReview}
-            />
-          </div>
-        )}
-
-        {tab === 'reviewed' && (
-          <div role="tabpanel">
-            <PurchaseTable
-              rows={rows}
-              loading={loading}
-              err={err}
-              onReview={openReview}
-            />
-          </div>
-        )}
-
-        {tab === 'dismissed' && (
-          <div role="tabpanel">
-            <PurchaseTable
-              rows={rows}
-              loading={loading}
-              err={err}
-              onReview={openReview}
-            />
-          </div>
-        )}
+        <div role="tabpanel">
+          <PurchaseTable rows={rows} loading={loading} err={err} onReview={openReview} />
+          {!loading && !err && <CapNotice shown={rows.length} total={total} />}
+        </div>
       </Card>
 
       {reviewing && form && (
@@ -264,6 +228,16 @@ export function LargePurchasesPage() {
         />
       )}
     </>
+  )
+}
+
+/** Says so when the server's row cap cut the list short. */
+function CapNotice({ shown, total }: { shown: number; total: number }) {
+  if (total <= shown) return null
+  return (
+    <p className="mt-3 text-sm text-muted-foreground">
+      Showing the {shown} largest of {total}.
+    </p>
   )
 }
 

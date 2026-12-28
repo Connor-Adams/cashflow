@@ -373,6 +373,28 @@ test('GET /all includes reviewed and dismissed (not just pending)', async () => 
   assert.ok(ids.includes(dismissedTxn), 'dismissed should appear in all');
 });
 
+test('the row cap applies after the review state, not before it', async () => {
+  // Bigger than everything else in this file, and already handled.
+  const reviewedTxn = await createTransaction(
+    primaryHouseholdId,
+    primaryAccountId,
+    '2026-06-16',
+    -90000,
+  );
+  await primaryAgent
+    .patch(`/api/transactions/${reviewedTxn}/large-purchase-review`)
+    .send({ status: 'reviewed' });
+
+  const inbox = await primaryAgent.get('/api/large-purchases/inbox?limit=1');
+  assert.equal(inbox.status, 200);
+  assert.equal(inbox.body.count, 1, 'the reviewed row must not use up the only slot');
+  assert.equal(inbox.body.data[0].review.status, 'pending');
+  assert.ok(inbox.body.total > 1, 'total counts every purchase still waiting');
+
+  const reviewed = await primaryAgent.get('/api/large-purchases/all?status=reviewed&limit=1');
+  assert.deepEqual((reviewed.body.data as { id: number }[]).map((r) => r.id), [reviewedTxn]);
+});
+
 // ---- Cross-household isolation -----------------------------------------------
 
 test('GET endpoints scope to the requesting household', async () => {
