@@ -83,6 +83,14 @@ router.get('/classification-queue', async (req, res, next) => {
       ? await Transaction.findAll({ where: { id: { [Op.in]: linkedIds } } })
       : [];
     const linkedById = new Map(linkedTxns.map((t) => [t.id, t]));
+    // A draw the caller received is theirs to classify even when the corp leg is
+    // private to the other member. The pair stays; that leg goes out unnamed.
+    const namedIds = new Set(
+      (await Transaction.findAll({
+        where: { ...visibleTransactionWhere(req), id: { [Op.in]: linkedIds } },
+        attributes: ['id'],
+      })).map((t) => t.id),
+    );
     const corpDistributions: Array<{ personal: Transaction; corp: Transaction }> = [];
     for (const leg of personalLegs) {
       const other = linkedById.get(leg.linkedTransactionId as number);
@@ -125,7 +133,10 @@ router.get('/classification-queue', async (req, res, next) => {
     res.json({
       corpDistributions: corpDistributions.map((d) => ({
         personal: slim(d.personal as Transaction),
-        corp: slim(d.corp as Transaction),
+        corp: {
+          ...slim(d.corp as Transaction),
+          ...(namedIds.has(d.corp.id) ? {} : { merchantClean: null, accountName: null }),
+        },
       })),
       payroll: payroll.map(slim),
     });
