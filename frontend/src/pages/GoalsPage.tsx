@@ -11,6 +11,7 @@ import { Input } from '@connor-adams/designsystem'
 import { Label } from '@connor-adams/designsystem'
 import { NativeSelect } from '@connor-adams/designsystem'
 import { PageHeader } from '@/components/ui/page-header'
+import { LoadErrorAlert } from '@/components/LoadErrorAlert'
 import { SectionHeader } from '@/components/ui/section-header'
 import { SkeletonRow } from '@/lib/ds-extras'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@connor-adams/designsystem'
@@ -234,9 +235,13 @@ export function GoalsPage() {
   const [editAttempted, setEditAttempted] = useState(false)
   const [statusFilter, setStatusFilter] = useState<FinancialGoalStatus | ''>('active')
   const [loading, setLoading] = useState(true)
+  // Why the last load failed. Kept apart from an empty list: "No goals yet."
+  // over a failed request tells the user their goals are gone.
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   const loadGoals = useCallback(async () => {
     setLoading(true)
+    setLoadError(null)
     try {
       const path = statusFilter
         ? `/api/goals?status=${encodeURIComponent(statusFilter)}`
@@ -261,8 +266,8 @@ export function GoalsPage() {
         if (entry) map[entry[0]] = entry[1]
       }
       setProjections(map)
-    } catch {
-      // Surfaced via toast in handlers
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Server error')
     } finally {
       setLoading(false)
     }
@@ -420,9 +425,11 @@ export function GoalsPage() {
             </span>
           }
           description={
-            goals.length === 0
-              ? 'Add a goal below to start tracking progress.'
-              : `${goals.length} goal${goals.length === 1 ? '' : 's'} shown.`
+            loadError
+              ? undefined
+              : goals.length === 0
+                ? 'Add a goal below to start tracking progress.'
+                : `${goals.length} goal${goals.length === 1 ? '' : 's'} shown.`
           }
           actions={
             <Label htmlFor="goals-status-filter" className="text-sm">
@@ -444,7 +451,11 @@ export function GoalsPage() {
             </Label>
           }
         />
-        {!loading && goals.length === 0 ? (
+        {loadError ? (
+          <LoadErrorAlert title="Couldn't load goals" onRetry={() => void loadGoals()}>
+            {loadError}
+          </LoadErrorAlert>
+        ) : !loading && goals.length === 0 ? (
           <EmptyState
             title="No goals yet."
             description="Add a target below — emergency fund, sinking fund, or upcoming expense."
