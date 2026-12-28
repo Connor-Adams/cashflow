@@ -46,6 +46,14 @@ describe('CorporateActionForm', () => {
     expect(screen.queryByLabelText('New security')).not.toBeInTheDocument()
   })
 
+  it('Merger explains that the cost base moves to the new shares', () => {
+    render(<CorporateActionForm securityId={1} accounts={accounts} onSubmitted={vi.fn()} />)
+    open()
+    setType('merger')
+    expect(screen.getByLabelText('Cash per share received (optional)')).toBeInTheDocument()
+    expect(screen.getByText(/take over the old cost base, with no gain or loss/i)).toBeInTheDocument()
+  })
+
   it('allocation 1.5 shows the inline error and disables submit', async () => {
     render(<CorporateActionForm securityId={1} accounts={accounts} onSubmitted={vi.fn()} />)
     open()

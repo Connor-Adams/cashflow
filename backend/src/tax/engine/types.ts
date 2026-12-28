@@ -333,7 +333,14 @@ export type RateTable = {
     ympe: Decimal;
     yampe: Decimal;
     basicExemption: Decimal;
+    /** Total first-tier employee rate: base plus first additional. */
     employeeRate: Decimal;
+    /**
+     * The base part of `employeeRate`, the only part credited on L30800/L31000. The
+     * rest is enhanced CPP, which is deducted. Per year because the base rate moved:
+     * 4.95% through 2026, 4.75% from 2027.
+     */
+    baseRate: Decimal;
     cpp2Rate: Decimal;
   };
   ei: {

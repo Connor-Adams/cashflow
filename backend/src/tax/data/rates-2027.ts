@@ -1,19 +1,23 @@
-// PROJECTED — NOT filing-grade. Re-derived 2026-10-02 from the PUBLISHED 2026
-// table (rates-2026.ts); earlier revisions indexed some amounts off the 2026
-// pre-announcement placeholders. A web check on 2026-10-02 found no CRA 2027
-// indexation yet (it uses CPI through Sept 2026, released 2026-10-19). CRA publishes the real 2027
-// indexation factor in ~Nov 2026 and Ontario follows in its own release; an
-// engineer MUST replace these numbers once both are out.
+// PUBLISHED — every indexed amount is the announced 2027 figure, read from the
+// pages below on 2026-12-28. This replaced a projection (2026 × an assumed 2.0%).
 //
-// Every indexed amount here is the 2026 value × INDEXATION_FACTOR_2027,
-// rounded half-up to the nearest dollar (CRA's convention). The factor is an
-// assumption, not an announcement — see the constant's comment.
+//   Federal amounts — CRA indexation table, 2027 column (factor 2.6%):
+//     https://www.canada.ca/en/revenue-agency/services/tax/individuals/frequently-asked-questions-individuals/adjustment-personal-income-tax-benefit-amounts.html
+//   Ontario brackets and surtax, health premium, CPP, EI — CRA T4032-ON,
+//   effective 2027-01-01 (Ontario factor 2.1%):
+//     https://www.canada.ca/en/revenue-agency/services/forms-publications/payroll/t4032-payroll-deductions-tables/t4032on-jan/t4032on-january-general-information.html
+//   Ontario credits — CRA Form TD1ON 2027:
+//     https://www.canada.ca/content/dam/cra-arc/formspubs/pbg/td1on/td1on-27e.pdf
+//   RRSP dollar limit, YMPE, YAMPE — CRA limits page:
+//     https://www.canada.ca/en/revenue-agency/services/tax/registered-plans-administrators/pspa/mp-rrsp-dpsp-tfsa-limits-ympe.html
 //
-// What is NOT indexed (and therefore copied from 2026 verbatim):
+// What is NOT indexed, and so equals 2026:
 //   - tax RATES (federal + ON brackets, corp T2, dividend gross-up/DTC, AMT
-//     rate, clawback rates) — these only move by legislation. Two already have:
-//     the ON small business rate (2.2%) and the ON non-eligible dividend tax
-//     credit (1.9863%), both enacted by S.O. 2026, c. 2, Sch. 15.
+//     rate, clawback rates) — these only move by legislation. Three did: the ON
+//     small business rate (2.2%) and the ON non-eligible dividend tax credit
+//     (1.9863%), both enacted by S.O. 2026, c. 2, Sch. 15, and the base CPP rate
+//     (4.95% → 4.75%). Budget 2026's tax measures list no change to any other:
+//     https://budget.canada.ca/2026/report-rapport/tm-mf-en.html
 //   - statutorily fixed dollar amounts: CPP basic exemption ($3,500), the
 //     federal pension income amount ($2,000), FHSA limits ($8,000/$40,000),
 //     the donation first-tier threshold ($200), the capital-gains inclusion
@@ -21,63 +25,57 @@
 //   - ON's top two bracket thresholds ($150,000 / $220,000), which Ontario
 //     does not index.
 //   - the ON health premium bands, which are fixed statutory amounts.
-//
-// Caveat on CPP/EI/RRSP: YMPE, YAMPE, the EI maximum insurable earnings and
-// the RRSP dollar limit track average *wage* growth, not CPI. They are indexed
-// by the same factor here as a rough proxy; expect them to be the least
-// accurate numbers in this table.
 import { D } from '../util/decimal';
 import type { RateTable } from '../engine/types';
 
 /**
- * Assumed 2027 indexation factor (2.0%).
- *
- * CRA's factor is derived from the CPI average for the 12 months ending
- * 30 September of the prior year and is announced in November. As of the date
- * this file was written that announcement has not happened, so 2.0% is a
- * placeholder near the Bank of Canada's inflation target. Change this constant
- * (and re-derive every `× factor` amount below) when the real figure lands.
+ * Published 2027 indexation factors: federal 2.6% (CRA indexation table), Ontario
+ * 2.1% (CRA T4127, 124th edition, Table 8.1). Reference values — the amounts below
+ * are the published ones, not `2026 × factor`, because governments index the
+ * unrounded prior amount and the two can differ by a dollar.
+ * https://www.canada.ca/en/revenue-agency/services/forms-publications/payroll/t4127-payroll-deductions-formulas/t4127-jan/t4127-jan-payroll-deductions-formulas-computer-programs.html
  */
-export const INDEXATION_FACTOR_2027 = 1.02;
+export const INDEXATION_FACTOR_2027 = 1.026;
+export const INDEXATION_FACTOR_ONTARIO_2027 = 1.021;
 
 export const RATES_2027: RateTable = {
-  // 2027 figures are not published; this table is 2026 indexed forward
-  provenance: 'projected',
+  provenance: 'published',
   year: 2027,
-  // 2026 thresholds × 1.02. Rates unchanged — 14% lowest rate is Bill C-4,
-  // already fully phased in as of 2026.
+  // CRA indexation table (2027) and T4032-ON 2027, Chart 1. Rates unchanged — the
+  // 14% lowest rate is Bill C-4, fully phased in as of 2026.
   federalBrackets: [
-    { upTo: D('59693'), rate: D('0.14') },
-    { upTo: D('119386'), rate: D('0.205') },
-    { upTo: D('185069'), rate: D('0.26') },
-    { upTo: D('263652'), rate: D('0.29') },
+    { upTo: D('60044'), rate: D('0.14') },
+    { upTo: D('120088'), rate: D('0.205') },
+    { upTo: D('186157'), rate: D('0.26') },
+    { upTo: D('265203'), rate: D('0.29') },
     { upTo: null, rate: D('0.33') },
   ],
-  // ON: lower two thresholds indexed; $150,000 and $220,000 are not indexed by
-  // statute and stay put.
+  // T4032-ON 2027, Chart 2. $150,000 and $220,000 are not indexed by statute.
   provincialBrackets: [
-    { upTo: D('54969'), rate: D('0.0505') },
-    { upTo: D('109941'), rate: D('0.0915') },
+    { upTo: D('55023'), rate: D('0.0505') },
+    { upTo: D('110049'), rate: D('0.0915') },
     { upTo: D('150000'), rate: D('0.1116') },
     { upTo: D('220000'), rate: D('0.1216') },
     { upTo: null, rate: D('0.1316') },
   ],
-  basicPersonalAmountFederal: D('16781'), // 16452 × 1.02
+  // Federal credit amounts here and below — CRA indexation table (2027).
+  basicPersonalAmountFederal: D('16879'),
   // Phaseout runs between the bottom of the 4th and 5th federal brackets.
-  bpaFederalPhaseoutStart: D('185069'),
-  bpaFederalPhaseoutEnd: D('263652'),
-  bpaFederalMin: D('15126'), // 14829 × 1.02
-  basicPersonalAmountOntario: D('13249'), // 12989 × 1.02
-  spousalAmountFederal: D('16781'), // tracks the federal BPA
-  spousalAmountOntario: D('11250'), // 11029 × 1.02
-  ageAmountFederal: D('9392'), // 9208 × 1.02
-  ageAmountOntario: D('6469'), // 6342 × 1.02
+  bpaFederalPhaseoutStart: D('186157'),
+  bpaFederalPhaseoutEnd: D('265203'),
+  bpaFederalMin: D('15214'),
+  // Ontario credit amounts here and below — Form TD1ON 2027.
+  basicPersonalAmountOntario: D('13261'), // line 1
+  spousalAmountFederal: D('16879'), // tracks the federal BPA
+  spousalAmountOntario: D('11261'), // line 5
+  ageAmountFederal: D('9448'),
+  ageAmountOntario: D('6475'), // line 2
   ageAmountAge: 65,
-  ageAmountFederalThreshold: D('47361'), // 46432 × 1.02
-  ageAmountOntarioThreshold: D('48154'), // 47210 × 1.02
+  ageAmountFederalThreshold: D('47639'),
+  ageAmountOntarioThreshold: D('48202'), // line 2
   ageAmountFederalClawbackRate: D('0.15'),
   ageAmountOntarioClawbackRate: D('0.15'),
-  employmentAmountFederal: D('1531'), // 1501 × 1.02
+  employmentAmountFederal: D('1540'),
   dividendGrossUpEligible: D('0.38'),
   dividendGrossUpNonEligible: D('0.15'),
   dtcFederalEligible: D('0.150198'),
@@ -87,29 +85,31 @@ export const RATES_2027: RateTable = {
   // of the gross-up for years ending after 2026-12-31 = 1.9863% of the grossed-up
   // dividend (was 22.895% / 2.9863%). Verified 2026-10-23 against the Royal Assent text.
   dtcOntarioNonEligible: D('0.019863'),
-  // CPP: wage-indexed in reality; CPI factor used as a proxy. Rates are the
-  // legislated steady-state (base 5.95% + CPP2 4.00%).
+  // CPP — T4032-ON 2027. The base rate is cut from 4.95% to 4.75% (combined 9.9% →
+  // 9.5%) from 2027-01-01; the first additional 1% and CPP2 4% are unchanged, so
+  // the total rate is 5.75%. Maximums: 3,477 base + 732 first additional + 428 CPP2.
   cpp: {
-    ympe: D('76092'), // 74600 × 1.02 — PROXY
-    yampe: D('86700'), // 85000 × 1.02 — PROXY
+    ympe: D('76700'),
+    yampe: D('87400'),
     basicExemption: D('3500'), // fixed by statute
-    employeeRate: D('0.0595'),
+    employeeRate: D('0.0575'),
+    baseRate: D('0.0475'),
     cpp2Rate: D('0.04'),
   },
-  // EI: MIE is wage-indexed; rate is set annually by the EI Commission and is
-  // carried forward from 2026 for want of an announcement.
+  // EI — T4032-ON 2027. Maximum employee premium 1,161.12.
   ei: {
-    maxInsurable: D('70278'), // 68900 × 1.02 — PROXY
-    employeeRate: D('0.0163'), // carried from 2026
+    maxInsurable: D('70800'),
+    employeeRate: D('0.0164'),
   },
   capitalGainsInclusion: D('0.5'),
   capitalGainsInclusionHigh: D('0.5'),
   capitalGainsInclusionThreshold: D('250000'), // fixed
+  // T4032-ON 2027
   onSurtaxBands: [
-    { threshold: D('5934'), rate: D('0.20') }, // 5818 × 1.02
-    { threshold: D('7595'), rate: D('0.36') }, // 7446 × 1.02
+    { threshold: D('5940'), rate: D('0.20') },
+    { threshold: D('7603'), rate: D('0.36') },
   ],
-  // ON health premium bands are fixed statutory amounts — copied verbatim.
+  // Fixed statutory amounts, unchanged in T4032-ON 2027.
   ontarioHealthPremium: [
     { upTo: D('20000'), flat: D('0'), marginalRate: D('0') },
     { upTo: D('25000'), flat: D('0'), marginalRate: D('0.06') },
@@ -129,28 +129,30 @@ export const RATES_2027: RateTable = {
   donationLowRateOntario: D('0.0505'),
   donationHighRateOntario: D('0.1116'),
   medicalThresholdPercent: D('0.03'),
-  medicalThresholdCap: D('2948'), // 2890 × 1.02
-  rrspAnnualLimit: D('34486'), // 33810 × 1.02 — PROXY (wage-indexed in reality)
+  medicalThresholdCap: D('2966'),
+  rrspAnnualLimit: D('35390'), // CRA MP/RRSP/DPSP/TFSA limits and YMPE page
   fhsaLifetimeLimit: D('40000'), // fixed
-  dtcBaseFederal: D('10548'), // 10341 × 1.02
-  dtcSupplementFederal: D('6153'), // 6032 × 1.02
-  dtcSupplementThreshold: D('3604'), // 3533 × 1.02
-  dtcBaseOntario: D('10704'), // 10494 × 1.02
-  caregiverAmountFederalInfirmAdult: D('8948'), // 8773 × 1.02
-  caregiverThresholdFederal: D('21013'), // 20601 × 1.02
+  dtcBaseFederal: D('10610'),
+  dtcSupplementFederal: D('6189'),
+  dtcSupplementThreshold: D('3625'),
+  dtcBaseOntario: D('10714'), // line 4
+  caregiverAmountFederalInfirmAdult: D('9001'),
+  caregiverThresholdFederal: D('21136'),
   pensionIncomeAmountCap: D('2000'), // fixed by statute, never indexed
-  pensionIncomeAmountCapOntario: D('1832'), // 1796 × 1.02
-  oasClawbackThreshold: D('97229'), // 95323 × 1.02
+  pensionIncomeAmountCapOntario: D('1834'), // line 3
+  oasClawbackThreshold: D('97801'),
   oasClawbackRate: D('0.15'),
   fhsaAnnualLimit: D('8000'), // fixed
   amtRate: D('0.205'),
-  amtExemption: D('185069'), // bottom of the 4th federal bracket
+  amtExemption: D('186157'), // bottom of the 4th federal bracket
   amtCapGainsInclusion: D('1'),
   amtNonRefCreditFraction: D('0.5'),
   amtDtcFraction: D('0'),
   sources: [
-    { name: 'CRA indexation announcement — 2027 NOT YET PUBLISHED (values projected)', url: 'https://www.canada.ca/en/revenue-agency/services/tax/individuals/frequently-asked-questions-individuals/adjustment-personal-income-tax-benefit-amounts.html' },
-    { name: 'ON Min of Finance personal income tax rates — 2027 TBD', url: 'https://www.fin.gov.on.ca/en/tax/pit/rates.html' },
+    { name: 'CRA indexation adjustment for personal income tax and benefit amounts (2027)', url: 'https://www.canada.ca/en/revenue-agency/services/tax/individuals/frequently-asked-questions-individuals/adjustment-personal-income-tax-benefit-amounts.html' },
+    { name: 'CRA T4032-ON Payroll Deductions Tables, effective 2027-01-01 (Ontario brackets and surtax, CPP, EI)', url: 'https://www.canada.ca/en/revenue-agency/services/forms-publications/payroll/t4032-payroll-deductions-tables/t4032on-jan/t4032on-january-general-information.html' },
+    { name: 'CRA Form TD1ON 2027 (Ontario personal tax credits)', url: 'https://www.canada.ca/content/dam/cra-arc/formspubs/pbg/td1on/td1on-27e.pdf' },
+    { name: 'CRA MP, DB, RRSP, DPSP, ALDA and TFSA limits, YMPE and YAMPE (2027)', url: 'https://www.canada.ca/en/revenue-agency/services/tax/registered-plans-administrators/pspa/mp-rrsp-dpsp-tfsa-limits-ympe.html' },
     { name: 'S.O. 2026, c. 2 (Bill 97), Sch. 15 — ON small business rate 2.2%, ON non-eligible DTC 1.9863% from 2027', url: 'https://www.ola.org/en/legislative-business/bills/parliament-44/session-1/bill-97' },
   ],
 

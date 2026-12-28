@@ -78,7 +78,7 @@ const FIELD_SPEC: Record<
     recipient: true,
     allocation: false,
     cash: true,
-    help: 'Source holding is disposed; cash received counts as proceeds.',
+    help: 'The new shares take over the old cost base, with no gain or loss. Cash lowers that cost base; only cash above it is a gain. Not for a taxable exchange.',
   },
   return_of_capital: {
     shares: false,
