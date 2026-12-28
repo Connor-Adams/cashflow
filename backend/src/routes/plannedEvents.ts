@@ -9,9 +9,10 @@ import {
   type PlannedEventSource,
   type PlannedEventStatus,
 } from '../models/PlannedEvent';
-import { Account, Transaction } from '../models';
+import { Account, Transaction, sequelize } from '../models';
 import { currentAuth } from '../auth/middleware';
 import { householdWhere } from '../auth/scope';
+import { splitSeriesAt } from '../forecast/splitSeries';
 
 const router = Router();
 
@@ -525,6 +526,52 @@ router.post('/', async (req, res, next) => {
   }
 });
 
+/**
+ * Mark one date of a recurring event as paid or skipped. That date becomes a
+ * row of its own carrying the outcome, and the series moves past it. Earlier
+ * dates that are still open stay open, also as a row of their own.
+ *
+ * Returns the row `id` after the change, or null when the series no longer
+ * falls on `date`: a second click, or someone else marked it first. The row
+ * lock makes the second of two simultaneous requests see the first one's work.
+ */
+async function markOccurrence(
+  id: number,
+  date: string,
+  outcome: NormalizedPlannedEventPatch
+): Promise<PlannedEvent | null> {
+  return sequelize.transaction(async (transaction) => {
+    const row = await PlannedEvent.findByPk(id, {
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    const split = row?.recurrenceRule
+      ? splitSeriesAt({ expectedDate: row.expectedDate, recurrenceRule: row.recurrenceRule }, date)
+      : null;
+    if (!row || !split) return null;
+
+    const occurrence = { ...outcome, expectedDate: date, recurrenceRule: null };
+    // The row keeps its id for the part that is still open.
+    const open = split.after ?? split.before;
+    if (!open) return row.update(occurrence, { transaction });
+
+    const { id: _id, createdAt: _c, updatedAt: _u, ...copy } = row.get({ plain: true });
+    const newRow = { ...copy, linkedTransactionId: null };
+    await PlannedEvent.create({ ...newRow, ...occurrence }, { transaction });
+    if (split.before && split.after) {
+      await PlannedEvent.create({ ...newRow, ...split.before }, { transaction });
+    }
+    return row.update(open, { transaction });
+  });
+}
+
+/**
+ * PUT /api/planned-events/:id
+ *
+ * On a recurring event, `posted` and `skipped` are the outcome of a single
+ * date, named by `occurrenceDate`. The other fields in the body then describe
+ * that date only. `ignored` and `cancelled` still apply to the whole series.
+ */
 router.put('/:id', async (req, res, next) => {
   try {
     const id = parseInt(req.params.id, 10);
@@ -568,6 +615,40 @@ router.put('/:id', async (req, res, next) => {
         res.status(400).json({ error: txnErr });
         return;
       }
+    }
+
+    const occurrenceDate = body.occurrenceDate == null ? null : String(body.occurrenceDate);
+    if (occurrenceDate !== null && !ISO_DATE_RE.test(occurrenceDate)) {
+      res.status(400).json({ error: 'occurrenceDate must be YYYY-MM-DD' });
+      return;
+    }
+    const alreadyMarked = {
+      error: `${row.name} is no longer open on ${occurrenceDate}. It may already have been marked.`,
+    };
+    if (
+      (patch.status === 'posted' || patch.status === 'skipped') &&
+      patch.status !== row.status &&
+      row.recurrenceRule
+    ) {
+      if (occurrenceDate === null) {
+        res.status(400).json({
+          error: `occurrenceDate is required to mark one date of a recurring event as ${patch.status}`,
+        });
+        return;
+      }
+      const updated = await markOccurrence(row.id, occurrenceDate, patch);
+      if (!updated) {
+        res.status(409).json(alreadyMarked);
+        return;
+      }
+      res.json(serializePlannedEvent(updated));
+      return;
+    }
+    // The series may have ended since the caller loaded it, leaving a row for a
+    // different date than the one they are looking at.
+    if (occurrenceDate !== null && !row.recurrenceRule && occurrenceDate !== row.expectedDate) {
+      res.status(409).json(alreadyMarked);
+      return;
     }
 
     if (patch.accountId !== undefined) row.set('accountId', patch.accountId);

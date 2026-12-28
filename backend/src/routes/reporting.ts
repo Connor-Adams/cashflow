@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { Op } from 'sequelize';
 import { Account, Transaction, Label, PlannedEvent, FinanceEvent } from '../models';
 import { serializeSubscription } from '../expectations/subscriptionMapper';
+import { expandRecurrence } from '../forecast/expandRecurrence';
 import { balanceAtDate } from '../networth/balanceAtDate';
 import {
   buildNetWorthAt,
@@ -802,6 +803,14 @@ router.get('/recurring', async (req, res, next) => {
     }
 
     for (const pe of plannedEvents) {
+      // Marking a later date splits off the earlier ones as a finished series.
+      const series = {
+        id: pe.id,
+        expectedDate: pe.expectedDate,
+        recurrenceRule: pe.recurrenceRule,
+        status: 'planned' as const,
+      };
+      if (expandRecurrence(series, today, '9999-12-31').length === 0) continue;
       items.push({
         id: `pe-${pe.id}`,
         name: pe.name,

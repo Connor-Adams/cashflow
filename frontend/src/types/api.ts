@@ -1053,7 +1053,13 @@ export type PlannedEventInput = {
 }
 
 /** PUT /api/planned-events/:id body shape — every field optional. */
-export type PlannedEventPatch = Partial<PlannedEventInput>
+export type PlannedEventPatch = Partial<PlannedEventInput> & {
+  /**
+   * The date being marked. Required to set a recurring event to `posted` or
+   * `skipped`: only that date is affected, and the series carries on.
+   */
+  occurrenceDate?: string
+}
 
 /**
  * One event row from GET /api/calendar/events. Mirrors `CalendarEventResponse`
@@ -1243,10 +1249,11 @@ export type ForecastEventDirection = 'in' | 'out' | 'neutral'
 
 /**
  * Source of a forecast occurrence row in GET /api/forecast.events.
- * 'planned_event' came from the planned_events table; 'recurring_detection'
- * was inferred from transaction history.
+ * 'planned_event' is a planned event the user can mark paid or skipped;
+ * 'subscription' is a tracked subscription, which they cannot;
+ * 'recurring_detection' was inferred from transaction history.
  */
-export type ForecastEventSource = 'planned_event' | 'recurring_detection'
+export type ForecastEventSource = 'planned_event' | 'subscription' | 'recurring_detection'
 
 /** One projected occurrence inside the forecast window. */
 export type ForecastEvent = {

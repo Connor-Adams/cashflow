@@ -1,12 +1,12 @@
 /**
- * The forecast must not project a recurring stream that has stopped. The rule
- * itself is unit-tested in forecastDetectIncome.test.ts; this pins that the
- * assembly applies it, to income and charges alike, as of the right day.
+ * DB-backed tests for which streams and planned rows the forecast projects. The
+ * ended-stream rule itself is unit-tested in forecastDetectIncome.test.ts.
  */
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { sequelize } from '../db';
-import { Account, Household, Transaction } from '../models';
+import { Account, Household, Transaction, User } from '../models';
+import { PlannedEvent } from '../models/PlannedEvent';
 import { resolveHouseholdToday } from '../time/householdToday';
 import { assembleForecast } from './assembleForecast';
 import { resetTestDb } from '../../test/helpers/resetTestDb';
@@ -58,4 +58,44 @@ test('a forecast that starts in the future does not treat active pay as ended', 
   await seedStream('EMPLOYER', 3000, [addDays(today, -31), addDays(today, -17), addDays(today, -3)]);
 
   assert.deepEqual(await projectedNames(addDays(today, 90), addDays(today, 120)), ['EMPLOYER']);
+});
+
+async function plan(over: Record<string, unknown>) {
+  const user = await User.create({
+    email: `${String(over.name)}@example.com`, displayName: 'U', globalRole: 'user',
+    passwordHash: 'x', passwordSalt: 'x', passwordParams: 'x',
+  } as never);
+  return PlannedEvent.create({
+    userId: user.id, householdId: HH, type: 'expense', amount: '1500', currency: 'CAD', ...over,
+  } as never);
+}
+
+test('a payment already marked paid does not come back as a detected charge', async () => {
+  // Rent is due on the 1st; January's was marked paid, so the next planned date
+  // is outside a 30-day window. The planned event still covers this merchant.
+  await seedStream('Rent', -1500, ['2026-10-01', '2026-11-01', '2026-12-01']);
+  await plan({ name: 'Rent', expectedDate: '2027-02-01', recurrenceRule: 'FREQ=MONTHLY' });
+  assert.deepEqual(await projectedNames('2026-12-28', '2027-01-27'), []);
+  assert.deepEqual(await projectedNames('2026-12-28', '2027-02-27'), ['Rent']);
+});
+
+test('a planned series that is over does not hide a detected charge', async () => {
+  await seedStream('Rent', -1500, ['2026-10-01', '2026-11-01', '2026-12-01']);
+  await plan({ name: 'Rent', expectedDate: '2026-01-01', recurrenceRule: 'FREQ=MONTHLY;UNTIL=20260601' });
+  assert.deepEqual(await projectedNames('2026-12-28', '2027-01-27'), ['Rent']);
+});
+
+test('subscriptions are told apart from planned events', async () => {
+  await plan({ name: 'Rent', expectedDate: '2027-01-01', recurrenceRule: 'FREQ=MONTHLY' });
+  await plan({
+    name: 'Netflix', kind: 'subscription', cadence: 'monthly', normalizedName: 'netflix',
+    expectedDate: '2027-01-12', nextExpectedDate: '2027-01-12',
+  });
+  const { occurrences } = await assembleForecast({
+    householdId: HH, dateFrom: '2026-12-28', dateTo: '2027-01-27', currency: 'CAD',
+  });
+  assert.deepEqual(
+    occurrences.map((o) => [o.sourceName, o.sourceType]),
+    [['Rent', 'planned_event'], ['Netflix', 'subscription']],
+  );
 });

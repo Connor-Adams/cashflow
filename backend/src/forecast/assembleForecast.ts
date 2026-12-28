@@ -45,6 +45,10 @@ const FORECAST_EXCLUDED_TYPES = new Set(['investment']);
 const RECURRING_LOOKBACK_DAYS = 180;
 const RECURRING_MIN_OCCURRENCES = 3;
 
+// How far past the window to look for the next date of a recurring planned
+// event. Covers anything that repeats at least yearly.
+const PLANNED_LOOKAHEAD_DAYS = 366;
+
 function addDaysIso(iso: string, days: number): string {
   const [y, m, d] = iso.split('-').map((p) => parseInt(p, 10));
   const ms = Date.UTC(y, m - 1, d) + days * MS_PER_DAY;
@@ -139,16 +143,27 @@ export async function assembleForecast(
   const openingBalance = summed.get(forecastCurrency) ?? 0;
 
   // ----- 3. PlannedEvent occurrences -------------------------------------
-  const plannedOccurrences = await gatherPlannedOccurrences({
+  const upcomingPlanned = await gatherPlannedOccurrences({
     householdId,
     currency: forecastCurrency,
     from: dateFrom,
-    to: dateTo,
+    to: addDaysIso(dateTo, PLANNED_LOOKAHEAD_DAYS),
     accountId: accountIdFilter,
   });
+  const plannedOccurrences = upcomingPlanned.filter((o) => o.date <= dateTo);
 
+  // Planned rows that stand in for a detected stream of the same name. A
+  // recurring one counts even when its next date is after the window: this
+  // month's payment may just have been marked paid, and detection must not
+  // project it again.
   const plannedRows = [
-    ...new Map(plannedOccurrences.map((o) => [o.row.id, o.row])).values(),
+    ...new Map(
+      upcomingPlanned
+        .filter(
+          (o) => o.date <= dateTo || o.row.recurrenceRule || o.row.kind === 'subscription',
+        )
+        .map((o) => [o.row.id, o.row]),
+    ).values(),
   ];
 
   const allOccurrences: ForecastOccurrence[] = [];
@@ -159,7 +174,7 @@ export async function assembleForecast(
       date,
       amount,
       direction: directionOfPlannedEvent(row.type),
-      sourceType: 'planned_event',
+      sourceType: row.kind === 'subscription' ? 'subscription' : 'planned_event',
       sourceId: row.id,
       sourceName: row.name,
       accountId: row.accountId,
