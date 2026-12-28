@@ -286,6 +286,23 @@ test('buildNetWorthAt: openingBalanceSet=true when opening set or no txns', asyn
   assert.equal(row2?.openingBalanceSet, true);
 });
 
+test('buildNetWorthAt: carries the stored opening balance and date on the default-currency row only', async () => {
+  const acc = await seedAcc({ accountType: 'checking', opening: 1000 });
+  acc.set('openingBalanceDate', '2025-12-31');
+  await acc.save();
+  await seedTxn(acc.id, '2026-01-10', 50);
+  await seedTxn(acc.id, '2026-01-11', 20, 'USD');
+
+  const result = await agg.buildNetWorthAt('2026-02-01', [acc.id], stubFx);
+  const opening = result.breakdown.assets
+    .map((r) => [r.currency, r.openingBalance, r.openingBalanceDate])
+    .sort();
+  assert.deepEqual(opening, [
+    ['CAD', 1000, '2025-12-31'],
+    ['USD', null, null],
+  ]);
+});
+
 test('monthEndDatesInRange: returns last day of each month in range, inclusive', () => {
   assert.deepEqual(
     agg.monthEndDatesInRange('2026-01-15', '2026-03-10'),
