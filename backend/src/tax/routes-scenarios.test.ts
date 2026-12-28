@@ -516,3 +516,145 @@ for (const fx of Object.values(KIND_FIXTURES)) {
     assert.equal(res.status, 404, `expected 404, got ${res.status}: ${JSON.stringify(res.body)}`);
   });
 }
+
+// ----- parent links: a scenario may only descend from its own entity + year -----
+//
+// A fork's facts are built from the ROOT of its ancestry, so an unchecked
+// parentId handed the caller another household's income through their own fork.
+
+const FOREIGN_AMOUNT = '123456';
+
+/** A second household whose baseline for 2025 carries a recognisable amount. */
+async function seedForeignScenario(kind: 'personal' | 'corp', label: string) {
+  const models = await import('../models/index.js');
+  const household = await models.Household.create({ name: `Foreign ${label}` });
+  const entity = await models.Entity.create({
+    householdId: household.id,
+    kind,
+    legalName: `Foreign ${label}`,
+    jurisdiction: 'CA-ON',
+    fiscalYearEnd: kind === 'corp' ? '12-31' : null,
+  });
+  const account = await models.Account.create({
+    name: 'Foreign Chk',
+    householdId: household.id,
+    accountType: 'checking',
+    entityId: entity.id,
+    taxStatus: 'non_registered',
+    defaultCurrency: 'CAD',
+  } as never);
+  await models.Transaction.create({
+    accountId: account.id,
+    householdId: household.id,
+    entityId: entity.id,
+    date: '2025-04-01',
+    amount: FOREIGN_AMOUNT,
+    currency: 'CAD',
+    finalCategory: kind === 'corp' ? 'business_revenue' : 'employment_income',
+    finalBusiness: kind === 'corp',
+    merchantRaw: 'FOREIGN PAYER',
+    merchantClean: 'FOREIGN PAYER',
+    importBatch: 'b',
+    sourceRowFingerprint: `foreign-${label}`,
+    sourceIdentityFingerprint: `foreign-${label}`,
+  } as never);
+  return models.Scenario.create({
+    parentId: null,
+    householdPlanId: null,
+    entityId: entity.id,
+    year: 2025,
+    name: 'Baseline',
+    kind: 'baseline',
+    overrides: {},
+    assumptions: {},
+    nextYearId: null,
+    notes: 'foreign notes',
+  });
+}
+
+function assertNoForeignData(body: unknown): void {
+  const text = JSON.stringify(body);
+  assert.ok(!text.includes(FOREIGN_AMOUNT), `leaked another household's amount: ${text}`);
+  assert.ok(!text.includes('foreign notes'), `leaked another household's scenario: ${text}`);
+}
+
+for (const fx of Object.values(KIND_FIXTURES)) {
+  const base = `/api/tax/scenarios/${fx.kind}`;
+
+  test(`[${fx.kind}] POST ${base} refuses another household's parentId`, async () => {
+    const models = await import('../models/index.js');
+    const foreign = await seedForeignScenario(fx.kind, `post-${fx.kind}`);
+    const res = await authed.post(base).send({
+      entityId: entityIdFor(fx.kind),
+      year: 2025,
+      name: 'ForeignParent',
+      parentId: foreign.id,
+    });
+    assert.equal(res.status, 404, `expected 404, got ${res.status}: ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.error, 'parent_not_found');
+    assert.equal(await models.Scenario.count({ where: { parentId: foreign.id } }), 0);
+  });
+
+  test(`[${fx.kind}] POST ${base} accepts only a parent of the same entity and year`, async () => {
+    const own = await seedFreshEntity(fx.kind, `Parent-${fx.kind}-own`);
+    const sibling = await seedFreshEntity(fx.kind, `Parent-${fx.kind}-sibling`);
+    const create = (body: Record<string, unknown>) => authed.post(base).send(body);
+    const sameYear = await create({ entityId: own.id, year: 2025, name: 'A' });
+    const otherYear = await create({ entityId: own.id, year: 2024, name: 'B' });
+    const otherEntity = await create({ entityId: sibling.id, year: 2025, name: 'C' });
+
+    for (const [label, parentId, status] of [
+      ['another year', otherYear.body.scenario.id, 404],
+      ["another of the household's entities", otherEntity.body.scenario.id, 404],
+      ['an unknown id', 9_999_999, 404],
+      ['a non-integer id', 'abc', 400],
+      ['the same entity and year', sameYear.body.scenario.id, 201],
+    ] as const) {
+      const res = await create({ entityId: own.id, year: 2025, name: `Child of ${label}`, parentId });
+      assert.equal(res.status, status, `${label}: ${res.status} ${JSON.stringify(res.body)}`);
+    }
+  });
+
+  // Rows written before the create check existed are still in the database, so
+  // every read path has to refuse them too.
+  test(`[${fx.kind}] a stored cross-household parent link is never followed`, async () => {
+    const models = await import('../models/index.js');
+    const foreign = await seedForeignScenario(fx.kind, `walk-${fx.kind}`);
+    const poisoned = await models.Scenario.create({
+      parentId: foreign.id,
+      householdPlanId: null,
+      entityId: entityIdFor(fx.kind),
+      year: 2025,
+      name: 'Poisoned',
+      kind: 'fork',
+      overrides: {},
+      assumptions: {},
+      nextYearId: null,
+      notes: null,
+    });
+    for (const res of [
+      await authed.get(`${base}/${poisoned.id}`),
+      await authed.get(`${base}/${poisoned.id}/chain`),
+      await authed.get(`${base}/compare?ids=${poisoned.id}`),
+      await authed.post(`${base}/${poisoned.id}/compute`).send({}),
+    ]) {
+      assertNoForeignData(res.body);
+      assert.equal(res.status, 409, `expected 409, got ${res.status}: ${JSON.stringify(res.body)}`);
+      assert.match(String(res.body.error), /different entity/);
+    }
+  });
+
+  test(`[${fx.kind}] a stored cross-household nextYearId is never followed`, async () => {
+    const models = await import('../models/index.js');
+    const fresh = await seedFreshEntity(fx.kind, `NextYear-${fx.kind}`);
+    const foreign = await seedForeignScenario(fx.kind, `next-${fx.kind}`);
+    const own = await authed.post(base).send({ entityId: fresh.id, year: 2024, name: 'Own' });
+    await models.Scenario.update(
+      { nextYearId: foreign.id },
+      { where: { id: own.body.scenario.id } },
+    );
+    const res = await authed.get(`${base}/${own.body.scenario.id}/chain`);
+    assertNoForeignData(res.body);
+    assert.equal(res.status, 409, `expected 409, got ${res.status}: ${JSON.stringify(res.body)}`);
+  });
+}
