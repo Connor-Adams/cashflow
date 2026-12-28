@@ -221,7 +221,9 @@ const indexByKey = new Map(overrideKeyRegistry.map((k) => [k.key, k]));
  * Apply stamps onto a structured `ownerComp` map on corp facts:
  *   corp.ownerComp[shareholderId][field] = Decimal
  *
- * The integration router (T4) reads this map to route distributions into personal additions.
+ * `ownerComp.ts` reads this map for both sides: resolveCorpScenario charges the
+ * amounts to the corporation, and the integration router puts them on the
+ * shareholders' T1s.
  */
 const OWNER_COMP_RE =
   /^ownerComp\.(\d+)\.(salary|bonus|eligibleDividend|nonEligibleDividend|capitalDividend)$/;

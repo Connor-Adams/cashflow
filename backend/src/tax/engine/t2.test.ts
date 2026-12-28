@@ -5,9 +5,10 @@ import { buildT2 } from './t2';
 import { ratesFor } from './brackets';
 import type { BusinessIncomeItem, CorpTaxYearFacts } from './types';
 
-// Personal services business (ITA s.125(7)): an incorporated employee's
-// income, taxed at the full rate with no SBD, the s.123.5 5% additional tax and
-// every expense but the employee's remuneration denied (s.18(1)(p)).
+// "Flagged" is a personal services business (ITA s.125(7)): an incorporated
+// employee's income, taxed at the full rate with no SBD, the s.123.5 5%
+// additional tax and every expense but the employee's remuneration denied
+// (s.18(1)(p)). "Unflagged" is an ordinary active business.
 
 const r = ratesFor(2026);
 
@@ -45,17 +46,49 @@ test('PSB rates: 33% federal (38 − 10 abatement + 5 s.123.5) and 11.5% Ontario
   }
 });
 
-test('unflagged: active business income keeps the small business deduction', () => {
+test('unflagged: salary is deducted once, and what is left keeps the small business deduction', () => {
   const ret = buildT2(facts(), r);
 
-  assert.equal(ret.totals.activeBusinessIncome.toFixed(2), '130000.00');
-  assert.equal(ret.totals.sbdEligibleIncome.toFixed(2), '130000.00');
+  // 150,000 revenue − 20,000 expenses − 60,000 salary.
+  assert.equal(lineAmount(ret, 'L300'), '130000.00');
+  assert.equal(lineAmount(ret, 'L300S'), '60000.00');
+  assert.equal(ret.totals.activeBusinessIncome.toFixed(2), '70000.00');
+  assert.equal(ret.totals.sbdEligibleIncome.toFixed(2), '70000.00');
+  assert.equal(ret.totals.taxableIncome.toFixed(2), '70000.00');
   assert.equal(ret.totals.personalServicesBusinessIncome.toFixed(2), '0.00');
-  assert.equal(ret.totals.federalTax.toFixed(2), '11700.00');   // 130,000 × 9%
-  // 130,000 × (181 × 3.2% + 184 × 2.2%) / 365 — Ontario's 2026-07-01 cut, day-weighted
-  assert.equal(ret.totals.provincialTax.toFixed(2), '3504.66');
+  assert.equal(ret.totals.federalTax.toFixed(2), '6300.00');   // 70,000 × 9%
+  // 70,000 × (181 × 3.2% + 184 × 2.2%) / 365 — Ontario's 2026-07-01 cut, day-weighted
+  assert.equal(ret.totals.provincialTax.toFixed(2), '1887.12');
   assert.equal(lineAmount(ret, 'L432'), undefined, 'no PSB line');
   assert.ok(!ret.warnings.some((w) => /personal services business/i.test(w)));
+});
+
+test('unflagged: salary comes off before the small business limit is applied', () => {
+  const ret = buildT2(facts({ activeBusinessIncome: [revenue('600000')], salaryPaid: D('150000') }), r);
+  assert.equal(ret.totals.sbdEligibleIncome.toFixed(2), '450000.00');
+  assert.equal(ret.totals.generalRateIncome.toFixed(2), '0.00');
+  assert.equal(ret.totals.gripEnding.toFixed(2), '0.00');
+});
+
+test('unflagged: salary above net revenue is a loss that offsets investment income, never negative tax', () => {
+  const ret = buildT2(facts({
+    activeBusinessIncome: [revenue('50000')],
+    salaryPaid: D('60000'),
+    investmentIncome: {
+      interest: [{ source: 'bank', amount: D('30000'), cadAmount: D('30000') }],
+      eligibleDividends: [], nonEligibleDividends: [], rentNet: [],
+    },
+  }), r);
+  assert.equal(ret.totals.activeBusinessIncome.toFixed(2), '-10000.00');
+  assert.equal(ret.totals.taxableIncome.toFixed(2), '20000.00');
+  assert.equal(ret.totals.federalTax.toFixed(2), '7740.00');    // 20,000 × 38.7% (all investment)
+  assert.equal(ret.totals.provincialTax.toFixed(2), '2300.00'); // 20,000 × 11.5%
+});
+
+test('unflagged: with no salary there is no salary line', () => {
+  const ret = buildT2(facts({ salaryPaid: D('0') }), r);
+  assert.equal(lineAmount(ret, 'L300S'), undefined);
+  assert.equal(ret.totals.activeBusinessIncome.toFixed(2), '130000.00');
 });
 
 test('flagged: no SBD, expenses denied, salary deducted, taxed at 33% + 11.5%', () => {

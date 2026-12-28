@@ -2,6 +2,7 @@
 import { Entity } from '../../models';
 import { buildCorpFacts } from '../builders/buildCorpFacts';
 import { applyOverrides } from './applyOverrides';
+import { applyOwnerComp } from './ownerComp';
 // projectCorpFactsFromPrevYear is reached through a port (not imported directly)
 // to break the resolveCorp<->projectCorp import cycle: projectCorp imports
 // resolveCorpScenario, so this module must not import projectCorp back. The
@@ -21,7 +22,8 @@ export const ensureCorpBaselineScenario = ensureBaselineScenario;
 
 /**
  * Resolve a corp scenario into final `CorpTaxYearFacts` by walking the parent
- * chain from root to leaf, layering each node's override map onto the actuals.
+ * chain from root to leaf, layering each node's override map onto the actuals,
+ * then charging any owner-compensation levers to the corporation.
  *
  * Throws if the ancestry exceeds the max depth (cycle detection), if the
  * scenario references an entity that is not `kind: 'corp'`, or if any scenario
@@ -45,5 +47,8 @@ export async function resolveCorpScenario(scenarioId: number): Promise<CorpTaxYe
       endDate: `${root.year}-12-31`,
     });
   const overrideChain: OverrideMap[] = ancestry.map((s) => s.overrides as OverrideMap);
-  return applyOverrides(baseFacts, overrideChain, 'corp');
+  return applyOwnerComp(applyOverrides(baseFacts, overrideChain, 'corp'), {
+    ownerEntityId: entity.ownerEntityId,
+    salaryIsTotal: overrideChain.some((map) => 'corp.salaryPaid' in map),
+  });
 }

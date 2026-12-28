@@ -23,9 +23,12 @@ export function buildT2(facts: CorpTaxYearFacts, r: RateTable): CorpTaxReturn {
     lines.push({ code, label, amount, inputs, formula });
   };
 
-  // ABI net
-  const abi = sumD(facts.activeBusinessIncome.map(i => i.cadAmount));
-  push('L300', 'Active business income', abi,
+  // Revenue net of expenses. Salary to the shareholders is not among the
+  // expense rows: corpPerimeter keeps salary-classified transactions out of them
+  // and shareholder-loan salary credits are not transactions, so it arrives only
+  // as `facts.salaryPaid` and is deducted exactly once, below.
+  const abiBeforeSalary = sumD(facts.activeBusinessIncome.map(i => i.cadAmount));
+  push('L300', 'Active business income before salary paid', abiBeforeSalary,
     facts.activeBusinessIncome.map(i => ({ source: i.source, amount: i.cadAmount })));
 
   // Personal services business (s.125(7)): the whole year's active business
@@ -34,13 +37,14 @@ export function buildT2(facts: CorpTaxYearFacts, r: RateTable): CorpTaxReturn {
   // with the year's net expenses added back.
   const psb = facts.personalServicesBusiness === true;
   let psbIncome = D('0');
+  let abi = abiBeforeSalary;
   if (psb) {
     const expenseRows = facts.activeBusinessIncome.filter(isExpenseRow);
     const disallowed = maxZero(sumD(expenseRows.map(i => i.cadAmount)).negated());
     push('L18P', 'Expenses denied under ITA 18(1)(p) (personal services business)', disallowed,
       expenseRows.map(i => ({ source: i.source, amount: i.cadAmount })));
     push('L18PS', 'Salary to the incorporated employee, deductible under ITA 18(1)(p)(i)', facts.salaryPaid);
-    psbIncome = abi.plus(disallowed).minus(facts.salaryPaid);
+    psbIncome = abiBeforeSalary.plus(disallowed).minus(facts.salaryPaid);
     push('L432', 'Personal services business income', psbIncome);
     warnings.push(
       'Personal services business: all active business income this year is taxed as PSB income '
@@ -51,7 +55,13 @@ export function buildT2(facts: CorpTaxYearFacts, r: RateTable): CorpTaxReturn {
       + 'costs of collecting fees (s.18(1)(p)(ii)-(iv)) are also deductible but are not separated '
       + 'from other expenses here — they are denied with the rest.',
     );
+  } else if (!facts.salaryPaid.isZero()) {
+    abi = abiBeforeSalary.minus(facts.salaryPaid);
+    push('L300S', 'Salary paid to shareholders, deducted', facts.salaryPaid);
+    push('L300N', 'Active business income after salary', abi);
   }
+  // Can be negative: a business loss offsets the year's other income.
+  const operatingIncome = psb ? psbIncome : abi;
 
   // AAII (for SBD grind)
   const aaii = computeAaii(facts, r);
@@ -66,8 +76,10 @@ export function buildT2(facts: CorpTaxYearFacts, r: RateTable): CorpTaxReturn {
   }
   // A PSB earns no SBD: its income is not from an "active business" (s.125(7)).
   const sbd = sbdEligibleIncome(psb ? D('0') : abi, aaiiForSbd, r);
+  // A business loss earns no SBD, and no negative one either.
+  const sbdEligible = maxZero(sbd.eligible);
   push('L425', 'SBD limit (after AAII grind)', sbd.limit);
-  push('L427', 'Income eligible for SBD', sbd.eligible);
+  push('L427', 'Income eligible for SBD', sbdEligible);
   push('L430', 'General-rate active business income', sbd.generalRate);
 
   // Investment income — taxable
@@ -109,7 +121,7 @@ export function buildT2(facts: CorpTaxYearFacts, r: RateTable): CorpTaxReturn {
   // taxable capital gains; non-capital losses (s.111(1)(a)) against any income.
   const netCapitalLossApplied = Decimal.min(facts.carryforwards.netCapitalLoss, includableGains);
   const taxableIncome = maxZero(
-    sbd.eligible.plus(sbd.generalRate).plus(psbIncome).plus(investmentTaxableIncome).plus(includableGains)
+    operatingIncome.plus(investmentTaxableIncome).plus(includableGains)
       .minus(facts.carryforwards.nonCapLoss).minus(netCapitalLossApplied),
   );
   push('L300T', 'Taxable income', taxableIncome);
@@ -122,9 +134,11 @@ export function buildT2(facts: CorpTaxYearFacts, r: RateTable): CorpTaxReturn {
   // - general-rate income is the residual — or, for a PSB, PSB income is
   //   (sbd.eligible and sbd.generalRate are both zero then, so the residual is
   //   exactly the PSB income left after losses)
-  const sbdTaxBase = Decimal.min(sbd.eligible, taxableIncome);
+  // No pool is ever negative: a business loss has already reduced taxable income,
+  // and letting it into a pool as well taxed it at a negative rate.
+  const sbdTaxBase = Decimal.min(sbdEligible, taxableIncome);
   const aiiTaxBase = Decimal.min(
-    investmentTaxableIncome.plus(includableGains).minus(netCapitalLossApplied),
+    maxZero(investmentTaxableIncome.plus(includableGains).minus(netCapitalLossApplied)),
     taxableIncome.minus(sbdTaxBase),
   );
   const residualTaxBase = taxableIncome.minus(sbdTaxBase).minus(aiiTaxBase);
@@ -180,7 +194,10 @@ export function buildT2(facts: CorpTaxYearFacts, r: RateTable): CorpTaxReturn {
     .plus(integ.gripAddition)
     .plus(openingGripBoost)
     .minus(sumD(facts.dividendsPaid.filter(d => d.kind === 'eligible').map(d => d.amount)));
-  const cdaEnding = facts.carryforwards.cda.plus(integ.cdaAddition);
+  const cdaEnding = maxZero(
+    facts.carryforwards.cda.plus(integ.cdaAddition)
+      .minus(sumD(facts.dividendsPaid.filter(d => d.kind === 'capital').map(d => d.amount))),
+  );
   // Pools roll forward by what was actually DRAWN from each (s.129(1)):
   // ERDTOH funds the eligible refund plus any non-eligible overflow; NERDTOH
   // funds only the non-eligible base refund.
@@ -196,7 +213,7 @@ export function buildT2(facts: CorpTaxYearFacts, r: RateTable): CorpTaxReturn {
     lines,
     totals: {
       activeBusinessIncome: abi,
-      sbdEligibleIncome: sbd.eligible,
+      sbdEligibleIncome: sbdEligible,
       generalRateIncome: sbd.generalRate,
       personalServicesBusinessIncome: psbIncome,
       aii: aaii,

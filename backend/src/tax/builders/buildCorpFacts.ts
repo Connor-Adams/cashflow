@@ -279,7 +279,7 @@ export async function buildCorpFacts(
         date: t.date as unknown as string,
         amount: amt,
         kind,
-        ...(reportedLegs.has(t.id) ? { onPersonalReturn: true } : {}),
+        ...(reportedLegs.has(t.id) ? { attributed: true } : {}),
       });
     } else {
       // salary / employment_income
