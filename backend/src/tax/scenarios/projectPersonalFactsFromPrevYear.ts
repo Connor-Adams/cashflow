@@ -43,7 +43,7 @@ export async function projectPersonalFactsFromPrevYear(
   // Balances the parent SCENARIO closes on. Computed, never stored: the stored
   // rows belong to the entity's real return, and the parent may be a what-if.
   const closing = computePersonalCarryforwards(
-    { totals: parentReturn.totals as never },
+    { lines: parentReturn.lines as never, totals: parentReturn.totals as never },
     parentFacts,
     ratesFor(parent.year),
   );
@@ -67,6 +67,15 @@ export async function projectPersonalFactsFromPrevYear(
     }));
   }
 
+  // The projected year has no slips, so its employment income starts from the
+  // parent's T4s where it has them. The transactions behind a T4 are net pay
+  // deposits, and growing those understated every later year.
+  const t4s = parentFacts.slips.filter((s) => s.slipType === 'T4');
+  const employment: IncomeItem[] = t4s.length === 0 ? parentFacts.employmentIncome : t4s.map((s) => {
+    const gross = s.boxes['box14'] ?? D('0');
+    return { source: `Slip T4 #${s.slipId} box 14`, amount: gross, cadAmount: gross };
+  });
+
   // Instalments are paid, not derived from the parent year, so they are read.
   const instRows = await InstalmentPayment.findAll({
     where: { entityId: scenario.entityId, year: scenario.year },
@@ -88,7 +97,7 @@ export async function projectPersonalFactsFromPrevYear(
   return {
     year: scenario.year,
     jurisdiction: parentFacts.jurisdiction,
-    employmentIncome: scaleItems(parentFacts.employmentIncome, 'employment'),
+    employmentIncome: scaleItems(employment, 'employment'),
     selfEmploymentIncome: scaleItems(parentFacts.selfEmploymentIncome, 'self-emp'),
     selfEmploymentExpenses: scaleItems(parentFacts.selfEmploymentExpenses, 'self-emp-exp'),
     interestIncome: scaleItems(parentFacts.interestIncome, 'interest'),

@@ -756,19 +756,9 @@ router.post('/personal/:year/roll-forward', apiWriteLimiter, async (req, res, ne
     }
 
     const facts = await buildPersonalFacts(entity.id, year);
-    let rates;
-    try {
-      rates = ratesFor(year);
-    } catch (err) {
-      if (err instanceof RateTableMissingError) {
-        res.status(409).json({ error: 'rate_table_missing', message: (err as Error).message });
-        return;
-      }
-      throw err;
-    }
-
-    // Build a minimal synthetic TaxReturn for roll — we only need the return shell
+    const rates = ratesFor(year);
     const ret = buildT1(facts, rates);
+    // Needs next year's table too: new RRSP room is capped at its dollar limit.
     const result = await rollPersonalCarryforwards(entity.id, year, ret, facts, rates);
 
     res.status(200).json({
@@ -777,6 +767,10 @@ router.post('/personal/:year/roll-forward', apiWriteLimiter, async (req, res, ne
       written: result.written.map(w => ({ kind: w.kind, amount: w.amount.toFixed(4) })),
     });
   } catch (err) {
+    if (err instanceof RateTableMissingError) {
+      res.status(409).json({ error: 'rate_table_missing', message: err.message });
+      return;
+    }
     next(err);
   }
 });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { sequelize } from '../../db';
 import { resetTestDb } from '../../../test/helpers/resetTestDb';
 import {
-  Account, Entity, Household, Scenario, Transaction,
+  Account, Entity, Household, Scenario, TaxSlip, Transaction,
   Carryforward,
 } from '../../models';
 import { projectPersonalFactsFromPrevYear } from './projectPersonalFactsFromPrevYear';
@@ -72,6 +72,22 @@ test('seeds carryforwards from prior year roll-forward', async () => {
   // RRSP room earned in 2025 (18% × $80k = $14,400 capped at annual limit) should appear in 2026 carryforwards.
   // The exact figure depends on rate table; assert non-zero.
   assert.ok(facts.carryforwards.rrspRoom.greaterThan(0), 'RRSP room should be projected from prior earned income');
+});
+
+test('with a T4, the projection grows gross pay and its RRSP room, not net deposits', async () => {
+  const { entity } = await seedPersonalWithEmployment(); // 80,000 of deposits
+  await TaxSlip.create({
+    entityId: entity.id, year: 2025, slipType: 'T4', issuer: 'E', boxValues: { box14: '110000.00' },
+  } as never);
+  const yearN = await ensureBaselineScenario(entity.id, 2025);
+  const yearN1 = await Scenario.create({
+    parentId: yearN.id, householdPlanId: null,
+    entityId: entity.id, year: 2026, name: 'Projection 2026', kind: 'projection_root',
+    overrides: {}, assumptions: { inflation: 0.02 }, nextYearId: null, notes: null,
+  });
+  const facts = await projectPersonalFactsFromPrevYear(yearN1.id);
+  assert.deepEqual(facts.employmentIncome.map((i) => i.cadAmount.toFixed(2)), ['112200.00']);
+  assert.equal(facts.carryforwards.rrspRoom.toFixed(2), '19800.00'); // 18% × 110,000
 });
 
 test('rejects when parent is not a year-N scenario for the same entity', async () => {
