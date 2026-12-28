@@ -55,16 +55,16 @@ describe('CorpT2Tab', () => {
 
   it('loads scenarios for the page year and follows it when it changes', () => {
     create.mockResolvedValue({})
-    const { rerender } = render(<CorpT2Tab year={2025} />)
+    const { rerender } = render(<CorpT2Tab supportedYears={[2024, 2025, 2026, 2027]} year={2025} />)
     // Not the calendar year: the tab used to default to it and ignore the picker.
     expect(scenarioYears).toEqual(scenarioYears.map(() => 2025))
-    rerender(<CorpT2Tab year={2024} />)
+    rerender(<CorpT2Tab supportedYears={[2024, 2025, 2026, 2027]} year={2024} />)
     expect(scenarioYears.at(-1)).toBe(2024)
   })
 
   it('attempts the starter scenario once and shows the error when it fails', async () => {
     create.mockRejectedValue(new Error('boom'))
-    render(<CorpT2Tab year={2025} />)
+    render(<CorpT2Tab supportedYears={[2024, 2025, 2026, 2027]} year={2025} />)
     expect(await screen.findByText(/Failed to create a starter scenario: boom/)).toBeInTheDocument()
     await new Promise((r) => setTimeout(r, 50))
     expect(create).toHaveBeenCalledTimes(1)
@@ -73,7 +73,7 @@ describe('CorpT2Tab', () => {
   it('toggles personal services business for the page year only', async () => {
     create.mockResolvedValue({})
     patchJson.mockResolvedValue({})
-    render(<CorpT2Tab year={2025} />)
+    render(<CorpT2Tab supportedYears={[2024, 2025, 2026, 2027]} year={2025} />)
     const box = screen.getByRole('checkbox', { name: /Personal services business in 2025/ })
     expect(box).not.toBeChecked()
     fireEvent.click(box)
@@ -87,7 +87,7 @@ describe('CorpT2Tab', () => {
     create.mockResolvedValue({})
     patchJson.mockResolvedValue({})
     corpEntity.personalServicesBusinessYears = [2024, 2025]
-    render(<CorpT2Tab year={2025} />)
+    render(<CorpT2Tab supportedYears={[2024, 2025, 2026, 2027]} year={2025} />)
     const box = screen.getByRole('checkbox', { name: /Personal services business in 2025/ })
     expect(box).toBeChecked()
     fireEvent.click(box)

@@ -507,6 +507,9 @@ router.post(
       return;
     }
     const nextYear = scenario.year + 1;
+    // Throws a 409 when that year has no rate table: the projection would be
+    // created and then never compute.
+    ratesFor(nextYear);
     const existing = await Scenario.findOne({
       where: {
         entityId: scenario.entityId,

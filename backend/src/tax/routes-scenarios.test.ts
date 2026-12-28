@@ -511,6 +511,26 @@ for (const fx of Object.values(KIND_FIXTURES)) {
     assert.match(String(res.body.chain[1].error), /2098/);
   });
 
+  test(`[${fx.kind}] a year with no rate table is refused in words, not with a 500`, async () => {
+    const models = await import('../models/index.js');
+    const { supportedYears } = await import('./engine/brackets.js');
+    const lastYear = Math.max(...supportedYears());
+    const fresh = await seedFreshEntity(fx.kind, `NoRates-${fx.kind}`);
+    const last = await authed.post(base).send({ entityId: fresh.id, year: lastYear, name: 'Last' });
+    assert.equal(last.status, 201, JSON.stringify(last.body));
+
+    const projected = await authed.post(`${base}/${last.body.scenario.id}/project-next-year`).send({});
+    assert.equal(projected.status, 409, JSON.stringify(projected.body));
+    assert.match(projected.body.error, new RegExp(`No tax rates for ${lastYear + 1}`));
+    assert.equal(await models.Scenario.count({ where: { entityId: fresh.id, year: lastYear + 1 } }), 0);
+
+    // One that already exists says the same when opened.
+    const stored = await authed.post(base).send({ entityId: fresh.id, year: lastYear + 1, name: 'Old' });
+    const opened = await authed.get(`${base}/${stored.body.scenario.id}`);
+    assert.equal(opened.status, 409, JSON.stringify(opened.body));
+    assert.match(opened.body.error, new RegExp(`No tax rates for ${lastYear + 1}`));
+  });
+
   test(`[${fx.kind}] GET ${base}/:id/chain returns 404 on unknown id`, async () => {
     const res = await authed.get(`${base}/9999999/chain`);
     assert.equal(res.status, 404, `expected 404, got ${res.status}: ${JSON.stringify(res.body)}`);

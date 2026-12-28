@@ -20,6 +20,7 @@ describe('YearStripNav', () => {
         activeYear={2025}
         activeScenarioId={null}
         chain={[]}
+        supportedYears={[2024, 2025, 2026]}
         onSelectYear={vi.fn()}
         onProjectNextYear={vi.fn()}
         isProjecting={false}
@@ -35,6 +36,7 @@ describe('YearStripNav', () => {
         activeYear={2024}
         activeScenarioId={10}
         chain={CHAIN}
+        supportedYears={[2024, 2025, 2026]}
         onSelectYear={vi.fn()}
         onProjectNextYear={vi.fn()}
         isProjecting={false}
@@ -52,6 +54,7 @@ describe('YearStripNav', () => {
         activeYear={2024}
         activeScenarioId={10}
         chain={CHAIN}
+        supportedYears={[2024, 2025, 2026]}
         onSelectYear={onSelectYear}
         onProjectNextYear={vi.fn()}
         isProjecting={false}
@@ -78,6 +81,7 @@ describe('YearStripNav', () => {
             error: 'no rate table encoded for year 2098',
           },
         ]}
+        supportedYears={[2024, 2025, 2026]}
         onSelectYear={vi.fn()}
         onProjectNextYear={vi.fn()}
         isProjecting={false}
@@ -90,6 +94,23 @@ describe('YearStripNav', () => {
     expect(broken).toBeEnabled()
   })
 
+  it('does not offer a projection into a year with no tax rates', () => {
+    render(
+      <YearStripNav
+        entityId={1}
+        activeYear={2026}
+        activeScenarioId={12}
+        chain={CHAIN}
+        supportedYears={[2024, 2025, 2026]}
+        onSelectYear={vi.fn()}
+        onProjectNextYear={vi.fn()}
+        isProjecting={false}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: /Project next year/ })).toBeNull()
+    expect(screen.getByText('No tax rates for 2027 yet')).toBeInTheDocument()
+  })
+
   it('shows projecting state on project button', () => {
     render(
       <YearStripNav
@@ -97,6 +118,7 @@ describe('YearStripNav', () => {
         activeYear={2024}
         activeScenarioId={10}
         chain={CHAIN}
+        supportedYears={[2024, 2025, 2026]}
         onSelectYear={vi.fn()}
         onProjectNextYear={vi.fn()}
         isProjecting={true}

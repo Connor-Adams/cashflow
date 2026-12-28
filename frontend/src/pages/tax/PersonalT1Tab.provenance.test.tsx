@@ -103,7 +103,7 @@ describe('PersonalT1Tab provenance', () => {
 
   it('defaults to the baseline even though the projection was created last', () => {
     scenarioList = [BASELINE, FORK, PROJECTION]
-    render(<PersonalT1Tab year={2026} />)
+    render(<PersonalT1Tab supportedYears={[2024, 2025, 2026, 2027]} year={2026} />)
     // The tab must ask for the baseline's detail, not the last-created scenario.
     expect(detailIds).toContain(11)
     expect(detailIds).not.toContain(18)
@@ -112,7 +112,7 @@ describe('PersonalT1Tab provenance', () => {
   it('says what a projection is and what it lacks when one is selected', () => {
     scenarioList = [PROJECTION]
     detailFor = PROJECTION
-    render(<PersonalT1Tab year={2026} />)
+    render(<PersonalT1Tab supportedYears={[2024, 2025, 2026, 2027]} year={2026} />)
     expect(screen.getByText(/Projection from 2025/)).toBeInTheDocument()
     expect(screen.getByText(/Contains no transactions from 2026\./)).toBeInTheDocument()
   })
@@ -120,7 +120,7 @@ describe('PersonalT1Tab provenance', () => {
   it('labels an actuals baseline as actuals', () => {
     scenarioList = [BASELINE]
     detailFor = BASELINE
-    render(<PersonalT1Tab year={2026} />)
+    render(<PersonalT1Tab supportedYears={[2024, 2025, 2026, 2027]} year={2026} />)
     expect(screen.getByText(/Actuals/)).toBeInTheDocument()
     expect(screen.queryByText(/Contains no transactions/)).not.toBeInTheDocument()
   })
@@ -152,7 +152,7 @@ describe('PersonalT1Tab completeness', () => {
       }],
       gaps: [],
     }
-    render(<MemoryRouter><PersonalT1Tab year={2026} /></MemoryRouter>)
+    render(<MemoryRouter><PersonalT1Tab supportedYears={[2024, 2025, 2026, 2027]} year={2026} /></MemoryRouter>)
     const block = screen.getByText(/This total is incomplete/)
     // "Total payable" appears twice — the headline StatCard and the humanized totals
     // list below it. The headline is the first, and it is the one that must not come
@@ -165,7 +165,7 @@ describe('PersonalT1Tab completeness', () => {
     // Corp scenarios carry no report, and an older cached client response may not
     // either. The tab must still render rather than blanking.
     completeness = undefined
-    render(<MemoryRouter><PersonalT1Tab year={2026} /></MemoryRouter>)
+    render(<MemoryRouter><PersonalT1Tab supportedYears={[2024, 2025, 2026, 2027]} year={2026} /></MemoryRouter>)
     expect(screen.getAllByText(/Total payable/).length).toBeGreaterThan(0)
     expect(screen.queryByText(/This total is incomplete/)).not.toBeInTheDocument()
   })
@@ -218,7 +218,7 @@ describe('PersonalT1Tab outlook', () => {
     // The ordering is the point and it is the opposite of completeness': completeness
     // qualifies the number, so it precedes it; the outlook says what the number means
     // next, so it follows it.
-    render(<MemoryRouter><PersonalT1Tab year={2026} /></MemoryRouter>)
+    render(<MemoryRouter><PersonalT1Tab supportedYears={[2024, 2025, 2026, 2027]} year={2026} /></MemoryRouter>)
     const total = screen.getAllByText(/Total payable/)[0]
     const balanceDue = screen.getByText('2027-04-30')
     expect(total.compareDocumentPosition(balanceDue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
@@ -226,7 +226,7 @@ describe('PersonalT1Tab outlook', () => {
 
   it('renders nothing of the outlook when the endpoint gave nothing', () => {
     outlook = null
-    render(<MemoryRouter><PersonalT1Tab year={2026} /></MemoryRouter>)
+    render(<MemoryRouter><PersonalT1Tab supportedYears={[2024, 2025, 2026, 2027]} year={2026} /></MemoryRouter>)
     expect(screen.getAllByText(/Total payable/).length).toBeGreaterThan(0)
     expect(screen.queryByText('Balance due')).not.toBeInTheDocument()
   })

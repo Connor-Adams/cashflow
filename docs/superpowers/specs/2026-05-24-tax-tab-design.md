@@ -243,7 +243,7 @@ GET /api/tax/personal/2026/return
 ## Error handling
 
 - Engine throws `TaxComputationError` with `{line, reason, facts}` only on impossible state (e.g. negative income on L12700 after applying losses, indicating bad ACB). Route catches → 500 with safe message + full context to logs.
-- Missing rate table for the requested year → `RateTableMissingError` at engine init. UI banner: "Rate table for 2027 not yet encoded. Add `backend/src/tax/data/rates-2027.ts`."
+- Missing rate table for the requested year → `RateTableMissingError` at engine init. Every route answers 409 with "No tax rates for <year> yet, …"; adding `backend/src/tax/data/rates-<year>.ts` fixes it.
 - Missing carryforward seed → engine treats as 0, emits warning. UI shows "No prior-year carryforward seeded — losses may be undercounted."
 - Slip vs computed divergence > $50 → warning in `TaxReturn.warnings`, badge in UI.
 - No silent fallbacks. No try/catch swallowing.

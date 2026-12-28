@@ -27,9 +27,11 @@ import { EmptyState } from '@connor-adams/designsystem'
 interface CorpT2TabProps {
   /** The Tax page's selected year; corp scenarios are keyed by its start year. */
   year: number;
+  /** Years with a tax rate table, i.e. the ones a projection can reach. */
+  supportedYears: number[];
 }
 
-export function CorpT2Tab({ year }: CorpT2TabProps) {
+export function CorpT2Tab({ year, supportedYears }: CorpT2TabProps) {
   const { entities, error: entitiesError, reload: reloadEntities } = useTaxEntities();
 
   if (entitiesError) {
@@ -89,6 +91,7 @@ export function CorpT2Tab({ year }: CorpT2TabProps) {
             key={`${corpEntity.id}:${year}:${isPsbYear(corpEntity, year)}`}
             entityId={corpEntity.id}
             year={year}
+            supportedYears={supportedYears}
             otherCorps={otherCorps}
           />
         </>
@@ -232,10 +235,13 @@ function PersonalServicesBusinessToggle({ corpEntity, year, onSaved }: PersonalS
 interface WorkspaceProps {
   entityId: number;
   year: number;
+  supportedYears: number[];
   otherCorps: OtherCorpOption[];
 }
 
-function CorpT2ScenarioWorkspace({ entityId, year: yearProp, otherCorps }: WorkspaceProps) {
+function CorpT2ScenarioWorkspace({
+  entityId, year: yearProp, supportedYears, otherCorps,
+}: WorkspaceProps) {
   // Local `selectedYear` overlays the prop so the YearStripNav can pivot to a
   // chained year (year+1 projection, etc.) without round-tripping through
   // the page's year picker. The parent keys this component on the year, so a
@@ -389,6 +395,7 @@ function CorpT2ScenarioWorkspace({ entityId, year: yearProp, otherCorps }: Works
           activeYear={selectedYear}
           activeScenarioId={activeId}
           chain={chain.data ?? []}
+          supportedYears={supportedYears}
           onSelectYear={handleSelectYear}
           onProjectNextYear={handleProjectNextYear}
           isProjecting={isProjecting}
