@@ -35,6 +35,7 @@ import {
   enrichmentEmbeddingEnabled,
 } from '../config/env';
 import { recomputeTransactionAmounts } from './calculateShares';
+import { resolveCategoryMirror, type CategoryMirror } from '../util/ensureCategory';
 import { isEstablishedLink } from '../transfers/linkProtection';
 import { businessForAccount } from './enrichment/corpBusinessDefault';
 import { GUESSED_TXN_TYPES, linkTransferSibling, transferSiblingId } from './importedTransaction';
@@ -221,6 +222,22 @@ export async function runBackfill(
       ownerNamesByHousehold.set(k, await loadHouseholdOwnerNames(hh));
     }
     return ownerNamesByHousehold.get(k)!;
+  }
+
+  /**
+   * The leaf category a merged `autoCategory` names. The merge can hand back a
+   * display path ("Household / Rent"): an `ai` signal keeps the model's wording,
+   * and memory, recurring history, refund links, rules and receipt items copy
+   * whatever string an older row held. Budgets join on the exact name, so a path
+   * written here drops the row out of every budget, and this job used to write
+   * it back every night.
+   */
+  const categoryByName = new Map<string, CategoryMirror>();
+  async function getCategory(hh: number | null, name: string | null): Promise<CategoryMirror> {
+    if (name == null) return { name: null, id: null };
+    const k = `${householdKey(hh)}:${name}`;
+    if (!categoryByName.has(k)) categoryByName.set(k, await resolveCategoryMirror(hh, name));
+    return categoryByName.get(k)!;
   }
 
   const where: Record<string, unknown> = {};
@@ -457,6 +474,10 @@ export async function runBackfill(
               continue;
             }
 
+            // Resolved before the row's transaction: a name nobody has used yet
+            // creates its category, which is no reason to hold the row lock.
+            const category = await getCategory(txn.householdId, f.autoCategory);
+
             // The page was read before earlier rows in it were written, and an
             // earlier row's new transfer link may have written this row's reverse
             // pointer. Decide from the row as it is now, or that link reads as
@@ -505,7 +526,8 @@ export async function runBackfill(
                 txnType: keepType ? txn.txnType : f.txnType,
                 autoSource: f.autoSource,
                 autoConfidence: f.autoConfidence,
-                autoCategory: f.autoCategory,
+                autoCategory: category.name,
+                autoCategoryId: category.id,
                 autoBusiness: businessForAccount(f.autoBusiness, accountEntity?.kind === 'corp'),
                 autoSplitType: f.autoSplitType,
                 autoPctMe: f.autoPctMe,

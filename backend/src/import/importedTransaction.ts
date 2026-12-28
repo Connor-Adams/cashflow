@@ -22,6 +22,7 @@ import { Transaction } from '../models';
 import type { Account } from '../models/Account';
 import type { MerchantMemoryMatch } from '../ai/merchantMemory';
 import { resolveCounterpartyContact } from '../contacts/findOrCreateContact';
+import { resolveCategoryMirror } from '../util/ensureCategory';
 import { ownershipContactIdFor } from '../contacts/solePartner';
 import { applyRuleSideEffects, findRuleActionsSignal } from '../rules/applyRuleSideEffects';
 import { recomputeTransactionAmounts } from './calculateShares';
@@ -156,6 +157,11 @@ export async function buildImportedTransaction(
     amount: row.amount,
   });
 
+  // Memory, recurring history, refund links, rules and receipt items all copy a
+  // category string from somewhere else, and an old one can be a display path
+  // ("Household / Rent"). Budgets join on the exact name, so store the leaf.
+  const category = await resolveCategoryMirror(ctx.householdId, f.autoCategory, { transaction: t });
+
   const counterparty = extractCounterparty(row.merchantRaw, account.accountType as AccountType);
   const counterpartyContactId = await resolveCounterpartyContact(ctx.householdId, counterparty, {
     transaction: t,
@@ -184,7 +190,8 @@ export async function buildImportedTransaction(
     sourceIdentityFingerprint: row.sourceIdentityFingerprint,
     status: 'posted',
     appliedRuleId: f.appliedRuleId,
-    autoCategory: f.autoCategory,
+    autoCategory: category.name,
+    autoCategoryId: category.id,
     autoBusiness: ctx.overrideBusiness
       ? true
       : businessForAccount(f.autoBusiness, ctx.accountIsCorp === true),
