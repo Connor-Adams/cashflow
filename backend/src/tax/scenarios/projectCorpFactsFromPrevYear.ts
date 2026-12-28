@@ -51,6 +51,8 @@ export async function projectCorpFactsFromPrevYear(
     cdaEnding: total('cdaEnding'),
     erdtohEnding: total('erdtohEnding'),
     nerdtohEnding: total('nerdtohEnding'),
+    nonCapLossEnding: total('nonCapLossEnding'),
+    netCapitalLossEnding: total('netCapitalLossEnding'),
   });
 
   // Inflation multiplier
@@ -72,8 +74,8 @@ export async function projectCorpFactsFromPrevYear(
     cda: closing.cda,
     erdtoh: closing.erdtoh,
     nerdtoh: closing.nerdtoh,
-    nonCapLoss: parentFacts.carryforwards.nonCapLoss,
-    netCapitalLoss: parentFacts.carryforwards.netCapitalLoss,
+    nonCapLoss: closing.non_cap_loss,
+    netCapitalLoss: closing.cap_loss,
   };
 
   // PSB status is decided per year, so the projected year reads its own flag

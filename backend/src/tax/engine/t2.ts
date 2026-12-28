@@ -120,11 +120,20 @@ export function buildT2(facts: CorpTaxYearFacts, r: RateTable): CorpTaxReturn {
   // Taxable income — net capital losses (s.111(1)(b)) only deduct against
   // taxable capital gains; non-capital losses (s.111(1)(a)) against any income.
   const netCapitalLossApplied = Decimal.min(facts.carryforwards.netCapitalLoss, includableGains);
-  const taxableIncome = maxZero(
-    operatingIncome.plus(investmentTaxableIncome).plus(includableGains)
-      .minus(facts.carryforwards.nonCapLoss).minus(netCapitalLossApplied),
+  // Below zero, this is the year's own non-capital loss (s.111(8)).
+  const incomeBeforeNonCapLoss = operatingIncome.plus(investmentTaxableIncome)
+    .plus(includableGains).minus(netCapitalLossApplied);
+  const nonCapLossApplied = Decimal.min(
+    facts.carryforwards.nonCapLoss, maxZero(incomeBeforeNonCapLoss),
   );
+  const taxableIncome = maxZero(incomeBeforeNonCapLoss).minus(nonCapLossApplied);
   push('L300T', 'Taxable income', taxableIncome);
+
+  // What next year opens on: each balance less what was used, plus a new loss.
+  const nonCapLossEnding = facts.carryforwards.nonCapLoss.minus(nonCapLossApplied)
+    .plus(maxZero(incomeBeforeNonCapLoss.negated()));
+  const netCapitalLossEnding = facts.carryforwards.netCapitalLoss.minus(netCapitalLossApplied)
+    .plus(maxZero(grossGains.times(corpInclusionRate).negated()));
 
   // Allocate taxable income to the rate pools so loss carryforwards flow into
   // the tax calc (losses displace general-rate income first, then investment
@@ -225,6 +234,8 @@ export function buildT2(facts: CorpTaxYearFacts, r: RateTable): CorpTaxReturn {
       netTaxPayable,
       gripEnding: maxZero(gripEnding),
       cdaEnding,
+      nonCapLossEnding,
+      netCapitalLossEnding,
       erdtohEnding,
       nerdtohEnding,
     },

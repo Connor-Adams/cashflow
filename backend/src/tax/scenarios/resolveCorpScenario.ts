@@ -4,7 +4,7 @@ import { buildCorpFacts } from '../builders/buildCorpFacts';
 import { applyOverrides } from './applyOverrides';
 import { applyOwnerComp } from './ownerComp';
 // projectCorpFactsFromPrevYear is reached through a port (not imported directly)
-// to break the resolveCorp<->projectCorp import cycle: projectCorp imports
+// to break the resolveCorp<->projectCorp import cycle: projectCorp reaches
 // resolveCorpScenario, so this module must not import projectCorp back. The
 // corp projector registers itself with the port at module load.
 import { projectCorpFactsViaPort } from './projectionPorts';

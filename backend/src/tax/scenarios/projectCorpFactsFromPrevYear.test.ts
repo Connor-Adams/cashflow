@@ -128,6 +128,27 @@ test('projecting a what-if fork never touches the stored carryforwards', async (
   assert.equal(facts.carryforwards.grip.toFixed(2), '30000.00');
 });
 
+test('a loss the parent year used is not deducted again in the projection', async () => {
+  const { entity } = await seedCorpWithRevenue(); // 250,000 of revenue in 2025
+  const carry = (kind: string, amount: string) => Carryforward.create({
+    entityId: entity.id, kind, asOfYear: 2024, amount,
+  } as never);
+  await carry('non_cap_loss', '60000');
+  await carry('cap_loss', '4000');
+  const baseline = await ensureCorpBaselineScenario(entity.id, 2025);
+  const projection = await Scenario.create({
+    parentId: baseline.id, householdPlanId: null, entityId: entity.id, year: 2026,
+    name: 'Projection 2026', kind: 'projection_root',
+    overrides: {}, assumptions: {}, nextYearId: null, notes: null,
+  });
+  const used = await computeCorpScenario(baseline.id);
+  assert.equal(used.result.totals.taxableIncome, '190000');
+  const next = await computeCorpScenario(projection.id);
+  assert.equal(next.result.totals.taxableIncome, '250000');
+  assert.equal(next.facts.carryforwards.nonCapLoss.toFixed(2), '0.00');
+  assert.equal(next.facts.carryforwards.netCapitalLoss.toFixed(2), '4000.00', 'no gains, so unused');
+});
+
 test('rejects when parent is not a year-N scenario for the same entity', async () => {
   const household = await Household.create({ name: 'T' });
   const entityA = await Entity.create({

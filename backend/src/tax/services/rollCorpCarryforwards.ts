@@ -6,30 +6,38 @@ export type CorpRollResult = {
   written: Array<{ kind: string; amount: string }>;
 };
 
-type CorpBalances = Record<'grip' | 'cda' | 'erdtoh' | 'nerdtoh', Decimal>;
+type CorpBalances = Record<
+  'grip' | 'cda' | 'erdtoh' | 'nerdtoh' | 'non_cap_loss' | 'cap_loss', Decimal
+>;
+
+type ClosingTotals = Pick<CorpTaxReturn['totals'],
+  'gripEnding' | 'cdaEnding' | 'erdtohEnding' | 'nerdtohEnding'
+  | 'nonCapLossEnding' | 'netCapitalLossEnding'>;
 
 /**
  * The balances a fiscal year closes on, which the next one opens on. Pure: a
  * projection calls this on a what-if return, so it must never write.
  */
-export function computeCorpCarryforwards(
-  totals: Pick<CorpTaxReturn['totals'], 'gripEnding' | 'cdaEnding' | 'erdtohEnding' | 'nerdtohEnding'>,
-): CorpBalances {
+export function computeCorpCarryforwards(totals: ClosingTotals): CorpBalances {
   return {
     grip: totals.gripEnding,
     cda: totals.cdaEnding,
     erdtoh: totals.erdtohEnding,
     nerdtoh: totals.nerdtohEnding,
+    non_cap_loss: totals.nonCapLossEnding,
+    cap_loss: totals.netCapitalLossEnding,
   };
 }
 
 /**
- * Roll forward corp carryforwards from fiscal year ending in N to year N+1.
- * Reads CorpTaxReturn.totals (ending balances after dividend refund + additions).
+ * Roll forward a corporation's closing balances to its next fiscal year.
+ *
+ * `asOfYear` is the year the closing fiscal year STARTED in: the next one starts
+ * a year later, and buildCorpFacts reads the row for the year before its start.
  */
 export async function rollCorpCarryforwards(
   entityId: number,
-  asOfYear: number,  // typically: fiscalYear.endDate.slice(0, 4) - 0 (year of fiscal year end)
+  asOfYear: number,
   ret: CorpTaxReturn,
 ): Promise<CorpRollResult> {
   const balances = computeCorpCarryforwards(ret.totals);

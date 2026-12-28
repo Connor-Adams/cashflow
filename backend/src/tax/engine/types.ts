@@ -199,6 +199,10 @@ export type CorpTaxReturn = {
     netTaxPayable: Decimal;
     gripEnding: Decimal;
     cdaEnding: Decimal;
+    /** Non-capital losses left for next year: opening − used + this year's loss. */
+    nonCapLossEnding: Decimal;
+    /** Net capital losses (at the inclusion rate) left for next year. */
+    netCapitalLossEnding: Decimal;
     erdtohEnding: Decimal;
     nerdtohEnding: Decimal;
   };

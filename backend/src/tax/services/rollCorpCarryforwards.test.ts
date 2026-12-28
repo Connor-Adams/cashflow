@@ -63,13 +63,15 @@ function makeCorpRet(overrides: Partial<CorpTaxReturn['totals']> = {}): CorpTaxR
       cdaEnding: zero,
       erdtohEnding: zero,
       nerdtohEnding: zero,
+      nonCapLossEnding: zero,
+      netCapitalLossEnding: zero,
       ...overrides,
     },
     warnings: [],
   };
 }
 
-test('roll corp: zero balances writes 4 rows with 0.0000', async () => {
+test('roll corp: zero balances writes 6 rows with 0.0000', async () => {
   const household = await Household.create({ name: 'Corp Roll Basic' });
   const entity = await Entity.create({
     householdId: household.id,
@@ -81,13 +83,15 @@ test('roll corp: zero balances writes 4 rows with 0.0000', async () => {
 
   const result = await rollCorpCarryforwards(entity.id, 2025, makeCorpRet());
 
-  assert.equal(result.written.length, 4);
+  assert.equal(result.written.length, 6);
 
   const kinds = result.written.map(w => w.kind);
   assert.ok(kinds.includes('grip'));
   assert.ok(kinds.includes('cda'));
   assert.ok(kinds.includes('erdtoh'));
   assert.ok(kinds.includes('nerdtoh'));
+  assert.ok(kinds.includes('non_cap_loss'));
+  assert.ok(kinds.includes('cap_loss'));
 
   for (const w of result.written) {
     assert.equal(w.amount, '0.0000', `expected 0.0000 for ${w.kind}, got ${w.amount}`);
@@ -95,7 +99,7 @@ test('roll corp: zero balances writes 4 rows with 0.0000', async () => {
 
   // Verify rows persisted to DB
   const dbRows = await Carryforward.findAll({ where: { entityId: entity.id, asOfYear: 2025 } });
-  assert.equal(dbRows.length, 4);
+  assert.equal(dbRows.length, 6);
 });
 
 test('roll corp: nonzero GRIP and CDA are persisted correctly', async () => {

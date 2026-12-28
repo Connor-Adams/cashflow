@@ -163,3 +163,53 @@ test('flagged: salary above net revenue leaves no PSB tax', () => {
   assert.equal(ret.totals.taxableIncome.toFixed(2), '0.00');
   assert.equal(ret.totals.netTaxPayable.toFixed(2), '0.00');
 });
+
+// ---------------------------------------------------------------------------
+// Loss balances carried to the next year: opening − used + new.
+// ---------------------------------------------------------------------------
+
+const opening = (over: Partial<CorpTaxYearFacts['carryforwards']>) => ({
+  grip: D('0'), cda: D('0'), erdtoh: D('0'), nerdtoh: D('0'),
+  nonCapLoss: D('0'), netCapitalLoss: D('0'), ...over,
+});
+
+test('a non-capital loss is carried forward only as far as this year did not use it', () => {
+  const year = (revenueAmount: string) => buildT2(facts({
+    activeBusinessIncome: [revenue(revenueAmount)], salaryPaid: D('0'),
+    carryforwards: opening({ nonCapLoss: D('60000') }),
+  }), r);
+  const partly = year('45000');
+  assert.equal(partly.totals.taxableIncome.toFixed(2), '0.00');
+  assert.equal(partly.totals.nonCapLossEnding.toFixed(2), '15000.00');
+  const fully = year('100000');
+  assert.equal(fully.totals.taxableIncome.toFixed(2), '40000.00');
+  assert.equal(fully.totals.nonCapLossEnding.toFixed(2), '0.00');
+});
+
+test('a loss year adds what investment income did not absorb', () => {
+  const ret = buildT2(facts({
+    activeBusinessIncome: [revenue('50000')], salaryPaid: D('90000'),
+    investmentIncome: {
+      interest: [{ source: 'bank', amount: D('10000'), cadAmount: D('10000') }],
+      eligibleDividends: [], nonEligibleDividends: [], rentNet: [],
+    },
+    carryforwards: opening({ nonCapLoss: D('5000') }),
+  }), r);
+  assert.equal(ret.totals.taxableIncome.toFixed(2), '0.00');
+  assert.equal(ret.totals.nonCapLossEnding.toFixed(2), '35000.00'); // 5,000 + (90,000 − 50,000 − 10,000)
+});
+
+test('net capital losses are used against gains only, and a losing year adds to them', () => {
+  const event = (proceeds: string, acb: string) => ({
+    source: 'sell', securityId: 1, proceeds: D(proceeds), acb: D(acb), outlays: D('0'), date: '2026-06-01',
+  });
+  const gain = buildT2(facts({
+    capitalGainEvents: [event('10000', '6000')], carryforwards: opening({ netCapitalLoss: D('5000') }),
+  }), r);
+  assert.equal(gain.totals.netCapitalLossEnding.toFixed(2), '3000.00'); // 5,000 − 4,000 × 50%
+  const loss = buildT2(facts({
+    capitalGainEvents: [event('6000', '10000')], carryforwards: opening({ netCapitalLoss: D('5000') }),
+  }), r);
+  assert.equal(loss.totals.netCapitalLossEnding.toFixed(2), '7000.00');
+  assert.equal(loss.totals.taxableIncome.toFixed(2), '70000.00', 'a capital loss never reduces business income');
+});
