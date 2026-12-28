@@ -54,6 +54,12 @@ export type PdfParseContext = {
 export type PdfStatementHeader = {
   /** Last-4 (or other distinguishing suffix) used as Account.shortCode. */
   accountSuffix: string;
+  /**
+   * Suffix of the account number this account had before the institution moved
+   * it to new bank details, when the statement prints one (Wise "Previous"
+   * block). Lets the importer find the account still keyed on the old number.
+   */
+  previousAccountSuffix?: string;
   /** Human-readable product label from the PDF (e.g. "RBC Day to Day Banking"). */
   productLabel: string;
   /** Maps to the Account.accountType enum. */

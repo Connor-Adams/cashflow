@@ -122,3 +122,59 @@ test('built-in registry includes Wise parser', async () => {
   const hit = mod.findPdfParser([mk('Wise Payments Canada Inc.')]);
   assert.equal(hit?.id, 'wise_statement');
 });
+
+// When Wise moves an account to new bank details mid-period the header grows a
+// "Current" and a "Previous" block, and the columns interleave with the address
+// so no value shares a line with the holder. Line shapes below are what
+// extractPdfLines yields for a real statement of this kind; the numbers are
+// made up.
+const CURRENT_PREVIOUS_HEADER: PdfLine[] = [
+  mk(' Wise Payments Canada Inc.'),
+  mk(' CAD statement'),
+  mk(' 1 October 2026 [GMT-04:00] - 28 December 2026 [GMT-05:00]'),
+  mk(' Generated on: 28 December 2026'),
+  mk(' Account Holder                                         Current'),
+  mk(' CDG Labs Inc.'),
+  mk(' Account number             Institution number'),
+  mk(' 485 Sandmere Place'),
+  mk(' 300417755                       705'),
+  mk(' Oakville'),
+  mk(' Transit number'),
+  mk(' ON'),
+  mk(' L6L4G5                                         00001'),
+  mk(' Canada'),
+  mk(' Swift/BIC'),
+  mk(' TRWICAW1XXX'),
+  mk(' Previous'),
+  mk(' Account number             Institution number'),
+  mk(' 200116984719                    621'),
+  mk(' Transit number'),
+  mk(' 16001'),
+  mk(' Swift/BIC'),
+  mk(' TRWICAW1XXX'),
+  mk(' CAD on 28 December 2026 [GMT-05:00]   0.00 CAD'),
+];
+
+test('parseWiseStatementHeader reads the current account number from a Current/Previous header', () => {
+  const header = parseWiseStatementHeader(CURRENT_PREVIOUS_HEADER);
+  assert.equal(header.accountSuffix, '7755');
+  assert.equal(header.accountHolder, 'CDG Labs Inc.');
+  assert.equal(header.currency, 'CAD');
+  assert.equal(header.periodEnd, '2026-12-28');
+});
+
+test('parseWiseStatementHeader reports the previous account number so the old account can be found', () => {
+  const header = parseWiseStatementHeader(CURRENT_PREVIOUS_HEADER);
+  assert.equal(header.previousAccountSuffix, '4719');
+});
+
+test('parseWiseStatementHeader reports no previous account number on an ordinary header', () => {
+  const header = parseWiseStatementHeader([
+    mk('Wise Payments Canada Inc.'),
+    mk('CAD statement'),
+    mk('June 20, 2025 [GMT-04:00] - May 25, 2026 [GMT-04:00]'),
+    mk('Account Holder                        Account number                    Institution number'),
+    mk('CDG Labs Inc.                             200116984719                             621'),
+  ]);
+  assert.equal(header.previousAccountSuffix, undefined);
+});
