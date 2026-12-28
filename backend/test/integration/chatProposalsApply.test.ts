@@ -468,11 +468,10 @@ test('buildRuleUpdatePreview rejects non-whitelisted patch keys', async () => {
   assert.equal(rule!.category, 'Original');
 });
 
-test('applyRuleUpdate defense-in-depth rejects bad patch persisted on the proposal row', async () => {
-  // Defense-in-depth: even if a bad patch somehow lands in the payload
-  // (manual DB edit, older buggy code path), applyProposal must throw rather
-  // than write a forged field. We tamper with the payload after the preview
-  // is built to simulate this.
+test('applyProposal refuses a bad patch persisted on the proposal row', async () => {
+  // Even if a bad patch somehow lands in the payload (manual DB edit, older
+  // code path), applyProposal must refuse it rather than write a forged field.
+  // We tamper with the payload after the preview is built to simulate this.
   const ctx = await makeCtx();
   const ruleId = await seedRule(models, ctx.householdId, {
     merchantPattern: 'DEFENSE',
@@ -494,10 +493,11 @@ test('applyRuleUpdate defense-in-depth rejects bad patch persisted on the propos
     { where: { id: built.proposal_id } }
   );
 
-  await assert.rejects(
-    () => proposals.applyProposal(built.proposal_id, ctx),
-    /rule patch validation failed/
-  );
+  const res = await proposals.applyProposal(built.proposal_id, ctx);
+  assert.equal(res.ok, false);
+  if (res.ok) return;
+  assert.equal(res.code, 'invalid');
+  assert.match(res.message, /not in the rule patch whitelist/);
 
   // The rule must NOT have been mutated.
   const rule = await models.Rule.findByPk(ruleId);

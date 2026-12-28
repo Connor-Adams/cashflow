@@ -6,7 +6,9 @@ import {
 } from '../../models';
 import { sequelize } from '../../db';
 import type { ChatToolDefinition } from './openaiClient';
-import { caseInsensitiveLikeOp } from './_common';
+import { InvalidArgument, schemaOf } from './fields';
+import { RULE_PATCH, TRANSACTION_PATCH } from './patches';
+import { FILTER_FIELDS, transactionWhere } from './transactionFilter';
 import {
   buildTransactionEditPreview,
   buildBulkPatchPreview,
@@ -39,6 +41,9 @@ interface ToolImpl {
 
 const tools: Record<string, ToolImpl> = {};
 
+const CATEGORY_NOTE =
+  'When the preview has creates_category, no category has that name yet and Apply will add it: tell the user.';
+
 export function registerTool(name: string, impl: ToolImpl) {
   tools[name] = impl;
 }
@@ -63,6 +68,7 @@ export async function dispatchTool(
   try {
     return await t.execute(parsed, ctx);
   } catch (e) {
+    if (e instanceof InvalidArgument) return { ok: false, error: e.message };
     return {
       ok: false,
       error: `tool execution failed: ${(e as Error).message}`,
@@ -83,56 +89,17 @@ registerTool('query_transactions', {
       parameters: {
         type: 'object',
         properties: {
-          merchant_pattern: {
-            type: 'string',
-            description:
-              'Case-insensitive substring applied to merchant_clean. Call the tool multiple times if you need alternation (`grocer` then `loblaws`).',
-          },
-          category: { type: 'string' },
-          currency: { type: 'string' },
-          date_from: { type: 'string', description: 'YYYY-MM-DD inclusive' },
-          date_to: { type: 'string', description: 'YYYY-MM-DD inclusive' },
-          account_id: { type: 'integer' },
-          split_type: {
-            type: 'string',
-            enum: ['me', 'partner', 'shared', 'business'],
-          },
-          review_flag: { type: 'boolean' },
-          min_amount: { type: 'number' },
-          max_amount: { type: 'number' },
+          ...schemaOf(FILTER_FIELDS),
           limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
         },
       },
     },
   },
   async execute(args, ctx) {
-    const a = (args as Record<string, unknown>) ?? {};
-    const filters: Record<string, unknown> = { householdId: ctx.householdId };
-    if (typeof a.merchant_pattern === 'string')
-      filters.merchantClean = { [caseInsensitiveLikeOp()]: `%${a.merchant_pattern}%` };
-    if (typeof a.category === 'string') filters.finalCategory = a.category;
-    if (typeof a.currency === 'string') filters.currency = a.currency;
-    if (typeof a.account_id === 'number') filters.accountId = a.account_id;
-    if (typeof a.split_type === 'string') filters.finalSplitType = a.split_type;
-    if (typeof a.review_flag === 'boolean') filters.reviewFlag = a.review_flag;
-    const dateRange: Record<string, unknown> = {};
-    if (typeof a.date_from === 'string') dateRange[Op.gte as unknown as string] = a.date_from;
-    if (typeof a.date_to === 'string') dateRange[Op.lte as unknown as string] = a.date_to;
-    if (Object.getOwnPropertySymbols(dateRange).length > 0) filters.date = dateRange;
-    const amountRange: Record<string, unknown> = {};
-    if (typeof a.min_amount === 'number') amountRange[Op.gte as unknown as string] = a.min_amount;
-    if (typeof a.max_amount === 'number') amountRange[Op.lte as unknown as string] = a.max_amount;
-    if (Object.getOwnPropertySymbols(amountRange).length > 0) filters.amount = amountRange;
-
-    // Mirror visibleTransactionWhere from src/auth/scope.ts: restrict to rows
-    // the user is allowed to see within their household.
-    const where = {
-      ...filters,
-      [Op.or]: [{ visibility: 'shared' }, { createdByUserId: ctx.userId }],
-    };
-
+    const { limit: rawLimit, ...filter } = (args as Record<string, unknown>) ?? {};
+    const where = transactionWhere(filter, ctx);
     const limit = Math.min(
-      Math.max(typeof a.limit === 'number' ? Math.floor(a.limit) : 20, 1),
+      Math.max(typeof rawLimit === 'number' ? Math.floor(rawLimit) : 20, 1),
       50
     );
     const matchedCount = await Transaction.count({ where });
@@ -409,17 +376,13 @@ registerTool('propose_transaction_edit', {
     function: {
       name: 'propose_transaction_edit',
       description:
-        'Stage a per-row edit. Returns a proposal_id + before/after preview. Apply happens when the user clicks Apply.',
+        `Stage a per-row edit. Returns a proposal_id + before/after preview. Apply happens when the user clicks Apply. ${CATEGORY_NOTE}`,
       parameters: {
         type: 'object',
         required: ['transaction_id', 'patch'],
         properties: {
           transaction_id: { type: 'integer' },
-          patch: {
-            type: 'object',
-            description:
-              'Whitelisted fields: split_override, pct_me_override, pct_partner_override, category_override, business_override, notes, review_flag.',
-          },
+          patch: { type: 'object', properties: schemaOf(TRANSACTION_PATCH) },
         },
       },
     },
@@ -447,17 +410,13 @@ registerTool('propose_bulk_patch', {
     function: {
       name: 'propose_bulk_patch',
       description:
-        'Stage a bulk edit by filter. Returns matched_count + sample (≤10 before/after rows). If matched_count is too high, you get a filter_too_broad error — refine and retry.',
+        `Stage a bulk edit by filter. Returns matched_count + sample (≤10 before/after rows). If matched_count is too high, you get a filter_too_broad error — refine and retry. ${CATEGORY_NOTE}`,
       parameters: {
         type: 'object',
         required: ['filter', 'patch'],
         properties: {
-          filter: {
-            type: 'object',
-            description:
-              'Same filter shape as query_transactions: merchant_pattern, category, currency, date_from, date_to, account_id, split_type.',
-          },
-          patch: { type: 'object' },
+          filter: { type: 'object', properties: schemaOf(FILTER_FIELDS) },
+          patch: { type: 'object', properties: schemaOf(TRANSACTION_PATCH) },
         },
       },
     },
@@ -481,25 +440,11 @@ registerTool('propose_rule_create', {
     type: 'function',
     function: {
       name: 'propose_rule_create',
-      description: 'Stage creating a new rule, optionally date-scoped.',
+      description: `Stage creating a new rule, optionally date-scoped. ${CATEGORY_NOTE}`,
       parameters: {
         type: 'object',
         required: ['merchant_pattern'],
-        properties: {
-          merchant_pattern: { type: 'string' },
-          match_kind: { type: 'string', enum: ['substring', 'regex'] },
-          priority: { type: 'integer' },
-          category: { type: 'string' },
-          is_business: { type: 'boolean' },
-          split_type: {
-            type: 'string',
-            enum: ['me', 'partner', 'shared', 'business'],
-          },
-          pct_me: { type: 'number', minimum: 0, maximum: 1 },
-          pct_partner: { type: 'number', minimum: 0, maximum: 1 },
-          effective_from: { type: 'string', description: 'YYYY-MM-DD' },
-          effective_to: { type: 'string', description: 'YYYY-MM-DD' },
-        },
+        properties: schemaOf(RULE_PATCH),
       },
     },
   },
@@ -520,13 +465,13 @@ registerTool('propose_rule_update', {
     type: 'function',
     function: {
       name: 'propose_rule_update',
-      description: 'Stage updating an existing rule.',
+      description: `Stage updating an existing rule. ${CATEGORY_NOTE}`,
       parameters: {
         type: 'object',
         required: ['rule_id', 'patch'],
         properties: {
           rule_id: { type: 'integer' },
-          patch: { type: 'object' },
+          patch: { type: 'object', properties: schemaOf(RULE_PATCH) },
         },
       },
     },
