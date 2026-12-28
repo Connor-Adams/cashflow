@@ -58,6 +58,10 @@ import { parseLongDate, parseMoney } from './dateHelpers';
  * Page breaks can split a 3-line block across pages — the walker treats lines
  * as a flat stream and ignores page footers (`ref:... N / N`).
  *
+ * Payments with a file attached are listed again after the last transaction,
+ * under "Download attachments", as "<date> · Transaction: <TXNID>" links with
+ * no amount. They repeat transactions already read and are skipped.
+ *
  * TXNID forms: `TRANSFER-12345`, `BALANCE-12345`, `CARD-12345`,
  * `BANK_DETAILS_ORDER_CHECKOUT-invoice-12345`. Used as `sourceReference` for
  * dedup and (for `BALANCE-*` IDs) FX-pair linking across the matching USD/CAD
@@ -78,6 +82,7 @@ const DATE_TXNID_RE =
   /^(\d{1,2}\s+[A-Z][a-z]+\s+\d{4}|[A-Z][a-z]+\s+\d{1,2},\s+\d{4})\s+.*?Transaction:\s+([A-Z_]+(?:-[a-z]+)*-\d+)(?:\s+Reference:\s+(\S+))?/;
 const MONEY_TOKEN_RE = /^-?[\d,]+\.\d{2}$/;
 const MONEY_GLOBAL_RE = /-?[\d,]+\.\d{2}/g;
+const ATTACHMENTS_HEADING_RE = /^Download attachments$/i;
 const PAGE_FOOTER_RE = /^ref:[a-f0-9-]+\s+\d+\s*\/\s*\d+$/;
 const FOOTER_HINTS = [
   /money service business/i,
@@ -302,6 +307,18 @@ function extractAmountFromInline(
   return Number.isFinite(signed) ? signed : null;
 }
 
+/**
+ * True for the "Download attachments" heading and for a link under it to a
+ * transaction already in `rows`. A link to one that is NOT in `rows` stays
+ * unmatched, so a transaction the walker missed is still reported.
+ */
+function isAttachmentLine(text: string, rows: WiseRow[]): boolean {
+  if (ATTACHMENTS_HEADING_RE.test(text)) return true;
+  if (!/·\s*Transaction:/.test(text)) return false;
+  const sourceReference = DATE_TXNID_RE.exec(text)?.[2];
+  return rows.some((r) => r.sourceReference === sourceReference);
+}
+
 export function parseWiseStatementBody(
   lines: PdfLine[],
 ): { rows: WiseRow[]; parseErrors: ParseErrors } {
@@ -321,6 +338,7 @@ export function parseWiseStatementBody(
     if (isPageFooter(text)) continue;
     if (isColumnHeader(text)) continue;
     if (BALANCE_HEADER_RE.test(text)) continue;
+    if (isAttachmentLine(text, rows)) continue;
 
     const dateIdMatch = DATE_TXNID_RE.exec(text);
     if (dateIdMatch) {
