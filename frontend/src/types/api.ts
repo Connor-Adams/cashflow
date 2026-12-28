@@ -1611,9 +1611,11 @@ export type SurplusRecommendation = 'payoff' | 'invest' | 'tie';
 
 /** #654 — static "pay off debt vs. invest the surplus" comparison. */
 export type SurplusPayoffVsInvest = {
-  /** Interest avoided by throwing the surplus at debt (from the payoff engine). */
+  /** The money both sides are about: the surplus, up to what is owed. */
+  amount: number;
+  /** Interest avoided over the horizon by paying `amount` off the debts today. */
   interestSaved: number;
-  /** Growth from investing the surplus one-time over the horizon. */
+  /** Growth from investing `amount` once over the same horizon. */
   investGain: number;
   assumedAnnualReturnRate: number;
   horizonYears: number;
@@ -1628,7 +1630,7 @@ export type Surplus = {
   amount: number;
   buffer: number;
   topGoal: SurplusTopGoal | null;
-  /** null when the household has no debt in the surplus currency. */
+  /** null without a surplus, or without a debt that has an interest rate, in this currency. */
   payoffVsInvest: SurplusPayoffVsInvest | null;
 };
 
