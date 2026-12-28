@@ -45,3 +45,19 @@ test('linked mixed order splits across categories; total invariant', () => {
   assert.equal(r.countById.get(10), 1);
   assert.equal(r.countById.get(20), 1); // counted once per distinct category
 });
+
+test('total stays invariant when the order holds more in items than was charged', () => {
+  const rows = [
+    { id: 3, amount: '-113.00', finalCategory: 'Coffee', finalCategoryId: 10, txnType: null, accountType: null },
+  ];
+  const book = { totalPrice: '100.00', unitPrice: null, quantity: 1, inferredCategory: 'Books', inferredCategoryId: 20, categoryOverride: null, categoryOverrideId: null, businessUsePercent: null, businessUseOverride: null };
+  const ctx: ItemAllocationContext = {
+    linksByTxn: new Map([[3, [{ externalOrderId: 98, linkedAmount: null }]]]),
+    ordersById: new Map([[98, { id: 98, subtotal: null, tax: '13.00', shipping: null, total: '113.00', currency: 'CAD' }]]),
+    itemsByOrder: new Map([[98, [{ id: 1, ...book }, { id: 2, ...book }]]]),
+  };
+  const r = aggregateSpendByCategoryDecomposed(rows, tree, ctx, 'CAD');
+  assert.equal(Math.round((r.amountById.get(20) ?? 0) * 100) / 100, 113);
+  assert.equal(r.amountById.get(10) ?? 0, 0);
+  assert.equal(r.countById.get(10), undefined);
+});

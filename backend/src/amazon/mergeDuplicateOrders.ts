@@ -2,6 +2,7 @@ import { Op } from 'sequelize';
 import { sequelize } from '../db';
 import { ExternalOrder, ExternalOrderItem, TransactionOrderLink, Receipt, ExternalOrderTender } from '../models';
 import { logger } from '../observability/logger';
+import { normalizeTitle } from './normalizeAmazonOrder';
 
 /**
  * Fold Amazon orders that share a vendorOrderId into one row.
@@ -39,12 +40,13 @@ import { logger } from '../observability/logger';
  *  - Receipts and ExternalOrderTenders on a losing order are re-pointed too,
  *    for the same reason — a user may have manually attached a receipt image
  *    to whichever row existed at the time.
- *  - Items are unioned onto the survivor, skipping an item that is already
- *    present by (title, totalPrice, quantity) so a re-run (or an order that
- *    already got partially merged) doesn't duplicate them. Cross-source items
- *    rarely collide on this key in practice (the CSV and email format titles
- *    differently), so this is mostly a duplicate-import guard rather than a
- *    real cross-source de-dupe — unioning is the safe default when in doubt.
+ *  - Items are unioned onto the survivor, one line per product. A losing item
+ *    whose twin the survivor already holds is folded into that twin: the same
+ *    title, line price and quantity, or the same price and quantity with one
+ *    title a truncation of the other (the email cuts long titles short, the CSV
+ *    does not). See `pairSameProducts`. Anything less certain is kept, so an
+ *    order can still list a product twice. That does not inflate spend:
+ *    `splitTxnByItems` caps an order's items at what the order cost.
  *
  * Idempotent: once a vendorOrderId's losers are destroyed, later runs see a
  * single row for that id and skip it.
@@ -121,32 +123,24 @@ export async function mergeDuplicateAmazonOrders(args: {
         );
 
         for (const loser of losers) {
-          // --- items: union onto the survivor, skipping ones already present ---
+          // --- items: union onto the survivor, folding the same product into one line ---
           const [survivorItems, loserItems] = await Promise.all([
             ExternalOrderItem.findAll({ where: { externalOrderId: survivor.id }, transaction: t }),
             ExternalOrderItem.findAll({ where: { externalOrderId: loser.id }, transaction: t }),
           ]);
-          const survivorItemsByKey = new Map(survivorItems.map((it) => [itemDedupeKey(it), it]));
+          const twins = pairSameProducts(survivorItems, loserItems);
           for (const item of loserItems) {
-            const key = itemDedupeKey(item);
-            const existing = survivorItemsByKey.get(key);
-            if (existing) {
-              // categoryOverride/categoryOverrideId/businessUseOverride are hand-entered
-              // values the survivor's twin may lack; businessUsePercent is the
-              // exception — scanReceipts.ts writes it from the extractor at item
-              // creation, but coalescing it the same direction as the rest is still
-              // right for two rows describing one order. Copy any of these the
-              // survivor is missing before discarding the loser item, so a nightly
-              // merge never silently deletes them.
-              const overridePatch = missingOverrideFields(existing, item);
-              if (Object.keys(overridePatch).length > 0) {
-                await existing.update(overridePatch as never, { transaction: t });
-              }
-              await item.destroy({ transaction: t });
-            } else {
-              survivorItemsByKey.set(key, item);
+            const twin = twins.get(item);
+            if (!twin) {
               await item.update({ externalOrderId: survivor.id }, { transaction: t });
+              continue;
             }
+            // Copy what only the losing item knows before discarding it, so a
+            // nightly merge never silently deletes a user's choice.
+            const patch = missingItemFields(twin, item);
+            if (normalizeTitle(item.title).length > normalizeTitle(twin.title).length) patch.title = item.title;
+            if (Object.keys(patch).length > 0) await twin.update(patch as never, { transaction: t });
+            await item.destroy({ transaction: t });
           }
 
           // --- transaction<->order links: re-parent, resolving same-transaction conflicts ---
@@ -218,42 +212,98 @@ function extractGmailMessageId(rawPayload: unknown): string | null {
   return null;
 }
 
-const ITEM_OVERRIDE_FIELDS = [
-  'categoryOverride',
-  'categoryOverrideId',
-  'businessUseOverride',
-  'businessUsePercent',
+/**
+ * Item fields worth keeping from a discarded twin: the user's overrides, and
+ * the category, name and prices a source or the AI supplied. Each group is one
+ * fact, led by its value, and is taken whole or not at all. Filling them in
+ * field by field could pair one item's category name with the other's id.
+ */
+const COALESCED_ITEM_FIELDS = [
+  ['categoryOverride', 'categoryOverrideId'],
+  ['businessUseOverride'],
+  ['businessUsePercent'],
+  ['inferredCategory', 'inferredCategoryId', 'confidence'],
+  ['displayName', 'displayNameConfidence'],
+  ['itemNumber'],
+  ['unitPrice'],
 ] as const;
 
-type ItemOverrideField = (typeof ITEM_OVERRIDE_FIELDS)[number];
-type ItemWithOverrides = Pick<ExternalOrderItem, ItemOverrideField>;
-
-/**
- * Hand-entered override fields the survivor item lacks but its about-to-be-
- * destroyed dedupe-collision twin (loser) carries (businessUsePercent is the
- * one exception — scanReceipts.ts writes it from the extractor at item
- * creation, not by hand — but it coalesces the same direction as the rest).
- * Never includes a field the survivor item already has a value for — the
- * survivor's own override always wins.
- */
-function missingOverrideFields(survivorItem: ItemWithOverrides, loserItem: ItemWithOverrides): Record<string, unknown> {
+/** The facts the survivor's item lacks and its losing twin carries. A value the
+ * survivor's item already has always wins. */
+function missingItemFields(survivorItem: ExternalOrderItem, loserItem: ExternalOrderItem): Record<string, unknown> {
   const patch: Record<string, unknown> = {};
-  for (const field of ITEM_OVERRIDE_FIELDS) {
-    if (survivorItem[field] == null && loserItem[field] != null) {
-      patch[field] = loserItem[field];
-    }
+  for (const group of COALESCED_ITEM_FIELDS) {
+    if (survivorItem[group[0]] != null || loserItem[group[0]] == null) continue;
+    for (const field of group) patch[field] = loserItem[field];
   }
   return patch;
+}
+
+type ProductLine = Pick<ExternalOrderItem, 'title' | 'quantity' | 'unitPrice' | 'totalPrice'>;
+
+/**
+ * Pair each losing item with the survivor's item for the same product. Every
+ * item is used at most once, so an order that really lists one product on two
+ * lines keeps both. Truncated titles pair only when neither side has a second
+ * candidate: two variants can share a price and the start of a title.
+ */
+function pairSameProducts<T extends ProductLine>(survivorItems: T[], loserItems: T[]): Map<T, T> {
+  const twins = new Map<T, T>();
+  const free = new Set(survivorItems);
+  for (const item of loserItems) {
+    const twin = [...free].find((s) => s.title === item.title && sameLine(s, item));
+    if (!twin) continue;
+    twins.set(item, twin);
+    free.delete(twin);
+  }
+
+  const unpaired = loserItems.filter((item) => !twins.has(item));
+  for (const item of unpaired) {
+    const candidates = [...free].filter((s) => isTruncatedTwin(s, item));
+    if (candidates.length !== 1) continue;
+    if (unpaired.filter((other) => isTruncatedTwin(candidates[0], other)).length !== 1) continue;
+    twins.set(item, candidates[0]);
+  }
+  return twins;
+}
+
+function linePriceCents(item: ProductLine): number | null {
+  const total = numberOrNull(item.totalPrice);
+  if (total != null) return Math.round(total * 100);
+  const unit = numberOrNull(item.unitPrice);
+  return unit == null ? null : Math.round(unit * item.quantity * 100);
+}
+
+function sameLine(a: ProductLine, b: ProductLine): boolean {
+  return a.quantity === b.quantity && linePriceCents(a) === linePriceCents(b);
+}
+
+function isTruncatedTwin(a: ProductLine, b: ProductLine): boolean {
+  return (
+    linePriceCents(a) != null &&
+    sameLine(a, b) &&
+    (isTruncationOf(a.title, b.title) || isTruncationOf(b.title, a.title))
+  );
+}
+
+/** Fewer characters than this ("USB C Cable") name a kind of product, not one. */
+const MIN_TRUNCATED_TITLE = 20;
+
+/** Whether `short` is `long` or its beginning, ignoring case and punctuation
+ * (which also drops a trailing "..."). */
+function isTruncationOf(short: string, long: string): boolean {
+  const start = normalizeTitle(short);
+  const full = normalizeTitle(long);
+  if (start.length < MIN_TRUNCATED_TITLE || start.length > full.length) return false;
+  // "Size 1" is not the start of "Size 10".
+  const cutsANumber = /\d$/.test(start) && /^\d/.test(full.slice(start.length));
+  return full.startsWith(start) && !cutsANumber;
 }
 
 function numberOrNull(value: unknown): number | null {
   if (value == null || value === '') return null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
-}
-
-function itemDedupeKey(item: { title: string; totalPrice: string | null; quantity: number }): string {
-  return `${item.title}|${item.totalPrice}|${item.quantity}`;
 }
 
 const STATUS_RANK: Record<string, number> = { accepted: 3, rejected: 2, suggested: 1 };

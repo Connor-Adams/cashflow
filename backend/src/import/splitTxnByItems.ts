@@ -85,6 +85,50 @@ function effectiveBusinessFraction(item: AllocatorItem, fallback: number): numbe
   return fallback;
 }
 
+type ItemPortion = { item: AllocatorItem; portion: number };
+
+function sumPortions(portions: ItemPortion[]): number {
+  return portions.reduce((sum, { portion }) => sum + portion, 0);
+}
+
+/**
+ * What each of one order's items contributes to the linked charge: its price
+ * plus its share of tax and shipping, scaled down when the items add up to more
+ * than the part of the order this link pays for.
+ */
+function itemPortions(link: AllocatorLink, order: AllocatorOrder, items: AllocatorItem[]): ItemPortion[] {
+  const orderTotal = n(order.total);
+  const linkAmt = link.linkedAmount != null ? n(link.linkedAmount) : orderTotal;
+  const share = orderTotal > 0 ? linkAmt / orderTotal : 1;
+
+  const baseSum = items.reduce((s, it) => s + itemBase(it), 0);
+  if (baseSum <= 0) {
+    return items.map((item) => ({ item, portion: linkAmt / items.length }));
+  }
+
+  const extras = (n(order.tax) + n(order.shipping)) * share;
+  const portions = items.map((item) => {
+    const base = itemBase(item);
+    return { item, portion: base * share + extras * (base / baseSum) };
+  });
+  const sum = sumPortions(portions);
+  // No known order amount (0) means there is nothing to cap against.
+  if (linkAmt <= 0 || sum <= linkAmt) return portions;
+  return portions.map(({ item, portion }) => ({ item, portion: portion * (linkAmt / sum) }));
+}
+
+/**
+ * Split one transaction's amount over the categories of the items it paid for.
+ *
+ * The allocations add up to the transaction amount and none exceeds it: an
+ * order's items never count for more than the order cost, and all orders
+ * together never for more than the charge. What the items leave unexplained
+ * goes to the transaction's own category. Item lines can be worth more than was
+ * paid (a product stored twice, a discount, one charge of several for the same
+ * order). Those are scaled down rather than booked in full with an
+ * opposite-signed correction: consumers that read spend rows only (budgets), or
+ * absolute amounts (reporting), would count more spend than was charged.
+ */
 export function splitTxnByItems(input: AllocatorInput): CategoryAllocation[] {
   const { txn, links, ordersById, itemsByOrder } = input;
   const txnAmount = n(txn.amount);
@@ -144,50 +188,31 @@ export function splitTxnByItems(input: AllocatorInput): CategoryAllocation[] {
     }
   };
 
-  let allocated = 0;
-  for (const link of usable) {
-    const order = ordersById.get(link.externalOrderId)!;
-    const items = itemsByOrder.get(link.externalOrderId)!;
-    const orderTotal = n(order.total);
-    const linkAmt = link.linkedAmount != null ? n(link.linkedAmount) : orderTotal;
-    const share = orderTotal > 0 ? linkAmt / orderTotal : 1;
+  const orderPortions = usable.map((link) => itemPortions(
+    link,
+    ordersById.get(link.externalOrderId)!,
+    itemsByOrder.get(link.externalOrderId)!,
+  ));
+  const itemized = sumPortions(orderPortions.flat());
+  const chargeScale = itemized > txnAbs ? txnAbs / itemized : 1;
 
-    const baseSum = items.reduce((s, it) => s + itemBase(it), 0);
-    const extras = (n(order.tax) + n(order.shipping)) * share;
-
-    if (baseSum <= 0) {
-      const portion = linkAmt / items.length;
-      for (const it of items) {
-        const cat = effectiveCategory(it, txn.finalCategory);
-        const catId = effectiveCategoryId(it, txnCategoryId);
-        const biz = effectiveBusinessFraction(it, txnBizFraction) * portion;
-        add(cat, catId, portion * sign, biz * sign);
-        allocated += portion;
-      }
-      continue;
-    }
-
-    for (const it of items) {
-      const rawBase = itemBase(it);
-      const weight = baseSum > 0 ? rawBase / baseSum : 0;
-      const portion = rawBase * share + extras * weight;
-      const cat = effectiveCategory(it, txn.finalCategory);
-      const catId = effectiveCategoryId(it, txnCategoryId);
-      const biz = effectiveBusinessFraction(it, txnBizFraction) * portion;
-      add(cat, catId, portion * sign, biz * sign);
-      allocated += portion;
-    }
+  for (const { item, portion: orderPortion } of orderPortions.flat()) {
+    const portion = orderPortion * chargeScale;
+    const cat = effectiveCategory(item, txn.finalCategory);
+    const catId = effectiveCategoryId(item, txnCategoryId);
+    const biz = effectiveBusinessFraction(item, txnBizFraction) * portion;
+    add(cat, catId, portion * sign, biz * sign);
   }
 
-  const drift = txnAbs - allocated;
+  const drift = txnAbs - itemized;
   if (Math.abs(drift) >= 0.005) {
     logger.info({
       txnId: txn.id,
       expected: txnAbs,
-      computed: allocated,
+      computed: itemized,
       drift,
     }, 'split_txn_drift');
-    add(txn.finalCategory, txnCategoryId, drift * sign, drift * sign * txnBizFraction);
+    if (drift > 0) add(txn.finalCategory, txnCategoryId, drift * sign, drift * sign * txnBizFraction);
   }
 
   return Array.from(bucket.values());

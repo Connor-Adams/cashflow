@@ -541,3 +541,53 @@ test('splitTxnByItems: multi-item + linkedAmount split-tender allocates correctl
   const shopping = out.find((a) => a.category === 'Shopping');
   assert.equal(shopping, undefined, 'no drift bucket should be created when allocation is exact');
 });
+
+// ── Item lines worth more than the order or the charge ─────────────────────
+
+const orderOf = (id: number, total: string | null, tax: string | null = null) => ({
+  id, subtotal: null, tax, shipping: null, total, currency: 'CAD',
+});
+const itemOf = (id: number, totalPrice: string, inferredCategory: string) => ({
+  id, totalPrice, unitPrice: null, quantity: 1, inferredCategory,
+  categoryOverride: null, businessUsePercent: null, businessUseOverride: null,
+});
+const charge = (amount: string) => ({
+  id: 1, amount, currency: 'CAD', finalCategory: 'Shopping',
+  finalBusiness: false, finalSplitType: 'me', businessAmount: '0',
+});
+const cents = (out: { category: string | null; amount: number }[]) =>
+  Object.fromEntries(out.map((a) => [a.category, Math.round(a.amount * 100) / 100]));
+
+test('splitTxnByItems: a product stored twice never allocates more than the charge', () => {
+  const out = splitTxnByItems({
+    txn: charge('-113.00'),
+    links: [{ externalOrderId: 10, linkedAmount: null }],
+    ordersById: new Map([[10, orderOf(10, '113.00', '13.00')]]),
+    itemsByOrder: new Map([[10, [itemOf(1, '100.00', 'Electronics'), itemOf(2, '100.00', 'Electronics')]]]),
+  });
+  assert.deepEqual(cents(out), { Electronics: -113 }, 'no offsetting row in the charge\'s own category');
+});
+
+test('splitTxnByItems: an order whose items exceed its total does not eat into another order', () => {
+  const out = splitTxnByItems({
+    txn: charge('-150.00'),
+    links: [{ externalOrderId: 10, linkedAmount: null }, { externalOrderId: 11, linkedAmount: null }],
+    ordersById: new Map([[10, orderOf(10, '100.00')], [11, orderOf(11, '50.00')]]),
+    itemsByOrder: new Map([
+      [10, [itemOf(1, '100.00', 'Electronics'), itemOf(2, '100.00', 'Office')]],
+      [11, [itemOf(3, '50.00', 'Groceries')]],
+    ]),
+  });
+  assert.deepEqual(cents(out), { Electronics: -50, Office: -50, Groceries: -50 });
+});
+
+test('splitTxnByItems: a charge for part of an order takes its share of every item', () => {
+  // One of two shipments: the link carries no amount of its own.
+  const out = splitTxnByItems({
+    txn: charge('-60.00'),
+    links: [{ externalOrderId: 10, linkedAmount: null }],
+    ordersById: new Map([[10, orderOf(10, '100.00')]]),
+    itemsByOrder: new Map([[10, [itemOf(1, '75.00', 'Electronics'), itemOf(2, '25.00', 'Groceries')]]]),
+  });
+  assert.deepEqual(cents(out), { Electronics: -45, Groceries: -15 });
+});
