@@ -119,7 +119,7 @@ test('spin_off: 201, parent basis reduced, recipient transfer_in created with al
   APPROX(childAcb.finalState.acbPerUnit, 60);
 });
 
-test('merger: 201, source disposed (cash as proceeds), recipient gets residual basis', async () => {
+test('merger: 201, source closed with no loss, recipient gets residual basis', async () => {
   // Fresh account + securities so the math is isolated from the above.
   const models = await import('../../src/models');
   const { seedAccount, seedSecurity, seedActivity } = await import('./portfolioFixtures.js');
@@ -152,8 +152,10 @@ test('merger: 201, source disposed (cash as proceeds), recipient gets residual b
 
   const srcDrill = await authed.get(`/api/portfolio/security/${src.id}`);
   const srcAcb = srcDrill.body.perAccount[0].acb;
-  APPROX(srcAcb.finalState.quantity, 0); // disposed
-  APPROX(srcAcb.realizedTotal, 50 - 1000); // cash proceeds minus removed cost
+  APPROX(srcAcb.finalState.quantity, 0); // position closed
+  // The $50 of cash uses up $50 of cost; the other $950 moves to the recipient.
+  APPROX(srcAcb.realizedEvents[0].costRemoved, 50);
+  APPROX(srcAcb.realizedTotal, 0);
 
   const dstDrill = await authed.get(`/api/portfolio/security/${dst.id}`);
   const dstAcb = dstDrill.body.perAccount[0].acb;
