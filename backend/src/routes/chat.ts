@@ -5,6 +5,7 @@ import { currentAuth } from '../auth/middleware';
 import { runChatTurn } from '../ai/chat/loop';
 import { defaultCurrency } from '../config/env';
 import { writeSseHeaders, writeSseEvent } from '../ai/chat/sse';
+import { recordOutcome } from '../ai/chat/history';
 import { applyProposal, type ApplyError } from '../ai/chat/proposals';
 import { perThreadMessageLimiter } from './chatRateLimit';
 import { isUserOverBudget } from '../ai/chat/tokenBudget';
@@ -302,20 +303,7 @@ router.post('/proposals/:id/reject', async (req, res, next) => {
     }
     proposal.set('status', 'rejected');
     await proposal.save();
-    // Append role=tool message
-    await ChatMessage.create({
-      threadId: proposal.threadId,
-      role: 'tool',
-      contentText: JSON.stringify({ rejected: proposal.kind }),
-      toolCalls: null,
-      toolCallId: `proposal_${id}`,
-      toolName: `reject_${proposal.kind}`,
-      model: null,
-      promptTokens: null,
-      completionTokens: null,
-      latencyMs: null,
-      providerRequestId: null,
-    });
+    await recordOutcome(proposal, 'reject', { rejected: proposal.kind });
     res.json({ status: 'rejected' });
   } catch (e) {
     next(e);

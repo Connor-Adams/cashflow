@@ -31,6 +31,7 @@ import {
   streamChat,
   type ChatMessageForApi,
 } from './openaiClient';
+import { loadHistory } from './history';
 import {
   getToolDefinitions,
   dispatchTool,
@@ -270,35 +271,4 @@ export async function* runChatTurn(
     type: 'error',
     message: 'tool-call loop exited without resolution',
   };
-}
-
-async function loadHistory(
-  threadId: number,
-  limit: number
-): Promise<ChatMessageForApi[]> {
-  const rows = await ChatMessage.findAll({
-    where: { threadId },
-    order: [['id', 'DESC']],
-    limit,
-  });
-  rows.reverse();
-  return rows.map((r) => {
-    const j = r.toJSON();
-    if (j.role === 'tool') {
-      return {
-        role: 'tool',
-        content: j.contentText ?? '',
-        tool_call_id: j.toolCallId ?? '',
-      };
-    }
-    if (j.role === 'assistant') {
-      return {
-        role: 'assistant',
-        content: j.contentText,
-        tool_calls:
-          (j.toolCalls as StoredToolCall[] | null) ?? undefined,
-      };
-    }
-    return { role: 'user', content: j.contentText ?? '' };
-  });
 }

@@ -17,7 +17,6 @@
 import { Op, type WhereOptions } from 'sequelize';
 import {
   ChatProposal,
-  ChatMessage,
   Transaction,
   Rule,
 } from '../../models';
@@ -28,6 +27,7 @@ import { recomputeTransactionAmounts } from '../../import/calculateShares';
 import { deriveActionsFromScalars, preserveNonScalarActions } from '../../rules/actions';
 import { caseInsensitiveLikeOp } from './_common';
 import { InvalidArgument } from './fields';
+import { recordOutcome } from './history';
 import {
   parseNewRule,
   parseRulePatch,
@@ -397,24 +397,8 @@ function applyPending(
     proposal.set('appliedResult', result);
     await proposal.save({ transaction: t });
 
-    // Append a role=tool message describing what happened (so the LLM sees it
-    // on the next user turn).
-    await ChatMessage.create(
-      {
-        threadId: ctx.threadId,
-        role: 'tool',
-        contentText: JSON.stringify({ applied: proposal.kind, result }),
-        toolCalls: null,
-        toolCallId: `proposal_${proposalId}`,
-        toolName: `apply_${proposal.kind}`,
-        model: null,
-        promptTokens: null,
-        completionTokens: null,
-        latencyMs: null,
-        providerRequestId: null,
-      },
-      { transaction: t }
-    );
+    // The thread shows what happened, and the model hears it on the next turn.
+    await recordOutcome(proposal, 'apply', { applied: proposal.kind, result }, t);
 
     return { ok: true as const, status: 'applied', result };
   });
