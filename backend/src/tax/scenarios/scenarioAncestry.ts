@@ -42,7 +42,6 @@ export async function ensureBaselineScenario(
  */
 class ScenarioLinkError extends Error {
   /** Read by the terminal error handler, so the message reaches the client. */
-  // fallow-ignore-next-line unused-class-member
   readonly status = 409;
   constructor(scenarioId: number, link: 'parent' | 'next-year scenario') {
     super(

@@ -8,7 +8,6 @@ import { RATES_2027 } from '../data/rates-2027';
 /** Fixed by adding `backend/src/tax/data/rates-<year>.ts` to `RATE_TABLES`. */
 export class RateTableMissingError extends Error {
   /** Read by the terminal error handler, so the message reaches the client. */
-  // fallow-ignore-next-line unused-class-member
   readonly status = 409;
   constructor(year: number) {
     super(`No tax rates for ${year} yet, so tax for that year cannot be calculated.`);

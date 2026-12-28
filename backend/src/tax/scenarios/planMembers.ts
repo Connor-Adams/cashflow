@@ -6,7 +6,6 @@ type PlanMember = Pick<Scenario, 'entityId' | 'name' | 'year'>;
 /** A household plan holds scenarios that cannot be added up into one result. */
 class PlanMembersError extends Error {
   /** Read by the terminal error handler, so the message reaches the client. */
-  // fallow-ignore-next-line unused-class-member
   readonly status = 409;
 }
 
