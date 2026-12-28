@@ -26,6 +26,7 @@ import type { TaxYearFacts } from '../tax/engine/types';
 import { loadNextYearScenario, loadScenarioParent } from '../tax/scenarios/scenarioAncestry';
 import { Entity, Scenario } from '../models';
 import { logger } from '../observability/logger';
+import { apiReadLimiter, apiWriteLimiter } from './apiRateLimit';
 import {
   SCENARIO_KIND_CONFIG,
   isScenarioEntityKind,
@@ -281,6 +282,7 @@ router.get('/:kind/compare', async (req, res, next) => {
 //      scenario + its computed return.
 router.get(
   '/:kind/:id/chain',
+  apiReadLimiter,
   withScenario(async (req, res, { scenario }) => {
     const cfg = cfgOf(res);
     // Step 1: walk parentId backwards collecting ancestry root-first.
@@ -352,6 +354,7 @@ router.get(
 // (cached on facts hash; recomputed on miss).
 router.get(
   '/:kind/:id',
+  apiReadLimiter,
   withScenario(async (req, res, { scenario }) => {
     const cfg = cfgOf(res);
     // Enforced HERE — at the request boundary — and deliberately not inside
@@ -562,6 +565,7 @@ router.post(
 // the facts-hash cache. Always writes a fresh ScenarioReturn row.
 router.post(
   '/:kind/:id/compute',
+  apiWriteLimiter,
   withScenario(async (req, res, { scenario }) => {
     const cfg = cfgOf(res);
     const computed = await cfg.compute(scenario.id, { force: true });

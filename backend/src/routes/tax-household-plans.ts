@@ -16,6 +16,7 @@ import { sequelize } from '../db';
 import { computeHouseholdPlan } from '../tax/scenarios/computeHouseholdPlan';
 import { assertPlanMembers } from '../tax/scenarios/planMembers';
 import { withVisibleInputs } from '../tax/services/visibleInputs';
+import { apiReadLimiter } from './apiRateLimit';
 
 const router = Router();
 
@@ -104,6 +105,7 @@ router.get('/', async (req, res, next) => {
 // P8a's `/compare`.
 router.get(
   '/:id/compute',
+  apiReadLimiter,
   withOwnedPlan(async (req, res, plan) => {
     const { corp, personal, ...result } = await computeHouseholdPlan(plan.id);
     const readable = (list: typeof corp) =>
