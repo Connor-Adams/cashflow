@@ -430,7 +430,13 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
       },
       t,
     );
-    const plan = await planCashRows({ accountId: account.id, rows: mappedRows, t });
+    const plan = await planCashRows({
+      accountId: account.id,
+      rows: mappedRows,
+      sourceTier: 'authoritative',
+      importHistoryId: history.id,
+      t,
+    });
     planWarnings.push(...plan.warnings);
     nearDuplicateNotes = plan.nearDuplicateWarnings;
     for (const [i, v] of mappedRows.entries()) {

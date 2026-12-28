@@ -277,6 +277,14 @@ export async function findExistingForDedup(args: {
    * window, parser drift, narrative rename). Both when omitted.
    */
   tiers?: 'exact' | 'fuzzy';
+  /**
+   * Where the incoming row comes from. A file ('authoritative') does not look at
+   * stored SimpleFIN rows here, because matching one means taking it over, which
+   * planCashRows does afterwards. A SimpleFIN row ('provisional') never writes
+   * its id into a stored row's reference: a later file with the bank's own
+   * reference would then read as a different charge.
+   */
+  incomingTier?: 'provisional' | 'authoritative';
 }): Promise<DedupOutcome> {
   if (args.tiers !== 'fuzzy') {
     const exact = await findExactMatch(args);
@@ -287,9 +295,21 @@ export async function findExistingForDedup(args: {
 
 type DedupArgs = Parameters<typeof findExistingForDedup>[0];
 
-/** Drop the stored rows another incoming row of this import already claimed. */
+/**
+ * The stored rows this incoming row may match: not claimed by another row of the
+ * import, and not a feed row when the import is a file (see `incomingTier`).
+ */
 function unclaimed(args: DedupArgs, rows: Transaction[]): Transaction[] {
-  return rows.filter((row) => !(args.consumedExistingIds?.has(row.id) ?? false));
+  return rows.filter(
+    (row) =>
+      !args.consumedExistingIds?.has(row.id) &&
+      !(args.incomingTier === 'authoritative' && row.sourceTier === 'provisional'),
+  );
+}
+
+/** The reference to write onto a matched row, or null to leave it as it is. */
+function writableRef(args: DedupArgs): string | null {
+  return args.incomingTier === 'provisional' ? null : normalizeRef(args.sourceReference);
 }
 
 async function findExactMatch(args: DedupArgs): Promise<DedupOutcome> {
@@ -320,7 +340,7 @@ async function findExactMatch(args: DedupArgs): Promise<DedupOutcome> {
     );
     if (byRef) {
       if (byRef.status === 'pending' && args.incomingStatus === 'posted') {
-        return promotePending(byRef, incomingRef, args.t, {
+        return promotePending(byRef, writableRef(args), args.t, {
           sourceIdentityFingerprint: args.sourceIdentityFingerprint,
           date: args.incomingDate,
         });
@@ -347,7 +367,7 @@ async function findExactMatch(args: DedupArgs): Promise<DedupOutcome> {
   const exact = exactRefMatch(candidates, incomingRef);
   if (exact) {
     if (exact.status === 'pending' && args.incomingStatus === 'posted') {
-      return promotePending(exact, incomingRef, args.t, incomingIdentity);
+      return promotePending(exact, writableRef(args), args.t, incomingIdentity);
     }
     return { kind: 'duplicate', existingId: exact.id };
   }
@@ -358,8 +378,9 @@ async function findExactMatch(args: DedupArgs): Promise<DedupOutcome> {
   const toBackfill = existingNullWhenIncomingPopulated(candidates, incomingRef);
   if (toBackfill && incomingRef != null) {
     if (toBackfill.status === 'pending' && args.incomingStatus === 'posted') {
-      return promotePending(toBackfill, incomingRef, args.t, incomingIdentity);
+      return promotePending(toBackfill, writableRef(args), args.t, incomingIdentity);
     }
+    if (writableRef(args) == null) return { kind: 'duplicate', existingId: toBackfill.id };
     toBackfill.sourceReference = incomingRef;
     // Scoped save: only persist the sourceReference column. The audit-hash
     // `sourceRowFingerprint` is intentionally left as the null-era hash --
@@ -429,7 +450,7 @@ async function findFuzzyMatch(args: DedupArgs): Promise<DedupOutcome> {
           normalizePendingMatchText(row.merchantClean) === incomingText),
     );
     if (match) {
-      return promotePending(match, incomingRef, args.t, incomingIdentity);
+      return promotePending(match, writableRef(args), args.t, incomingIdentity);
     }
   }
 

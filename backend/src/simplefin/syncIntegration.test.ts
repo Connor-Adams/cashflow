@@ -14,7 +14,9 @@ import {
   sequelize,
 } from '../models';
 import { encryptSecret } from '../util/symmetricEncryption';
-import { syncIntegration } from './sync';
+import { commitStatementImport } from '../import/commitStatementImport';
+import type { StatementPreview } from '../import/statementTypes';
+import { mapSimplefinTransaction, syncIntegration } from './sync';
 
 // A linked account that is ABSENT from the SimpleFIN payload is the classic
 // "bank needs re-auth" shape: SimpleFIN quietly stops listing it. The sync used
@@ -225,4 +227,58 @@ test('one feed id listed twice is one charge; two ids with identical details are
 
   assert.equal(await Transaction.count({ where: { accountId: amex.id } }), 1);
   assert.equal(await Transaction.count({ where: { accountId: cibc.id } }), 2);
+});
+
+test('a sync after the statement was imported skips its charges and keeps the later ones', async () => {
+  const { integration, amex } = await seedTwoLinkedAccounts();
+  const line = (date: string, merchantRaw: string) => ({
+    ...mapSimplefinTransaction({ id: '', posted: 0, amount: '-12.34', description: merchantRaw }, amex.id, 'CAD'),
+    date,
+    sourceReference: null,
+    sourceRowFingerprint: `${date}-${merchantRaw}`,
+  });
+  const statement: StatementPreview = {
+    previewToken: 't',
+    fileName: 'amex.csv',
+    contentHash: 'statement',
+    accountId: amex.id,
+    householdId,
+    importBatch: '2026-10 Amex',
+    usedParser: 'csv',
+    // The feed's own row for the first line is older than the second, so the
+    // sync holds it back; the second line is the first of the feed rows below.
+    transactions: [line('2026-10-12', 'COFFEE SHOP TORONTO'), line('2026-10-14', 'COFFEE SHOP TORONTO')],
+    investmentActivities: [],
+    holdings: [],
+    warnings: [],
+    rowErrors: 0,
+    parseErrors: [],
+    duplicateCounts: { transactions: 0, investmentActivities: 0, holdings: 0 },
+  };
+  await commitStatementImport(statement, userId, householdId);
+
+  const day = 86400;
+  const feed = remote('ACT-AMEX', 'TRN-HELD-BACK');
+  feed.transactions[0].posted = POSTED - 2 * day;
+  feed.transactions.push(
+    { ...feed.transactions[0], id: 'TRN-ON-STATEMENT', posted: POSTED },
+    { ...feed.transactions[0], id: 'TRN-NEW', posted: POSTED + day },
+  );
+  payload = { errors: [], accounts: [feed, remote('ACT-CIBC', 'TRN-X')] };
+
+  for (const inserted of [1, 0]) {
+    const { runs } = await syncIntegration(integration, NOW);
+    const run = runs.find((r) => r.accountId === amex.id);
+    assert.equal(run?.inserted, inserted);
+    assert.equal(run?.skippedCovered, 1);
+  }
+  const rows = await Transaction.findAll({ where: { accountId: amex.id }, order: [['date', 'ASC']] });
+  assert.deepEqual(
+    rows.map((r) => [r.date, r.sourceReference]),
+    [
+      ['2026-10-12', null],
+      ['2026-10-14', null],
+      ['2026-10-16', 'TRN-NEW'],
+    ],
+  );
 });

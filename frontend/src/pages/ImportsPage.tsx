@@ -23,6 +23,7 @@ type BatchDetail = {
     insertedInvestmentActivities: number
     insertedHoldings: number
     skippedDuplicates: number
+    warnings: string[]
     reason: string | null
     error: string | null
   }[]
@@ -172,6 +173,11 @@ export function ImportsPage() {
                                   : ''}
                                 {it.reason ? ` · ${it.reason}` : ''}
                                 {it.error ? ` · ERR: ${it.error}` : ''}
+                                {it.warnings.map((warning) => (
+                                  <span key={warning} className="block whitespace-normal text-warning">
+                                    {warning}
+                                  </span>
+                                ))}
                               </span>
                             </li>
                           ))}

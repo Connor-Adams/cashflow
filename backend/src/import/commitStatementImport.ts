@@ -559,7 +559,14 @@ export async function commitStatementImport(
       t,
     );
     const source: RowSource = { importBatch: preview.importBatch, importHistoryId: history.id };
-    const plan = await planCashRows({ accountId: account.id, rows: preview.transactions, t });
+    const plan = await planCashRows({
+      accountId: account.id,
+      rows: preview.transactions,
+      sourceTier: preview.sourceTier ?? 'authoritative',
+      coveredRows: preview.coveredTransactions,
+      importHistoryId: history.id,
+      t,
+    });
     planWarnings.push(...plan.warnings, ...plan.nearDuplicateWarnings);
     for (const [i, row] of preview.transactions.entries()) {
       const rowPlan = plan.rows[i];

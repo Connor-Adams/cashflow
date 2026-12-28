@@ -38,6 +38,10 @@
  *  - `ambiguous_label`         the rows predate import ids and more than one
  *                              live import carries their label, so nothing
  *                              says which of them made which row
+ *  - `confirmed_by_statement`  this is a SimpleFIN sync, and a statement has
+ *                              since taken over some of the rows it brought in
+ *                              (provisionalPromotion.ts); deleting them would
+ *                              leave a hole in that statement
  *  - `cross_batch_link`        a transaction of this import is linked, in
  *                              either direction, to one outside it (would
  *                              break a transfer link or refund tie)
@@ -67,6 +71,8 @@
  *     bundle imports write these alongside the cash transactions; an import
  *     may contain ONLY investment rows and must still roll back)
  *   - Transactions themselves
+ *   - SimpleFIN rows the import took over are NOT deleted: they go back to what
+ *     the feed said, keeping the user's edits
  *   - ImportHistory row flipped to status='rolled_back' (preserves audit
  *     trail; row is NOT deleted)
  *
@@ -93,11 +99,13 @@ import {
   sequelize,
 } from '../models';
 import { logger } from '../observability/logger';
+import { giveBackFeedRows } from './provisionalPromotion';
 
 export type RollbackBlockerCode =
   | 'already_rolled_back'
   | 'not_found'
   | 'ambiguous_label'
+  | 'confirmed_by_statement'
   | 'cross_batch_link'
   | 'external_order_link'
   | 'linked_receipt'
@@ -133,6 +141,8 @@ export interface RollbackImpact {
     plannedEventsUnlinked: number;
     investmentActivities: number;
     holdingSnapshots: number;
+    /** SimpleFIN rows this import took over. They are handed back, not deleted. */
+    feedRowsRestored: number;
   };
   /** Small sample of the affected transactions (≤5) for the preview UI. */
   sample: Array<{
@@ -347,11 +357,16 @@ async function assessRollback(
   // not_found check and get cleaned up by executeRollback.
   const investmentActivityCount = await InvestmentActivity.count({ where: rows, transaction });
   const holdingSnapshotCount = await HoldingSnapshot.count({ where: rows, transaction });
+  const feedRowCount = await Transaction.count({
+    where: { promotedByImportHistoryId: history.id },
+    transaction,
+  });
   if (
     blockers.length === 0 &&
     totalInBatch === 0 &&
     investmentActivityCount === 0 &&
-    holdingSnapshotCount === 0
+    holdingSnapshotCount === 0 &&
+    feedRowCount === 0
   ) {
     blockers.push({
       code: 'not_found',
@@ -362,6 +377,17 @@ async function assessRollback(
   }
 
   const txnIds = visibleTxns.map((t) => t.id);
+
+  const confirmed = visibleTxns.filter((t) => t.provisionalSnapshot != null).length;
+  if (confirmed > 0) {
+    blockers.push({
+      code: 'confirmed_by_statement',
+      message:
+        `${confirmed} of the transactions this sync brought in ${confirmed === 1 ? 'has' : 'have'} ` +
+        'since been confirmed by an imported statement. Roll back that statement first.',
+      count: confirmed,
+    });
+  }
 
   const crossBatchLinkCount = await countOutsideLinks(visibleTxns, transaction);
   if (crossBatchLinkCount > 0) {
@@ -424,6 +450,7 @@ async function assessRollback(
       : await countDependentRows(txnIds, transaction)),
     investmentActivities: investmentActivityCount,
     holdingSnapshots: holdingSnapshotCount,
+    feedRowsRestored: feedRowCount,
   };
 
   return {
@@ -464,6 +491,8 @@ export interface ExecuteRollbackResult {
   unlinkedPlannedEvents: number;
   deletedInvestmentActivities: number;
   deletedHoldingSnapshots: number;
+  /** SimpleFIN rows handed back to the feed, with the user's edits on them. */
+  restoredFeedTransactions: number;
 }
 
 /**
@@ -554,6 +583,8 @@ export async function executeRollback(
       transaction: sqlTx,
     });
 
+    const restoredFeedTransactions = await giveBackFeedRows(importHistoryId, sqlTx);
+
     // 8) Flip this ImportHistory row, and only this one, to rolled_back.
     await ImportHistory.update(
       {
@@ -581,6 +612,7 @@ export async function executeRollback(
         unlinkedPlannedEvents,
         deletedInvestmentActivities,
         deletedHoldingSnapshots,
+        restoredFeedTransactions,
       },
       'import_rollback_executed',
     );
@@ -597,6 +629,7 @@ export async function executeRollback(
       unlinkedPlannedEvents,
       deletedInvestmentActivities,
       deletedHoldingSnapshots,
+      restoredFeedTransactions,
     };
   });
 }
@@ -629,6 +662,7 @@ function emptyDependentCounts(): RollbackImpact['dependentCounts'] {
     plannedEventsUnlinked: 0,
     investmentActivities: 0,
     holdingSnapshots: 0,
+    feedRowsRestored: 0,
   };
 }
 
@@ -639,7 +673,12 @@ function emptyDependentCounts(): RollbackImpact['dependentCounts'] {
 async function countDependentRows(
   txnIds: number[],
   transaction: SequelizeTransaction | undefined,
-): Promise<Omit<RollbackImpact['dependentCounts'], 'investmentActivities' | 'holdingSnapshots'>> {
+): Promise<
+  Omit<
+    RollbackImpact['dependentCounts'],
+    'investmentActivities' | 'holdingSnapshots' | 'feedRowsRestored'
+  >
+> {
   const opts = { where: { transactionId: { [Op.in]: txnIds } }, transaction };
   // One at a time: inside a transaction these share a single pg connection.
   return {

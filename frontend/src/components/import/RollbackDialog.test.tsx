@@ -21,6 +21,7 @@ function cleanImpact(overrides: Partial<RollbackImpact> = {}): RollbackImpact {
       plannedEventsUnlinked: 0,
       investmentActivities: 0,
       holdingSnapshots: 0,
+      feedRowsRestored: 0,
     },
     sample: [
       {
@@ -126,6 +127,25 @@ describe('RollbackDialog', () => {
     const blockers = await screen.findByTestId('rollback-blockers')
     expect(blockers).toHaveTextContent('Shared label: 2 imports share the label')
     expect(screen.getByRole('button', { name: /roll back batch/i })).toBeDisabled()
+  })
+
+  it('says which SimpleFIN transactions go back to the feed instead of being deleted', async () => {
+    const impact = cleanImpact()
+    vi.spyOn(api, 'getJson').mockResolvedValue({
+      ...impact,
+      dependentCounts: { ...impact.dependentCounts, feedRowsRestored: 4 },
+    })
+    render(
+      <RollbackDialog
+        open
+        importId={12}
+        batchLabel="2026-11 VISA"
+        onClose={() => {}}
+        onRolledBack={() => {}}
+      />,
+    )
+    const counts = await screen.findByTestId('rollback-counts')
+    expect(counts).toHaveTextContent('SimpleFIN transactions to restore4')
   })
 
   it('POSTs rollback and fires onRolledBack with the result (AC: rollback)', async () => {

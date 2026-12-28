@@ -14,6 +14,7 @@ export type RollbackBlocker = {
     | 'already_rolled_back'
     | 'not_found'
     | 'ambiguous_label'
+    | 'confirmed_by_statement'
     | 'cross_batch_link'
     | 'external_order_link'
     | 'linked_receipt'
@@ -37,6 +38,7 @@ export type RollbackImpact = {
     plannedEventsUnlinked: number
     investmentActivities: number
     holdingSnapshots: number
+    feedRowsRestored: number
   }
   sample: Array<{
     id: number
@@ -209,6 +211,7 @@ function RollbackCounts({ impact }: { impact: RollbackImpact }) {
     { label: 'Planned events to unlink', value: counts.plannedEventsUnlinked },
     { label: 'Investment activities to delete', value: counts.investmentActivities },
     { label: 'Holding snapshots to delete', value: counts.holdingSnapshots },
+    { label: 'SimpleFIN transactions to restore', value: counts.feedRowsRestored },
   ]
   return (
     <dl
@@ -255,6 +258,8 @@ function labelFor(code: RollbackBlocker['code']): string {
       return 'Not found'
     case 'ambiguous_label':
       return 'Shared label'
+    case 'confirmed_by_statement':
+      return 'Confirmed by a statement'
     case 'cross_batch_link':
       return 'Cross-batch link'
     case 'external_order_link':

@@ -747,13 +747,14 @@ router.get('/pdf-batch/:id', async (req, res, next) => {
       processed: batch.processed, succeeded: batch.succeeded, failed: batch.failed,
       skipped: batch.skipped, startedAt: batch.startedAt, estimatedRemainingMs,
       items: items.map((i) => {
-        const r = (i.resultJson ?? {}) as Record<string, number | string | undefined>;
+        const r = (i.resultJson ?? {}) as Record<string, number | string | string[] | undefined>;
         return {
           fileName: i.fileName, status: i.status, accountName: r.accountName ?? null,
           insertedTransactions: r.insertedTransactions ?? 0,
           insertedInvestmentActivities: r.insertedInvestmentActivities ?? 0,
           insertedHoldings: r.insertedHoldings ?? 0,
           skippedDuplicates: r.skippedDuplicates ?? 0,
+          warnings: Array.isArray(r.warnings) ? r.warnings : [],
           reason: i.reason ?? null, error: i.error ?? null,
         };
       }),

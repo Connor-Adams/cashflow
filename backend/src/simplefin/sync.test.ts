@@ -5,13 +5,13 @@ import {
   BACKFILL_WINDOW_DAYS,
   STALE_BALANCE_DAYS,
   SYNC_LOOKBACK_DAYS,
-  dropCoveredTransactions,
   institutionAttentionReason,
   isBalanceStale,
   mapSimplefinTransaction,
   postedToDate,
   resolutionFailureReason,
   resolveAccountId,
+  splitCoveredTransactions,
   startDateEpoch,
   syncRunFailureMessage,
   unresolvedLinks,
@@ -186,17 +186,17 @@ const row = (date: string) =>
     'CAD',
   );
 
-test('dropCoveredTransactions keeps everything when no import covers the account', () => {
+test('splitCoveredTransactions keeps everything when no import covers the account', () => {
   const rows = [row('2026-10-01'), row('2026-10-02')];
-  assert.deepEqual(dropCoveredTransactions(rows, null), { kept: rows, covered: 0 });
+  assert.deepEqual(splitCoveredTransactions(rows, null), { kept: rows, covered: [] });
 });
 
-test('dropCoveredTransactions drops rows dated before the newest imported row', () => {
+test('splitCoveredTransactions holds back rows dated before the newest imported row', () => {
   const rows = [row('2026-09-23'), row('2026-09-24'), row('2026-09-25')];
-  const { kept, covered } = dropCoveredTransactions(rows, '2026-09-24');
-  assert.equal(covered, 1);
-  // The floor day itself still goes through commit-path dedup: a statement can
-  // close mid-day, and dedup matches same-day rows that share a merchant.
+  const { kept, covered } = splitCoveredTransactions(rows, '2026-09-24');
+  assert.deepEqual(covered.map((r) => r.date), ['2026-09-23']);
+  // The floor day itself still goes through the commit path's matching, since a
+  // statement can close mid-day.
   assert.deepEqual(kept.map((r) => r.date), ['2026-09-24', '2026-09-25']);
 });
 

@@ -7,6 +7,7 @@ import { inferCsvDateOrdering, mapCsvRow } from './mapRow';
 import { resolveProfileIdForImport } from './inferProfile';
 import { normalizeMerchant } from './normalizeMerchant';
 import { normalizeSourceRef } from './normalizeSourceRef';
+import { pairWithFeedRows } from './provisionalPromotion';
 import { parseDateFlexible } from './parseDateFlexible';
 import { hashContent, rowFingerprint, stableFingerprint } from './fingerprint';
 import { saveStatementPreview } from './statementPreviewStore';
@@ -416,6 +417,7 @@ async function markDuplicates(preview: Omit<StatementPreview, 'previewToken'>): 
     ? await Transaction.findAll({
         where: {
           accountId: preview.accountId,
+          sourceTier: { [Op.ne]: 'provisional' },
           [Op.or]: txnKeys,
         },
         attributes: ['date', 'amount', 'currency', 'merchantRaw', 'sourceReference'],
@@ -432,6 +434,12 @@ async function markDuplicates(preview: Omit<StatementPreview, 'previewToken'>): 
     const storedRefs = txnIndex.get(txnDupKey(r)) ?? [];
     r.duplicate = claimStoredRef(normalizeSourceRef(r.sourceReference), storedRefs);
   });
+  // A line that will take over a SimpleFIN row is not a new transaction either.
+  const { pairs } = await pairWithFeedRows(
+    preview.accountId,
+    new Map([...preview.transactions.entries()].filter(([, r]) => !r.duplicate)),
+  );
+  for (const { statement } of pairs) preview.transactions[statement.index].duplicate = true;
 
   const [acts, holds] = await Promise.all([
     InvestmentActivity.findAll({
