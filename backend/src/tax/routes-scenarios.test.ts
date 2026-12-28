@@ -338,6 +338,25 @@ for (const fx of Object.values(KIND_FIXTURES)) {
     assert.deepEqual(res.body.scenario.overrides, {});
   });
 
+  test(`[${fx.kind}] a scenario name already used that year is a 409, not a server error`, async () => {
+    const create = (name: string) =>
+      authed.post(base).send({ entityId: entityIdFor(fx.kind), year: 2025, name, overrides: {} });
+    const taken = await create('Taken');
+    const other = await create('Other');
+    const attempts = {
+      create: await create('Taken'),
+      fork: await authed.post(`${base}/${other.body.scenario.id}/fork`).send({ name: 'Taken' }),
+      rename: await authed.patch(`${base}/${other.body.scenario.id}`).send({ name: 'Taken' }),
+    };
+    for (const [what, res] of Object.entries(attempts)) {
+      assert.equal(res.status, 409, `${what}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.error, 'name_taken', what);
+    }
+    // Keeping its own name is not a clash.
+    const same = await authed.patch(`${base}/${taken.body.scenario.id}`).send({ name: 'Taken' });
+    assert.equal(same.status, 200, JSON.stringify(same.body));
+  });
+
   test(`[${fx.kind}] POST ${base}/:id/compute bypasses cache`, async () => {
     const create = await authed.post(base).send({
       entityId: entityIdFor(fx.kind),
