@@ -1,10 +1,10 @@
 // backend/src/tax/scenarios/projectPersonalFactsFromPrevYear.ts
 import { D } from '../util/decimal';
-import { Scenario } from '../../models';
+import { Carryforward, InstalmentPayment, Scenario } from '../../models';
 import { computeScenario } from './computeScenario';
-import { resolveScenario } from './resolveScenario';
+import { loadScenarioParent } from './scenarioAncestry';
 import { setPersonalProjector } from './projectionPorts';
-import { rollPersonalCarryforwards } from '../services/rollPersonalCarryforwards';
+import { computePersonalCarryforwards } from '../services/rollPersonalCarryforwards';
 import { ratesFor } from '../engine/brackets';
 import type { TaxYearFacts, IncomeItem, RrspContrib } from '../engine/types';
 
@@ -15,10 +15,12 @@ import type { TaxYearFacts, IncomeItem, RrspContrib } from '../engine/types';
  *   1. Validate scenario is kind='projection_root' with a parentId.
  *   2. Load parent scenario; require same entityId; require parent.year + 1 === this.year.
  *   3. Compute parent year (uses cache if available); resolve its facts.
- *   4. Run rollPersonalCarryforwards to upsert year-N carryforward rows.
+ *   4. Compute the balances the parent closes on.
  *   5. Build year-N+1 facts: empty actuals (no txns/slips for the future),
- *      carryforwards loaded from the rolled rows, income arrays seeded
- *      from prior year × (1 + inflation).
+ *      opening on those balances, income arrays seeded from prior year ×
+ *      (1 + inflation).
+ *
+ * Reads only. Viewing or computing a projection never writes a carryforward row.
  */
 export async function projectPersonalFactsFromPrevYear(
   scenarioId: number,
@@ -32,36 +34,18 @@ export async function projectPersonalFactsFromPrevYear(
     throw new Error(`projection_root scenario id=${scenarioId} must have a parent`);
   }
 
-  const parent = await Scenario.findByPk(scenario.parentId);
-  if (!parent) throw new Error(`parent scenario id=${scenario.parentId} not found`);
-  if (parent.entityId !== scenario.entityId) {
-    throw new Error(`projection_root entity mismatch: parent=${parent.entityId}, child=${scenario.entityId}`);
-  }
+  const parent = (await loadScenarioParent(scenario))!;
   if (parent.year + 1 !== scenario.year) {
     throw new Error(`projection_root year ${scenario.year} must be parent year (${parent.year}) + 1`);
   }
 
-  const parentFacts = await resolveScenario(parent.id);
-  const parentReturn = await computeScenario(parent.id);
-  const rates = ratesFor(parent.year);
-
-  // Roll carryforwards so the DB has year-N balances queryable as asOfYear = N.
-  // The buildPersonalFacts path queries asOfYear = year - 1 (i.e. N for the N+1 facts).
-  await rollPersonalCarryforwards(
-    parent.entityId,
-    parent.year,
-    {
-      // computeScenario returns serialised totals/lines; rollPersonalCarryforwards
-      // needs a TaxReturn-shape struct. Reconstruct only the fields it reads.
-      year: parent.year,
-      lines: parentReturn.result.lines as never,
-      totals: {
-        ...(parentReturn.result.totals as Record<string, unknown>),
-      } as never,
-      warnings: parentReturn.result.warnings,
-    } as never,
+  const { result: parentReturn, facts: parentFacts } = await computeScenario(parent.id);
+  // Balances the parent SCENARIO closes on. Computed, never stored: the stored
+  // rows belong to the entity's real return, and the parent may be a what-if.
+  const closing = computePersonalCarryforwards(
+    { totals: parentReturn.totals as never },
     parentFacts,
-    rates,
+    ratesFor(parent.year),
   );
 
   // Inflation multiplier
@@ -83,29 +67,22 @@ export async function projectPersonalFactsFromPrevYear(
     }));
   }
 
-  // Load freshly-rolled carryforwards via the standard builder path is overkill
-  // (it would query txns/activity for next year which don't exist). Inline a
-  // lean query — it just needs the carryforward shape.
-  const { Carryforward, InstalmentPayment } = await import('../../models');
-  const cfRows = await Carryforward.findAll({
-    where: { entityId: scenario.entityId, asOfYear: parent.year },
-  });
+  // Instalments are paid, not derived from the parent year, so they are read.
   const instRows = await InstalmentPayment.findAll({
     where: { entityId: scenario.entityId, year: scenario.year },
   });
+  const seededInstalments = instRows.length > 0 ? null : await Carryforward.findOne({
+    where: { entityId: scenario.entityId, asOfYear: parent.year, kind: 'instalments_paid' },
+  });
   const carryforwards = {
-    netCapitalLoss: D(cfRows.find(c => c.kind === 'cap_loss')?.amount ?? '0'),
-    rrspRoom: D(cfRows.find(c => c.kind === 'rrsp_room')?.amount ?? '0'),
-    nonCapLoss: D(cfRows.find(c => c.kind === 'non_cap_loss')?.amount ?? '0'),
+    netCapitalLoss: closing.cap_loss,
+    rrspRoom: closing.rrsp_room,
+    nonCapLoss: closing.non_cap_loss,
     instalmentsPaid: instRows.length > 0
       ? instRows.reduce((sum, r) => sum.plus(D(r.amount as unknown as string)), D('0'))
-      : D(cfRows.find(c => c.kind === 'instalments_paid')?.amount ?? '0'),
-    fhsaLifetimeContributions: D(cfRows.find(c => c.kind === 'fhsa_lifetime_contribs')?.amount ?? '0'),
-    // From `cfRows`, like every sibling above. Reading `parentFacts.carryforwards`
-    // here took the parent's own INPUT room — a year too early — so the projection
-    // discarded the new year's annual limit plus carried-forward unused room, and kept
-    // deducting FHSA even after the lifetime cap was reached.
-    fhsaRoom: D(cfRows.find(c => c.kind === 'fhsa_room')?.amount ?? '0'),
+      : D(seededInstalments?.amount ?? '0'),
+    fhsaLifetimeContributions: closing.fhsa_lifetime_contribs,
+    fhsaRoom: closing.fhsa_room,
   };
 
   return {
@@ -136,6 +113,6 @@ export async function projectPersonalFactsFromPrevYear(
 }
 
 // Register the projector so resolveScenario can dispatch projection_root roots
-// through the port without importing this module (which imports resolveScenario,
-// and importing back would re-form the cycle).
+// through the port without importing this module (which reaches
+// resolveScenario through computeScenario; importing back would re-form the cycle).
 setPersonalProjector(projectPersonalFactsFromPrevYear);

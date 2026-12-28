@@ -2,12 +2,12 @@ import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { sequelize } from '../../db';
 import { resetTestDb } from '../../../test/helpers/resetTestDb';
-import { D } from '../util/decimal';
 import {
   Account, Entity, Household, Scenario, Transaction,
   Carryforward,
 } from '../../models';
 import { projectPersonalFactsFromPrevYear } from './projectPersonalFactsFromPrevYear';
+import { computeScenario } from './computeScenario';
 import { ensureBaselineScenario } from './resolveScenario';
 
 beforeEach(async () => { await resetTestDb(sequelize); });
@@ -90,7 +90,7 @@ test('rejects when parent is not a year-N scenario for the same entity', async (
     entityId: entityB.id, year: 2026, name: 'X', kind: 'projection_root',
     overrides: {}, assumptions: {}, nextYearId: null, notes: null,
   });
-  await assert.rejects(() => projectPersonalFactsFromPrevYear(orphan.id), /entity mismatch|same entity/i);
+  await assert.rejects(() => projectPersonalFactsFromPrevYear(orphan.id), /belongs to a different entity/i);
 });
 
 test('rejects when scenario kind is not projection_root', async () => {
@@ -115,13 +115,38 @@ test('fhsaRoom comes from the roll, like every other carryforward', async () => 
   });
   const facts = await projectPersonalFactsFromPrevYear(yearN1.id);
 
-  const rolled = await Carryforward.findOne({
-    where: { entityId: entity.id, kind: 'fhsa_room', asOfYear: 2025 },
-  });
-  assert.ok(rolled, 'the roll should have written an fhsa_room row for 2025');
+  // Nothing contributed in 2025: its unused 8,000 carries on top of 2026's own.
   assert.equal(
-    facts.carryforwards.fhsaRoom.toFixed(4),
-    D(rolled.amount as unknown as string).toFixed(4),
+    facts.carryforwards.fhsaRoom.toFixed(2), '16000.00',
     'the projection must use the rolled room, not the parent year\'s own input room',
   );
+});
+
+test('projecting a what-if fork never touches the stored carryforwards', async () => {
+  const { entity } = await seedPersonalWithEmployment();
+  for (const [kind, amount] of [['rrsp_room', '58000'], ['cap_loss', '1200'], ['instalments_paid', '900']]) {
+    await Carryforward.create({ entityId: entity.id, kind, asOfYear: 2025, amount, notes: 'from the NOA' } as never);
+  }
+  const snapshot = async () => (await Carryforward.findAll({ order: [['id', 'ASC']], raw: true }));
+  const before = await snapshot();
+
+  const baseline = await ensureBaselineScenario(entity.id, 2025);
+  const fork = await Scenario.create({
+    parentId: baseline.id, householdPlanId: null, entityId: entity.id, year: 2025,
+    name: 'What if', kind: 'fork', assumptions: {}, nextYearId: null, notes: null,
+    overrides: { 'income.employment': 0, 'deductions.rrspContrib': 40000, 'deductions.fhsaContrib': 8000 },
+  });
+  const projection = await Scenario.create({
+    parentId: fork.id, householdPlanId: null, entityId: entity.id, year: 2026,
+    name: 'Projection 2026', kind: 'projection_root',
+    overrides: {}, assumptions: {}, nextYearId: null, notes: null,
+  });
+  await computeScenario(projection.id);
+  assert.deepEqual(await snapshot(), before);
+
+  // The what-if still carries into its own projection.
+  const facts = await projectPersonalFactsFromPrevYear(projection.id);
+  assert.equal(facts.carryforwards.fhsaLifetimeContributions.toFixed(2), '8000.00');
+  assert.equal(facts.carryforwards.rrspRoom.toFixed(2), '0.00');
+  assert.equal(facts.carryforwards.instalmentsPaid.toFixed(2), '900.00');
 });

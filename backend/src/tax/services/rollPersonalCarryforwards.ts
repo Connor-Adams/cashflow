@@ -1,24 +1,25 @@
 import { D, Decimal, maxZero, sumD } from '../util/decimal';
-import { Carryforward } from '../../models';
 import { taxableCapitalGains } from '../engine/capital-gains';
 import type { TaxReturn, TaxYearFacts, RateTable } from '../engine/types';
+import { persistCarryforwards } from './persistCarryforwards';
 
 export type RollResult = {
   written: Array<{ kind: string; amount: Decimal }>;
 };
 
+type PersonalBalances = Record<
+  'cap_loss' | 'non_cap_loss' | 'rrsp_room' | 'fhsa_room' | 'fhsa_lifetime_contribs', Decimal
+>;
+
 /**
- * Roll forward personal carryforwards from year N to year N+1.
- * Reads computed TaxReturn + facts; upserts Carryforward rows for asOfYear = year.
- * (Carryforward `asOfYear` = N means "balances at end of year N", consumed by year N+1's facts.)
+ * The balances a year closes on, which the next year opens on. Pure: a
+ * projection calls this on what-if facts, so it must never write.
  */
-export async function rollPersonalCarryforwards(
-  entityId: number,
-  year: number,
-  ret: TaxReturn,
+export function computePersonalCarryforwards(
+  ret: Pick<TaxReturn, 'totals'>,
   facts: TaxYearFacts,
   r: RateTable,
-): Promise<RollResult> {
+): PersonalBalances {
   // Net capital loss carried = prior balance + new includable losses − amounts
   // applied against gains. Delegate to the engine so the roll matches buildT1
   // exactly: superficial-loss-denied amounts are added back (a denied loss
@@ -78,22 +79,28 @@ export async function rollPersonalCarryforwards(
   const unusedThisYear = Decimal.min(maxZero(roomThisYear.minus(fhsaUsed)), fhsaAnnualLimit);
   const fhsaRoom = Decimal.min(fhsaAnnualLimit.plus(unusedThisYear), lifetimeRemaining);
 
-  const writes: Array<{ kind: string; amount: Decimal }> = [
-    { kind: 'cap_loss', amount: netCapLoss },
-    { kind: 'non_cap_loss', amount: nonCapLoss },
-    { kind: 'rrsp_room', amount: rrspRoom },
-    { kind: 'fhsa_room', amount: fhsaRoom },
-    { kind: 'fhsa_lifetime_contribs', amount: newLifetimeContribs },
-  ];
+  return {
+    cap_loss: netCapLoss,
+    non_cap_loss: nonCapLoss,
+    rrsp_room: rrspRoom,
+    fhsa_room: fhsaRoom,
+    fhsa_lifetime_contribs: newLifetimeContribs,
+  };
+}
 
-  for (const w of writes) {
-    await Carryforward.upsert({
-      entityId,
-      kind: w.kind,
-      asOfYear: year,
-      amount: w.amount.toFixed(4),
-    } as any);
-  }
-
-  return { written: writes };
+/**
+ * Roll forward personal carryforwards from year N to year N+1: compute the
+ * closing balances of the entity's real return and store them as asOfYear = N.
+ * (Carryforward `asOfYear` = N means "balances at end of year N", consumed by year N+1's facts.)
+ */
+export async function rollPersonalCarryforwards(
+  entityId: number,
+  year: number,
+  ret: TaxReturn,
+  facts: TaxYearFacts,
+  r: RateTable,
+): Promise<RollResult> {
+  const balances = computePersonalCarryforwards(ret, facts, r);
+  await persistCarryforwards(entityId, year, balances);
+  return { written: Object.entries(balances).map(([kind, amount]) => ({ kind, amount })) };
 }

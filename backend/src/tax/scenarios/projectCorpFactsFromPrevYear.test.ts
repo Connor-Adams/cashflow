@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { sequelize } from '../../db';
 import { resetTestDb } from '../../../test/helpers/resetTestDb';
 import {
-  Account, Entity, Household, Scenario, Transaction,
+  Account, Carryforward, Entity, Household, Scenario, Transaction,
 } from '../../models';
 import { projectCorpFactsFromPrevYear } from './projectCorpFactsFromPrevYear';
+import { computeCorpScenario } from './computeCorpScenario';
 import { ensureCorpBaselineScenario } from './resolveCorpScenario';
 
 beforeEach(async () => { await resetTestDb(sequelize); });
@@ -87,17 +88,44 @@ test('seeds carryforwards from prior year roll-forward (grip/cda/erdtoh/nerdtoh)
     overrides: {}, assumptions: {}, nextYearId: null, notes: null,
   });
   const facts = await projectCorpFactsFromPrevYear(yearN1.id);
-  // rollCorpCarryforwards writes 4 rows (grip/cda/erdtoh/nerdtoh) for asOfYear=2025;
-  // projection picks them up. Verify the carryforwards object has all 4 fields
-  // and the empty/initial corp starts with zero balances after one year of pure ABI.
+  // The projection opens on the 2025 return's closing balances. Verify the
+  // carryforwards object has all 4 fields and the empty/initial corp starts with
+  // zero balances after one year of pure ABI.
   assert.ok(facts.carryforwards.grip.greaterThanOrEqualTo(0), 'grip should be present');
   assert.ok(facts.carryforwards.cda.greaterThanOrEqualTo(0), 'cda should be present');
   assert.ok(facts.carryforwards.erdtoh.greaterThanOrEqualTo(0), 'erdtoh should be present');
   assert.ok(facts.carryforwards.nerdtoh.greaterThanOrEqualTo(0), 'nerdtoh should be present');
   // GRIP should grow when corp earns general-rate income (above SBD limit).
   // Pure $250k ABI is below $500k SBD limit so GRIP addition is 0; just assert
-  // the field is wired through from the rolled DB rows.
+  // the field is wired through from the parent return.
   assert.equal(facts.carryforwards.grip.toFixed(2), '0.00');
+});
+
+test('projecting a what-if fork never touches the stored carryforwards', async () => {
+  const { entity } = await seedCorpWithRevenue();
+  await Carryforward.create({
+    entityId: entity.id, kind: 'grip', asOfYear: 2025, amount: '70000', notes: 'from the T2',
+  } as never);
+  const snapshot = () => Carryforward.findAll({ order: [['id', 'ASC']], raw: true });
+  const before = await snapshot();
+
+  const baseline = await ensureCorpBaselineScenario(entity.id, 2025);
+  const fork = await Scenario.create({
+    parentId: baseline.id, householdPlanId: null, entityId: entity.id, year: 2025,
+    name: 'What if', kind: 'fork', assumptions: {}, nextYearId: null, notes: null,
+    overrides: { 'corp.openingGrip': 50000, 'corp.dividendsPaidEligible': 20000 },
+  });
+  const projection = await Scenario.create({
+    parentId: fork.id, householdPlanId: null, entityId: entity.id, year: 2026,
+    name: 'Projection 2026', kind: 'projection_root',
+    overrides: {}, assumptions: {}, nextYearId: null, notes: null,
+  });
+  await computeCorpScenario(projection.id);
+  assert.deepEqual(await snapshot(), before);
+
+  // The what-if still carries into its own projection.
+  const facts = await projectCorpFactsFromPrevYear(projection.id);
+  assert.equal(facts.carryforwards.grip.toFixed(2), '30000.00');
 });
 
 test('rejects when parent is not a year-N scenario for the same entity', async () => {
@@ -116,7 +144,7 @@ test('rejects when parent is not a year-N scenario for the same entity', async (
     entityId: entityB.id, year: 2026, name: 'X', kind: 'projection_root',
     overrides: {}, assumptions: {}, nextYearId: null, notes: null,
   });
-  await assert.rejects(() => projectCorpFactsFromPrevYear(orphan.id), /entity mismatch|same entity/i);
+  await assert.rejects(() => projectCorpFactsFromPrevYear(orphan.id), /belongs to a different entity/i);
 });
 
 test('rejects when scenario kind is not projection_root', async () => {
