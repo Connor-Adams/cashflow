@@ -31,6 +31,7 @@ import {
 import { currentAuth } from '../auth/middleware';
 import { sharedOrOwnedWhere } from '../auth/scope';
 import { addAnd } from '../util/addAnd';
+import { containsIgnoringCase } from '../util/containsIgnoringCase';
 import { setSafeDownloadHeaders } from '../http/safeDownload';
 import { aiSuggestLimiter } from './aiRateLimit';
 import {
@@ -365,7 +366,7 @@ router.get('/documents', async (req, res, next) => {
 
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (q) {
-      const matches = { [Op.like]: `%${q.toLowerCase()}%` };
+      const matches = containsIgnoringCase(q);
       addAnd(merged, { [Op.or]: [{ originalName: matches }, { description: matches }] });
     }
 

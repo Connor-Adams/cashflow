@@ -15,7 +15,7 @@ test('empty intent preserves visibility scope only', () => {
   assert.equal(out.hasReceipt, undefined);
 });
 
-test('merchant maps to LIKE on merchantClean', () => {
+test('merchant maps to a contains match on merchantClean', () => {
   const out = buildSearchWhere(intent({ merchant: 'Costco' }), {});
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const w = out.where as any;

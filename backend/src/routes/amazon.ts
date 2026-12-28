@@ -22,6 +22,7 @@ import { getOpenAiConfig } from '../config/openai';
 import { rejectDemoAiRequest } from '../demo/aiAccess';
 import { aiSuggestLimiter } from './aiRateLimit';
 import { loadCategoryHints } from '../ai/suggestTransaction';
+import { containsIgnoringCase } from '../util/containsIgnoringCase';
 import { scheduleInternalBackfill } from '../import/backfillCoordinator';
 import {
   recomputeTransactionsReviewFromItems,
@@ -336,16 +337,10 @@ router.get('/review-transactions', async (req, res, next) => {
     const txns = await Transaction.findAll({
       where: {
         ...visibleTransactionWhere(req),
-        [Op.or]: [
-          { merchantRaw: { [Op.like]: '%AMAZON%' } },
-          { merchantRaw: { [Op.like]: '%Amazon%' } },
-          { merchantRaw: { [Op.like]: '%AMZN%' } },
-          { merchantRaw: { [Op.like]: '%Prime%' } },
-          { merchantClean: { [Op.like]: '%AMAZON%' } },
-          { merchantClean: { [Op.like]: '%Amazon%' } },
-          { merchantClean: { [Op.like]: '%AMZN%' } },
-          { merchantClean: { [Op.like]: '%Prime%' } },
-        ],
+        [Op.or]: ['amazon', 'amzn', 'prime'].flatMap((word) => [
+          { merchantRaw: containsIgnoringCase(word) },
+          { merchantClean: containsIgnoringCase(word) },
+        ]),
       },
       include: [
         {

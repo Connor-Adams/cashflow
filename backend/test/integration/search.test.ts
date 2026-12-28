@@ -340,9 +340,10 @@ test('GET /api/search has:receipt and no:receipt split txns by receipt', async (
   assert.ok(merchants.includes('ReceiptedMerchant'));
   assert.ok(!merchants.includes('NoReceiptMerchant'));
 
+  // `receiptmerchant` in lower case: Postgres LIKE would match no row at all.
   const without = await primaryAgent
     .get('/api/search')
-    .query({ q: 'no:receipt merchant:ReceiptMerchant' });
+    .query({ q: 'no:receipt merchant:receiptmerchant' });
   assert.deepEqual(
     (without.body.results as Array<{ merchantClean: string }>).map((x) => x.merchantClean),
     ['NoReceiptMerchant'],

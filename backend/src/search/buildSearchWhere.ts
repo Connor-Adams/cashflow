@@ -19,6 +19,7 @@ import { Op } from 'sequelize';
 import type { WhereOptions } from 'sequelize';
 import type { SearchIntent } from './parseSearchQuery';
 import { addAnd } from '../util/addAnd';
+import { containsIgnoringCase } from '../util/containsIgnoringCase';
 
 export interface SearchWhereOutput {
   /** Sequelize where ready for Transaction.findAll/count. */
@@ -35,7 +36,7 @@ export function buildSearchWhere(
   const where: Record<string, unknown> = { ...(visibilityWhere as Record<string, unknown>) };
 
   if (intent.merchant) {
-    where.merchantClean = { [Op.like]: `%${intent.merchant}%` };
+    where.merchantClean = containsIgnoringCase(intent.merchant);
   }
 
   if (intent.category) {
@@ -121,7 +122,7 @@ export function buildSearchWhere(
 
   if (intent.freeText) {
     // OR-match across merchantClean, notes, finalCategory.
-    const matches = { [Op.like]: `%${intent.freeText}%` };
+    const matches = containsIgnoringCase(intent.freeText);
     addAnd(where, {
       [Op.or]: [{ merchantClean: matches }, { notes: matches }, { finalCategory: matches }],
     });

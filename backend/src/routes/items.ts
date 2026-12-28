@@ -18,6 +18,7 @@ import {
   recomputeTransactionsReviewFromItems,
 } from '../import/enrichment/recomputeTransactionReviewFromItems';
 import { addAnd } from '../util/addAnd';
+import { containsIgnoringCase } from '../util/containsIgnoringCase';
 import {
   buildLast4Map,
   classifyCardOwnership,
@@ -371,7 +372,7 @@ function parseFilters(req: Request): Filters {
 function buildItemWhere(f: Filters): WhereOptions {
   const and: WhereOptions[] = [];
   if (f.q) {
-    and.push({ title: { [Op.like]: `%${f.q}%` } });
+    and.push({ title: containsIgnoringCase(f.q) });
   }
   if (f.minPrice != null || f.maxPrice != null) {
     const priceCond: Record<symbol, number> = {};
@@ -538,7 +539,7 @@ router.get('/items/analyze/trend', async (req, res, next) => {
     }
 
     const items = await ExternalOrderItem.findAll({
-      where: { title: { [Op.like]: `%${itemName}%` } },
+      where: { title: containsIgnoringCase(itemName) },
       include: [
         {
           model: ExternalOrder,
@@ -614,9 +615,7 @@ router.get('/items', async (req, res, next) => {
 
     const orderWhere: WhereOptions = { householdId: household.id };
     if (f.vendor) {
-      (orderWhere as Record<string, unknown>).vendor = {
-        [Op.like]: `%${f.vendor.toLowerCase()}%`,
-      };
+      (orderWhere as Record<string, unknown>).vendor = containsIgnoringCase(f.vendor);
     }
 
     const { accounts: last4Accounts, last4Map } = await loadLast4Context(household.id);
