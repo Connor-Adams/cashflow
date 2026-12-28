@@ -74,6 +74,10 @@ household-id parameter.
 | POST   | `/api/sync/restore`        | Apply bundle to the active household.         |
 | GET    | `/api/sync/history`        | List past backup + restore events.            |
 
+A bundle may be up to 25 MB. The app-wide JSON limit is 2 MB, so the two
+restore routes skip the global parser and parse their own body after the
+session and owner checks (`backend/src/http/jsonBody.ts`).
+
 Restore is **merge-only**: it refuses if the target household already
 has rows in any V1 table, so a bundle can only be restored into an empty
 household (e.g. a fresh install). `mode` is optional; the only accepted
