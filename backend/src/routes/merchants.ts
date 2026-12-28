@@ -32,6 +32,7 @@ import { Op, fn, col, where as sqlWhere, QueryTypes } from 'sequelize';
 import { Account, Category, Receipt, Rule, Transaction, sequelize } from '../models';
 import { serializeTransaction } from '../util/serializeTransaction';
 import { validateUserPattern, safeRegexTest } from '../util/safeRegex';
+import { addAnd } from '../util/addAnd';
 import {
   aggregateMerchantTimeline,
   resolveMerchantKey,
@@ -93,15 +94,13 @@ router.get('/', aiSuggestLimiter, async (req, res, next) => {
     if (currency) where.currency = currency;
     if (search) {
       const like = `%${search.toLowerCase()}%`;
-      where[Op.and as unknown as string] = [
-        {
-          [Op.or]: [
-            sqlWhere(fn('LOWER', col('merchant_canonical')), { [Op.like]: like }),
-            sqlWhere(fn('LOWER', col('merchant_clean')), { [Op.like]: like }),
-            sqlWhere(fn('LOWER', col('merchant_raw')), { [Op.like]: like }),
-          ],
-        },
-      ];
+      addAnd(where, {
+        [Op.or]: [
+          sqlWhere(fn('LOWER', col('merchant_canonical')), { [Op.like]: like }),
+          sqlWhere(fn('LOWER', col('merchant_clean')), { [Op.like]: like }),
+          sqlWhere(fn('LOWER', col('merchant_raw')), { [Op.like]: like }),
+        ],
+      });
     }
 
     const rows = (await Transaction.findAll({
@@ -214,8 +213,8 @@ async function resolveClusterCurrency(
 /**
  * GET /api/merchants/clusters?currency=CAD
  *
- * One entry per distinct non-blank merchant_clean for the caller's
- * household, scoped to a single currency, sorted by total spend descending.
+ * One entry per distinct non-blank merchant_clean among the transactions the
+ * caller may see, scoped to a single currency, sorted by total spend descending.
  */
 router.get('/clusters', aiSuggestLimiter, async (req, res, next) => {
   try {
@@ -224,8 +223,9 @@ router.get('/clusters', aiSuggestLimiter, async (req, res, next) => {
       res.status(400).json({ error: 'unknown currency' });
       return;
     }
-    const householdId = isSuperadmin(req) ? null : currentAuth(req).household.id;
-    const clusters = await listMerchantClusters(householdId, resolved.currency);
+    const { household, user } = currentAuth(req);
+    const viewer = isSuperadmin(req) ? null : { householdId: household.id, userId: user.id };
+    const clusters = await listMerchantClusters(viewer, resolved.currency);
     res.json({ clusters });
   } catch (e) {
     next(e);

@@ -15,7 +15,7 @@ test('empty intent preserves visibility scope only', () => {
   assert.equal(out.hasReceipt, undefined);
 });
 
-test('merchant maps to LIKE on merchantClean', () => {
+test('merchant maps to a contains match on merchantClean', () => {
   const out = buildSearchWhere(intent({ merchant: 'Costco' }), {});
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const w = out.where as any;
@@ -143,7 +143,7 @@ test('free-text spawns OR across merchantClean/notes/finalCategory', () => {
   const out = buildSearchWhere(intent({ freeText: 'coffee' }), {});
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const w = out.where as any;
-  const arr = w[Op.or as unknown as string];
+  const arr = w[Op.and][0][Op.or];
   assert.ok(Array.isArray(arr));
   assert.equal(arr.length, 3);
   assert.equal(arr[0].merchantClean[Op.like], '%coffee%');
@@ -151,7 +151,7 @@ test('free-text spawns OR across merchantClean/notes/finalCategory', () => {
   assert.equal(arr[2].finalCategory[Op.like], '%coffee%');
 });
 
-test('hasReceipt is passed through (route handles JOIN)', () => {
+test('hasReceipt is passed through (the route applies it)', () => {
   const has = buildSearchWhere(intent({ hasReceipt: 'has' }), {});
   assert.equal(has.hasReceipt, 'has');
   const none = buildSearchWhere(intent({ hasReceipt: 'none' }), {});
@@ -182,21 +182,17 @@ test('all filters combined coexist in the same where', () => {
   assert.equal(w.date[Op.lte], '2026-03-31');
 });
 
-test('visibility where (with [Op.or]) survives even when freeText also uses [Op.or]', () => {
-  // Sanity check the worst case: regular-user visibility has its own
-  // [Op.or] for shared OR own-rows. Combining with free-text OR could
-  // accidentally overwrite. The current builder overwrites, so document
-  // the behavior: if freeText is present, the caller must NOT also rely
-  // on [Op.or]-based visibility for this builder; instead it should
-  // merge using [Op.and]. We assert the simpler case: when no freeText,
-  // visibility's [Op.or] passes through untouched.
-  const visibility = {
-    householdId: 7,
-    [Op.or]: [{ visibility: 'shared' }, { createdByUserId: 42 }],
-  };
-  const out = buildSearchWhere(intent({ merchant: 'X' }), visibility);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const w = out.where as any;
-  assert.equal(w.householdId, 7);
-  assert.ok(w[Op.or]);
+test('free text is added beside the visibility rule, wherever the scope keeps it', () => {
+  const sharedOrMine = [{ visibility: 'shared' }, { createdByUserId: 42 }];
+  for (const visibility of [
+    { householdId: 7, [Op.or]: sharedOrMine },
+    { householdId: 7, [Op.and]: [{ [Op.or]: sharedOrMine }] },
+  ]) {
+    const out = buildSearchWhere(intent({ freeText: 'coffee' }), visibility);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const w = out.where as any;
+    assert.equal(w.householdId, 7);
+    assert.deepEqual(w[Op.or] ?? w[Op.and][0][Op.or], sharedOrMine);
+    assert.equal(w[Op.and].at(-1)[Op.or].length, 3);
+  }
 });

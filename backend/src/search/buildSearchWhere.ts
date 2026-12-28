@@ -3,30 +3,29 @@
  * Transaction.findAll/count.
  *
  * Pure function (intent + visibilityWhere → where). Receipt presence is
- * NOT solved here — it's expressed as `_hasReceipt` on the returned object
- * so the route can branch into a JOIN (Sequelize subQueries are awkward
- * for "has any" filters). The route's `where` strips the `_hasReceipt`
- * marker before passing to findAll/count.
+ * NOT solved here — it's returned beside the clause as `hasReceipt`, and the
+ * route turns it into a condition on the transaction id.
  *
  * Why pure: testability and reuse — the same builder powers /search,
  * potential CSV exports, and any future "search results count" widget.
  *
  * Visibility: the caller passes in `visibilityWhere` (typically
  * `visibleTransactionWhere(req)`). This builder NEVER touches household
- * scope by itself — that's the route's job.
+ * scope by itself — that's the route's job. Conditions that could share a key
+ * with it are appended with `addAnd`, never assigned.
  */
 
 import { Op } from 'sequelize';
 import type { WhereOptions } from 'sequelize';
 import type { SearchIntent } from './parseSearchQuery';
+import { addAnd } from '../util/addAnd';
+import { containsIgnoringCase } from '../util/containsIgnoringCase';
 
-/** Receipt-presence marker stripped before passing to Sequelize. */
 export interface SearchWhereOutput {
   /** Sequelize where ready for Transaction.findAll/count. */
   where: WhereOptions;
-  /** When 'has', the route should INNER-JOIN receipts. When 'none', the
-   * route should LEFT JOIN and filter receipts.id IS NULL. When undefined,
-   * no receipt filter. */
+  /** 'has' keeps only transactions with a receipt, 'none' only those without.
+   * Undefined means no receipt filter. */
   hasReceipt?: 'has' | 'none';
 }
 
@@ -37,7 +36,7 @@ export function buildSearchWhere(
   const where: Record<string, unknown> = { ...(visibilityWhere as Record<string, unknown>) };
 
   if (intent.merchant) {
-    where.merchantClean = { [Op.like]: `%${intent.merchant}%` };
+    where.merchantClean = containsIgnoringCase(intent.merchant);
   }
 
   if (intent.category) {
@@ -123,12 +122,10 @@ export function buildSearchWhere(
 
   if (intent.freeText) {
     // OR-match across merchantClean, notes, finalCategory.
-    const like = { [Op.like]: `%${intent.freeText}%` };
-    where[Op.or as unknown as string] = [
-      { merchantClean: like },
-      { notes: like },
-      { finalCategory: like },
-    ];
+    const matches = containsIgnoringCase(intent.freeText);
+    addAnd(where, {
+      [Op.or]: [{ merchantClean: matches }, { notes: matches }, { finalCategory: matches }],
+    });
   }
 
   return { where: where as WhereOptions, hasReceipt: intent.hasReceipt };
