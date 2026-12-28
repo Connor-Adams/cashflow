@@ -20,7 +20,7 @@
 import { Op, type WhereOptions } from 'sequelize';
 
 import { PlannedEvent } from '../models/PlannedEvent';
-import { Account, Transaction } from '../models';
+import { Account, Household, Transaction } from '../models';
 import { balanceAtDate } from '../networth/balanceAtDate';
 import { expandRecurrence } from './expandRecurrence';
 import {
@@ -28,8 +28,9 @@ import {
   pickCurrencyByLargestAbsBalance,
 } from './gatherOccurrences';
 import { type ForecastOccurrence } from './buildForecast';
-import { detectRecurringIncome, type IncomeInputTxn } from './detectIncome';
+import { detectRecurringIncome, streamHasEnded, type IncomeInputTxn } from './detectIncome';
 import { detectRecurring } from '../routes/recurring';
+import { resolveHouseholdToday } from '../time/householdToday';
 import { num } from '../util/numbers';
 import { toRecurringCandidates } from '../subscriptions/recurringCandidates';
 
@@ -202,9 +203,14 @@ export async function assembleForecast(
 
     const candidates = toRecurringCandidates(txnRows as unknown as RawTxnRow[]);
 
+    // Judge whether a stream has stopped from the window start, but never from a
+    // future day: nothing after today can have been missed yet.
+    const today = resolveHouseholdToday(await Household.findByPk(householdId));
+    const asOf = dateFrom < today ? dateFrom : today;
+
     const recurringItems = detectRecurring(candidates, {
       minOccurrences: RECURRING_MIN_OCCURRENCES,
-    });
+    }).filter((item) => !streamHasEnded(item.lastSeen, item.cadence, asOf));
 
     const plannedNameKeys = new Set(
       plannedRows.map((r) => r.name.trim().toLowerCase()),
@@ -260,7 +266,7 @@ export async function assembleForecast(
         .map((r) => r.name.trim().toLowerCase()),
     );
 
-    for (const item of detectRecurringIncome(incomeCandidates)) {
+    for (const item of detectRecurringIncome(incomeCandidates, asOf)) {
       if (incomePlannedKeys.has(item.source.trim().toLowerCase())) continue;
       const rule =
         item.cadence === 'weekly'

@@ -22,8 +22,11 @@
  * threshold is lower than the expense detector's, and amount variance does not
  * disqualify a stream — the description match is the precision signal.
  *
- * Pure function: no DB, no clock. Callers filter/shape the input and project
- * the returned streams forward over the forecast window.
+ * A stream that has stopped is not returned (see streamHasEnded): projecting pay
+ * from a job that ended overstates every balance after it.
+ *
+ * Pure functions: no DB, no clock. Callers filter/shape the input, pass the date
+ * they are looking from, and project the returned streams over the window.
  */
 
 export type IncomeInputTxn = {
@@ -118,14 +121,14 @@ function addMonthsIso(iso: string, n: number): string {
     .slice(0, 10);
 }
 
-function classifyCadence(sortedDates: string[]): IncomeCadence {
-  if (sortedDates.length < 2) return 'monthly';
-  const ms = sortedDates.map((s) => Date.parse(s));
-  let totalGap = 0;
-  for (let i = 1; i < ms.length; i += 1) {
-    totalGap += (ms[i] - ms[i - 1]) / MS_PER_DAY;
-  }
-  const meanGap = totalGap / (ms.length - 1);
+function meanGapDays(sortedDates: string[]): number {
+  if (sortedDates.length < 2) return 0;
+  const first = Date.parse(sortedDates[0]);
+  const last = Date.parse(sortedDates[sortedDates.length - 1]);
+  return (last - first) / MS_PER_DAY / (sortedDates.length - 1);
+}
+
+function classifyCadence(meanGap: number): IncomeCadence {
   if (meanGap >= WEEKLY_MIN_GAP_DAYS && meanGap <= WEEKLY_MAX_GAP_DAYS) {
     return 'weekly';
   }
@@ -135,23 +138,45 @@ function classifyCadence(sortedDates: string[]): IncomeCadence {
   return 'monthly';
 }
 
-function stepCadence(iso: string, cadence: IncomeCadence): string {
+function stepCadence(iso: string, cadence: IncomeCadence, steps = 1): string {
   switch (cadence) {
     case 'weekly':
-      return addDaysIso(iso, 7);
+      return addDaysIso(iso, 7 * steps);
     case 'biweekly':
-      return addDaysIso(iso, 14);
+      return addDaysIso(iso, 14 * steps);
     case 'monthly':
-      return addMonthsIso(iso, 1);
+      return addMonthsIso(iso, steps);
   }
 }
 
 /**
+ * Whether a recurring stream has stopped as of `asOf`: two dates it was due on
+ * have passed with nothing. One is not enough. Paydays shift around holidays,
+ * and statements are often imported a week or two after the fact.
+ *
+ * 'monthly' is also the label for payers with no regular rhythm, so a stream
+ * that is normally slower than its cadence gets two of its own average gaps
+ * (`meanGap`) instead.
+ */
+export function streamHasEnded(
+  lastSeen: string,
+  cadence: IncomeCadence,
+  asOf: string,
+  meanGap = 0,
+): boolean {
+  const secondMissedDate = stepCadence(lastSeen, cadence, 2);
+  const twoOwnGaps = addDaysIso(lastSeen, Math.ceil(2 * meanGap));
+  return asOf > (secondMissedDate > twoOwnGaps ? secondMissedDate : twoOwnGaps);
+}
+
+/**
  * Group income-looking inflows by (description, currency) and return one
- * projected stream per group with at least `minOccurrences` deposits.
+ * projected stream per group with at least `minOccurrences` deposits that is
+ * still running as of `asOf` (YYYY-MM-DD).
  */
 export function detectRecurringIncome(
   txns: IncomeInputTxn[],
+  asOf: string,
   opts: DetectIncomeOptions = {},
 ): DetectedIncome[] {
   const minOccurrences = Math.max(1, opts.minOccurrences ?? DEFAULT_MIN_OCCURRENCES);
@@ -179,10 +204,12 @@ export function detectRecurringIncome(
     if (occurrences < minOccurrences) continue;
 
     const sortedDates = [...group.dates].sort((a, b) => a.localeCompare(b));
-    const cadence = classifyCadence(sortedDates);
+    const meanGap = meanGapDays(sortedDates);
+    const cadence = classifyCadence(meanGap);
     const avgAmount =
       group.amounts.reduce((acc, v) => acc + v, 0) / group.amounts.length;
     const lastSeen = sortedDates[sortedDates.length - 1];
+    if (streamHasEnded(lastSeen, cadence, asOf, meanGap)) continue;
 
     items.push({
       source: group.source,

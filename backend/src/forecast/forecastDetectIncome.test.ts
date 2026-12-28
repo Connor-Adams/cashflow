@@ -16,6 +16,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   detectRecurringIncome,
+  streamHasEnded,
   type IncomeInputTxn,
 } from './detectIncome';
 
@@ -41,7 +42,7 @@ test('detects a recurring direct deposit as monthly income', () => {
     inflow('Direct deposit from CDG LABS INC', 7229, '2026-04-09'),
     inflow('Direct deposit from CDG LABS INC', 14224, '2026-04-30'),
   ];
-  const items = detectRecurringIncome(txns);
+  const items = detectRecurringIncome(txns, '2026-05-15');
   assert.equal(items.length, 1, 'expected one detected income stream');
   const [item] = items;
   assert.match(item.source, /CDG LABS INC/i);
@@ -67,7 +68,7 @@ test('does NOT treat internal transfers / self-payments as income', () => {
     inflow('Transfer', 3714, '2026-02-14'),
     inflow('Transfer', 3714, '2026-03-14'),
   ];
-  assert.deepEqual(detectRecurringIncome(txns), []);
+  assert.deepEqual(detectRecurringIncome(txns, '2026-04-01'), []);
 });
 
 test('detects income when txn_type is explicitly income, regardless of text', () => {
@@ -75,7 +76,7 @@ test('detects income when txn_type is explicitly income, regardless of text', ()
     inflow('ACME PAYROLL', 2000, '2026-01-31', { txnType: 'income' }),
     inflow('ACME PAYROLL', 2000, '2026-02-28', { txnType: 'income' }),
   ];
-  const items = detectRecurringIncome(txns);
+  const items = detectRecurringIncome(txns, '2026-03-01');
   assert.equal(items.length, 1);
   assert.equal(items[0].occurrences, 2);
 });
@@ -85,15 +86,15 @@ test('ignores negative (outflow) rows', () => {
     { merchant: 'Direct deposit clawback', amount: -5000, date: '2026-01-15', currency: 'CAD', txnType: 'income' },
     { merchant: 'Direct deposit clawback', amount: -5000, date: '2026-02-15', currency: 'CAD', txnType: 'income' },
   ];
-  assert.deepEqual(detectRecurringIncome(txns), []);
+  assert.deepEqual(detectRecurringIncome(txns, '2026-03-01'), []);
 });
 
 test('drops a single occurrence but honors minOccurrences override', () => {
   const single: IncomeInputTxn[] = [
     inflow('Payroll deposit', 3000, '2026-02-15', { txnType: 'income' }),
   ];
-  assert.deepEqual(detectRecurringIncome(single), []);
-  assert.deepEqual(detectRecurringIncome(single, { minOccurrences: 1 }).length, 1);
+  assert.deepEqual(detectRecurringIncome(single, '2026-03-01'), []);
+  assert.deepEqual(detectRecurringIncome(single, '2026-03-01', { minOccurrences: 1 }).length, 1);
 });
 
 test('classifies a clean weekly cadence as weekly', () => {
@@ -102,7 +103,7 @@ test('classifies a clean weekly cadence as weekly', () => {
     inflow('Payroll', 800, '2026-03-13', { txnType: 'income' }),
     inflow('Payroll', 800, '2026-03-20', { txnType: 'income' }),
   ];
-  const [item] = detectRecurringIncome(txns);
+  const [item] = detectRecurringIncome(txns, '2026-03-27');
   assert.equal(item.cadence, 'weekly');
 });
 
@@ -113,6 +114,37 @@ test('separates streams by currency', () => {
     inflow('Direct deposit from CDG LABS INC', 1000, '2026-01-31', { currency: 'USD' }),
     inflow('Direct deposit from CDG LABS INC', 1000, '2026-02-28', { currency: 'USD' }),
   ];
-  const items = detectRecurringIncome(txns);
+  const items = detectRecurringIncome(txns, '2026-03-01');
   assert.equal(items.length, 2);
+});
+
+test('projects nothing from a job whose deposits stopped months ago', () => {
+  const txns = ['2026-07-15', '2026-07-31', '2026-08-14'].map((date) =>
+    inflow('Direct deposit from OLD EMPLOYER', 3000, date));
+  assert.deepEqual(detectRecurringIncome(txns, '2026-12-28'), []);
+  assert.equal(detectRecurringIncome(txns, '2026-08-20').length, 1);
+});
+
+test('one late payday does not end a stream; two missed in a row do', () => {
+  const lastSeen = '2026-08-14';
+  // Biweekly: due 28 Aug and 11 Sep.
+  assert.equal(streamHasEnded(lastSeen, 'biweekly', '2026-09-04'), false);
+  assert.equal(streamHasEnded(lastSeen, 'biweekly', '2026-09-11'), false);
+  assert.equal(streamHasEnded(lastSeen, 'biweekly', '2026-09-12'), true);
+  assert.equal(streamHasEnded(lastSeen, 'weekly', '2026-08-28'), false);
+  assert.equal(streamHasEnded(lastSeen, 'weekly', '2026-08-29'), true);
+});
+
+test('monthly streams are measured in calendar months, so month length does not end one early', () => {
+  assert.equal(streamHasEnded('2026-12-31', 'monthly', '2027-02-28'), false);
+  assert.equal(streamHasEnded('2026-12-31', 'monthly', '2027-03-01'), true);
+  assert.equal(streamHasEnded('2026-06-30', 'monthly', '2026-08-30'), false);
+});
+
+test('a payer slower than monthly is judged by its own spacing', () => {
+  // Contract income every seven weeks or so; the detector labels it monthly.
+  const txns = ['2026-03-02', '2026-04-20', '2026-06-08'].map((date) =>
+    inflow('CLIENT CO', 5000, date, { txnType: 'income' }));
+  assert.equal(detectRecurringIncome(txns, '2026-08-15').length, 1, 'ten weeks on, still within its pattern');
+  assert.deepEqual(detectRecurringIncome(txns, '2026-10-01'), [], 'sixteen weeks on, it has stopped');
 });
