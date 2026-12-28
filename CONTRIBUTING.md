@@ -63,7 +63,8 @@ unit tests, **integration tests**, backend `build`, frontend `vitest`, frontend
 production `build`, frontend `lint`, and frontend `lint:palette`. The integration
 suite needs Postgres (`TEST_DATABASE_URL`, default `localhost:5432` — see
 `backend/test/integration/_setup/pgTestDb.ts`). `yarn ci` does **not** run backend
-lint or `yarn audit:code`, though `code-audit` is a required status check.
+lint or `yarn audit:code`. CI runs both, as the `backend-lint` and `code-audit`
+jobs, and `code-audit` is a required status check.
 
 Without a local Postgres (agents never use Docker), run this set and let CI run
 the integration suite:
