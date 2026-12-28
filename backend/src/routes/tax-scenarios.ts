@@ -20,6 +20,7 @@ import { ratesFor } from '../tax/engine/brackets';
 import { assertRatesUsable } from '../tax/engine/rateProvenance';
 import { buildCompletenessReport } from '../tax/completeness/buildCompletenessReport';
 import type { TaxYearFacts } from '../tax/engine/types';
+import { loadNextYearScenario, loadScenarioParent } from '../tax/scenarios/scenarioAncestry';
 import { Entity, Scenario } from '../models';
 import { logger } from '../observability/logger';
 import {
@@ -70,7 +71,9 @@ router.use('/:kind', requireKind);
 
 // POST /api/tax/scenarios/:kind — create a fork scenario.
 // Baseline is auto-created if not yet present for (entityId, year). New
-// scenario's parent defaults to the baseline unless `parentId` is supplied.
+// scenario's parent defaults to the baseline unless `parentId` is supplied; a
+// supplied parent must be a scenario of the same entity and year (404 otherwise),
+// because the fork's facts are built from whatever its ancestry leads to.
 router.post('/:kind', async (req, res, next) => {
   try {
     const cfg = cfgOf(res);
@@ -97,6 +100,13 @@ router.post('/:kind', async (req, res, next) => {
       });
       return;
     }
+    if (parentId !== null && !Number.isInteger(parentId)) {
+      res.status(400).json({
+        error: 'invalid_body',
+        message: 'parentId must be a scenario id or null',
+      });
+      return;
+    }
 
     const entity = await Entity.findByPk(entityId);
     if (!entity || entity.householdId !== household.id) {
@@ -118,6 +128,19 @@ router.post('/:kind', async (req, res, next) => {
       res
         .status(400)
         .json({ error: 'invalid_overrides', message: (err as Error).message });
+      return;
+    }
+
+    // One answer for "does not exist", "someone else's" and "wrong entity or
+    // year", so the status code cannot be used to discover scenario ids.
+    if (
+      parentId !== null
+      && !(await Scenario.findOne({ where: { id: parentId, entityId, year } }))
+    ) {
+      res.status(404).json({
+        error: 'parent_not_found',
+        message: 'parentId must be a scenario of the same entity and year',
+      });
       return;
     }
 
@@ -271,8 +294,7 @@ router.get(
         throw new Error(`scenario ancestry exceeds max depth ${MAX_DEPTH}`);
       }
       ancestry.unshift(cursor);
-      cursor =
-        cursor.parentId !== null ? await Scenario.findByPk(cursor.parentId) : null;
+      cursor = await loadScenarioParent(cursor);
     }
 
     // Step 2: find the earliest scenario in ancestry that starts a forward
@@ -291,7 +313,7 @@ router.get(
       if (seenForward.has(fwd.nextYearId)) {
         throw new Error(`scenario chain cycle detected at id=${fwd.nextYearId}`);
       }
-      const nextNode: Scenario | null = await Scenario.findByPk(fwd.nextYearId);
+      const nextNode: Scenario | null = await loadNextYearScenario(fwd);
       if (!nextNode) break;
       seenForward.add(nextNode.id);
       chainScenarios.push(nextNode);
@@ -450,7 +472,9 @@ router.post(
         : `${scenario.name} (fork)`;
     const child = await Scenario.create({
       parentId: scenario.id,
-      householdPlanId: scenario.householdPlanId,
+      // Not the parent's plan: a plan holds one scenario per entity, and two
+      // would count the same income twice.
+      householdPlanId: null,
       entityId: scenario.entityId,
       year: scenario.year,
       name,
@@ -483,6 +507,9 @@ router.post(
       return;
     }
     const nextYear = scenario.year + 1;
+    // Throws a 409 when that year has no rate table: the projection would be
+    // created and then never compute.
+    ratesFor(nextYear);
     const existing = await Scenario.findOne({
       where: {
         entityId: scenario.entityId,
@@ -508,7 +535,8 @@ router.post(
         : {};
     const projection = await Scenario.create({
       parentId: scenario.id,
-      householdPlanId: scenario.householdPlanId,
+      // Not the parent's plan: a plan covers one tax year.
+      householdPlanId: null,
       entityId: scenario.entityId,
       year: nextYear,
       name,

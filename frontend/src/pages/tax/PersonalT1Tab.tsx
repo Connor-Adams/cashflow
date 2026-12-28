@@ -27,6 +27,8 @@ import { EmptyState } from '@connor-adams/designsystem'
 
 export interface PersonalT1TabProps {
   year: number;
+  /** Years with a tax rate table, i.e. the ones a projection can reach. */
+  supportedYears: number[];
   /**
    * Switches the enclosing TaxPage tab. Completeness items whose fix lives on
    * another tab — Classify, Slips — call it; TaxPage owns that state, not this tab.
@@ -38,7 +40,9 @@ export interface PersonalT1TabProps {
   onNavigate?: (tab: string) => void;
 }
 
-export function PersonalT1Tab({ year, onNavigate = () => {} }: PersonalT1TabProps) {
+export function PersonalT1Tab({
+  year, supportedYears, onNavigate = () => {},
+}: PersonalT1TabProps) {
   const { entities, error: entitiesError } = useTaxEntities();
 
   if (entitiesError) return <p className="error">Failed to load entities: {entitiesError}</p>;
@@ -57,6 +61,7 @@ export function PersonalT1Tab({ year, onNavigate = () => {} }: PersonalT1TabProp
   return (
     <PersonalT1ScenarioWorkspace
       year={year}
+      supportedYears={supportedYears}
       entityId={personalEntity.id}
       onNavigate={onNavigate}
     />
@@ -65,11 +70,14 @@ export function PersonalT1Tab({ year, onNavigate = () => {} }: PersonalT1TabProp
 
 interface WorkspaceProps {
   year: number;
+  supportedYears: number[];
   entityId: number;
   onNavigate: (tab: string) => void;
 }
 
-function PersonalT1ScenarioWorkspace({ year: yearProp, entityId, onNavigate }: WorkspaceProps) {
+function PersonalT1ScenarioWorkspace({
+  year: yearProp, supportedYears, entityId, onNavigate,
+}: WorkspaceProps) {
   // Local `selectedYear` overlays the prop so the YearStripNav can pivot to a
   // chained year (year+1 projection, etc.) without round-tripping through
   // TaxPage's year selector. When the prop changes (user picks a year in the
@@ -236,6 +244,7 @@ function PersonalT1ScenarioWorkspace({ year: yearProp, entityId, onNavigate }: W
           activeYear={selectedYear}
           activeScenarioId={activeId}
           chain={chain.data ?? []}
+          supportedYears={supportedYears}
           onSelectYear={handleSelectYear}
           onProjectNextYear={handleProjectNextYear}
           isProjecting={isProjecting}

@@ -71,15 +71,15 @@ describe('PersonalT1Tab workspace', () => {
 
   it('drops the previous year\'s scenario when the page year changes', async () => {
     byYear = { 2025: [baseline(21, 2025)], 2026: [baseline(11, 2026)] }
-    const { rerender } = render(<PersonalT1Tab year={2025} />)
+    const { rerender } = render(<PersonalT1Tab supportedYears={[2024, 2025, 2026, 2027]} year={2025} />)
     await waitFor(() => expect(detailIds.at(-1)).toBe(21))
-    rerender(<PersonalT1Tab year={2026} />)
+    rerender(<PersonalT1Tab supportedYears={[2024, 2025, 2026, 2027]} year={2026} />)
     await waitFor(() => expect(detailIds.at(-1)).toBe(11))
   })
 
   it('attempts the starter scenario once and shows the error when it fails', async () => {
     create.mockRejectedValue(new Error('boom'))
-    render(<PersonalT1Tab year={2025} />)
+    render(<PersonalT1Tab supportedYears={[2024, 2025, 2026, 2027]} year={2025} />)
     expect(await screen.findByText(/Failed to create a starter scenario: boom/)).toBeInTheDocument()
     // Give a retry loop room to fire if it still existed.
     await new Promise((r) => setTimeout(r, 50))

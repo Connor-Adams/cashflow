@@ -59,7 +59,7 @@ export const corpKeys: OverrideKeyDef[] = [
   {
     kind: 'corp',
     key: 'corp.activeIncome',
-    label: 'Active business income (CAD)',
+    label: 'Active business income before salary (CAD)',
     inputType: 'decimal',
     validate: (v) => assertNumber(v, 'corp.activeIncome'),
     apply: replaceActiveIncome('corp.activeIncome'),

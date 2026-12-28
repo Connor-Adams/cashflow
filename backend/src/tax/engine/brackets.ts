@@ -5,11 +5,12 @@ import { RATES_2025 } from '../data/rates-2025';
 import { RATES_2026 } from '../data/rates-2026';
 import { RATES_2027 } from '../data/rates-2027';
 
+/** Fixed by adding `backend/src/tax/data/rates-<year>.ts` to `RATE_TABLES`. */
 export class RateTableMissingError extends Error {
+  /** Read by the terminal error handler, so the message reaches the client. */
+  readonly status = 409;
   constructor(year: number) {
-    super(
-      `RateTableMissingError: no rate table encoded for year ${year}. Add backend/src/tax/data/rates-${year}.ts.`
-    );
+    super(`No tax rates for ${year} yet, so tax for that year cannot be calculated.`);
     this.name = 'RateTableMissingError';
   }
 }

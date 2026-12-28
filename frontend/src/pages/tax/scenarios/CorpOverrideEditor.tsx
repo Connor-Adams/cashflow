@@ -12,7 +12,7 @@ interface KeyDef {
 // P8b will move both registries to `shared/`. When a new corp override key is added to
 // the backend registry, add the matching entry here.
 const KEY_DEFS: KeyDef[] = [
-  { key: 'corp.activeIncome', label: 'Active business income (CAD)', inputType: 'decimal' },
+  { key: 'corp.activeIncome', label: 'Active business income before salary (CAD)', inputType: 'decimal' },
   { key: 'corp.passiveInvestmentIncome', label: 'Passive investment income (CAD)', inputType: 'decimal' },
   { key: 'corp.aaiiTrailing', label: 'AAII trailing (for SBD grind)', inputType: 'decimal' },
   { key: 'corp.dividendsPaidEligible', label: 'Eligible dividends paid (CAD)', inputType: 'decimal' },

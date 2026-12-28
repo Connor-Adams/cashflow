@@ -11,8 +11,8 @@ test('salary routes to employment income, marks CPP enrolment', () => {
     corpReturns: [
       {
         corpScenarioId: 1,
-        gripEnding: D('0'),
-        cdaEnding: D('0'),
+        gripAvailable: D('0'),
+        cdaAvailable: D('0'),
         retainedEarningsAfter: D('300000'),
       },
     ],
@@ -39,8 +39,8 @@ test('eligible dividend <= GRIP balance is allowed; > GRIP emits warning', () =>
     corpReturns: [
       {
         corpScenarioId: 1,
-        gripEnding: D('100000'),
-        cdaEnding: D('0'),
+        gripAvailable: D('100000'),
+        cdaAvailable: D('0'),
         retainedEarningsAfter: D('200000'),
       },
     ],
@@ -62,8 +62,8 @@ test('eligible dividend <= GRIP balance is allowed; > GRIP emits warning', () =>
     corpReturns: [
       {
         corpScenarioId: 1,
-        gripEnding: D('100000'),
-        cdaEnding: D('0'),
+        gripAvailable: D('100000'),
+        cdaAvailable: D('0'),
         retainedEarningsAfter: D('200000'),
       },
     ],
@@ -89,8 +89,8 @@ test('capital dividend <= CDA is tax-free pass-through; > CDA warns', () => {
     corpReturns: [
       {
         corpScenarioId: 1,
-        gripEnding: D('0'),
-        cdaEnding: D('5000'),
+        gripAvailable: D('0'),
+        cdaAvailable: D('5000'),
         retainedEarningsAfter: D('100000'),
       },
     ],
@@ -116,8 +116,8 @@ test('multiple shareholders aggregated separately', () => {
     corpReturns: [
       {
         corpScenarioId: 1,
-        gripEnding: D('0'),
-        cdaEnding: D('0'),
+        gripAvailable: D('0'),
+        cdaAvailable: D('0'),
         retainedEarningsAfter: D('300000'),
       },
     ],
@@ -151,8 +151,8 @@ test('non-eligible dividend always allowed (no balance constraint)', () => {
     corpReturns: [
       {
         corpScenarioId: 1,
-        gripEnding: D('0'),
-        cdaEnding: D('0'),
+        gripAvailable: D('0'),
+        cdaAvailable: D('0'),
         retainedEarningsAfter: D('200000'),
       },
     ],
