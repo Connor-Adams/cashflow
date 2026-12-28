@@ -15,6 +15,7 @@
 // All endpoints require auth (the global `requireAuth` middleware at `/api`).
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { Router } from 'express';
+import { UniqueConstraintError } from 'sequelize';
 import { currentAuth } from '../auth/middleware';
 import { ratesFor } from '../tax/engine/brackets';
 import { assertRatesUsable } from '../tax/engine/rateProvenance';
@@ -566,5 +567,18 @@ router.post(
     res.json({ computed: computed.result });
   }),
 );
+
+// A name is unique per entity and year. Create, fork, rename and project can all
+// collide, so the clash is answered here rather than as a 500 from each.
+router.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (err instanceof UniqueConstraintError && err.errors.some((e) => e.path === 'name')) {
+    res.status(409).json({
+      error: 'name_taken',
+      message: 'Another scenario for this year already has that name.',
+    });
+    return;
+  }
+  next(err);
+});
 
 export default router;

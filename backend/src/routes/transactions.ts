@@ -69,6 +69,7 @@ import {
   type RevisionedField,
 } from '../util/transactionRevisions';
 import { isTransactionStatus, TRANSACTION_STATUSES } from '../transactions/types';
+import { isSplitType, SPLIT_TYPES } from '../rules/actions';
 import { resolveCategoryScope } from '../categories/categoryScope';
 import { streamCsvExport } from '../services/transactionsExport';
 import { findOrCreateContactByName } from '../contacts/findOrCreateContact';
@@ -662,6 +663,14 @@ export async function applyPatchBody(
           err.status = 400;
           throw err;
         }
+      } else if (k === 'splitOverride') {
+        const split = b[k] === '' ? null : b[k];
+        if (split != null && !isSplitType(split)) {
+          const err = new Error(`splitOverride must be one of: ${SPLIT_TYPES.join(', ')}`) as Error & { status?: number };
+          err.status = 400;
+          throw err;
+        }
+        txn.set('splitOverride', split ?? null);
       } else if (k === 'status') {
         if (!isTransactionStatus(b[k])) {
           const err = new Error('INVALID_STATUS') as Error & { status?: number };

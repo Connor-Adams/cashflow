@@ -180,6 +180,18 @@ test('explainMonth reports a cut in category spend as down', () => {
   assert.equal(f!.monthlyImpact, -300);
 });
 
+test('a change in uncategorized spend links to the uncategorized rows', () => {
+  const result = explainMonth({
+    month: '2026-05',
+    currentTxns: [txn({ id: 1, amount: '-400', finalCategory: null })],
+    previousTxns: [],
+    subscriptions: [],
+    currency: null,
+  });
+  const f = result.findings.find((x) => x.kind === 'spend_change');
+  assert.equal(f!.transactionFilter.category, '(uncategorized)');
+});
+
 test('explainMonth respects spendChangeLimit', () => {
   const cats = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
   const currentTxns = cats.map((c, i) =>

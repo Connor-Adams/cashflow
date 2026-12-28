@@ -19,7 +19,8 @@
  * here ends the whole process. Every handler hands its errors to `next`.
  */
 import { Router, type Request, type Response } from 'express';
-import { Op } from 'sequelize';
+import { Op, type Transaction } from 'sequelize';
+import { sequelize, User } from '../models';
 import { DataExport } from '../models/DataExport';
 import { requireAuth, currentAuth } from '../auth/middleware';
 import { runUserDataExport } from '../jobs/definitions/userDataExport';
@@ -80,7 +81,7 @@ const EXPORT_INTERRUPTED_AFTER_MS = 30 * 60 * 1000;
  * good: the POST answers 409 and the settings page disables its button while
  * any row is in flight. Fail such rows before reporting on them.
  */
-async function failInterruptedExports(userId: number): Promise<void> {
+async function failInterruptedExports(userId: number, transaction?: Transaction): Promise<void> {
   const [interrupted] = await DataExport.update(
     {
       status: 'failed',
@@ -92,9 +93,41 @@ async function failInterruptedExports(userId: number): Promise<void> {
         status: { [Op.in]: ['queued', 'running'] },
         updatedAt: { [Op.lt]: new Date(Date.now() - EXPORT_INTERRUPTED_AFTER_MS) },
       },
+      transaction,
     },
   );
   if (interrupted > 0) logger.warn({ userId, interrupted }, 'data_export_interrupted');
+}
+
+/**
+ * Queue an export, or return the one already in flight.
+ *
+ * The user row is locked across the check and the insert, so two requests sent
+ * together (a double click, two tabs) cannot both find nothing in flight.
+ */
+async function queueExport(userId: number): Promise<{ row: DataExport; queued: boolean }> {
+  return sequelize.transaction(async (transaction) => {
+    await failInterruptedExports(userId, transaction);
+    await User.findByPk(userId, { attributes: ['id'], transaction, lock: transaction.LOCK.UPDATE });
+    const inFlight = await DataExport.findOne({
+      where: { userId, status: { [Op.in]: ['queued', 'running'] } },
+      transaction,
+    });
+    if (inFlight) return { row: inFlight, queued: false };
+    const row = await DataExport.create(
+      {
+        userId,
+        status: 'queued',
+        readyAt: null,
+        expiresAt: null,
+        storageKey: null,
+        byteSize: null,
+        errorMessage: null,
+      },
+      { transaction },
+    );
+    return { row, queued: true };
+  });
 }
 
 /** A positive whole number JavaScript can represent exactly, or null. */
@@ -142,36 +175,16 @@ router.post('/export', async (req, res, next) => {
     const auth = currentAuth(req);
     const userId = auth.user.id;
 
-    await failInterruptedExports(userId);
-
-    // Check for an in-flight export (AC #3)
-    const inFlight = await DataExport.findOne({
-      where: {
-        userId,
-        status: { [Op.in]: ['queued', 'running'] },
-      },
-    });
-
-    if (inFlight) {
+    const { row: exportRow, queued } = await queueExport(userId);
+    if (!queued) {
       res.status(409).json({
         error: 'EXPORT_IN_FLIGHT',
         message:
           'An export is already being prepared. We will notify you when it is ready.',
-        exportId: inFlight.id,
+        exportId: exportRow.id,
       });
       return;
     }
-
-    // Create queued row (AC #2)
-    const exportRow = await DataExport.create({
-      userId,
-      status: 'queued',
-      readyAt: null,
-      expiresAt: null,
-      storageKey: null,
-      byteSize: null,
-      errorMessage: null,
-    });
 
     // Fire background job (non-blocking) (AC #2)
     setImmediate(() => {

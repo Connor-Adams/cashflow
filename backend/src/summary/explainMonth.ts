@@ -357,7 +357,7 @@ function spendChangeFindings(
         transactionFilter: {
           dateFrom: bounds.from,
           dateTo: bounds.to,
-          category: cat.category === '(uncategorized)' ? undefined : cat.category,
+          category: cat.category,
           currency: mom.currency,
         },
         meta: {
