@@ -10,6 +10,7 @@
 import type { Response } from 'express';
 import { Op } from 'sequelize';
 import { Transaction, Account } from '../models';
+import { addAnd } from '../util/addAnd';
 
 /**
  * Fixed CSV column headers for the v1 export.
@@ -146,13 +147,17 @@ export async function streamCsvExport(
     type PageWhere = Record<string | symbol, unknown>;
     const pageWhere: PageWhere = { ...where };
     if (cursorDate !== null && cursorId !== null) {
-      pageWhere[Op.or] = [
-        { date: { [Op.lt]: cursorDate } },
-        {
-          date: { [Op.eq]: cursorDate },
-          id: { [Op.lt]: cursorId },
-        },
-      ];
+      // Appended, not assigned: the caller's clause may hold its own Op.or or
+      // Op.and (the visibility rule does), and page two must keep it.
+      addAnd(pageWhere, {
+        [Op.or]: [
+          { date: { [Op.lt]: cursorDate } },
+          {
+            date: { [Op.eq]: cursorDate },
+            id: { [Op.lt]: cursorId },
+          },
+        ],
+      });
     }
 
     const rows = await Transaction.findAll({

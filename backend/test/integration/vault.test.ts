@@ -318,6 +318,19 @@ test('GET /api/vault/documents supports q + tag + linkedType filters', async () 
   assert.ok(names.some((n) => n.includes('mortgage-statement')));
   assert.ok(!names.some((n) => n.includes('warranty-extension')));
 
+  // Case differs both ways: a capitalised file name, a capitalised query.
+  await primaryAgent
+    .post('/api/vault/documents')
+    .attach('file', Buffer.from('d'), { filename: 'Passport-Scan.pdf', contentType: 'application/pdf' });
+  for (const q of ['passport', 'Passport', 'PASSPORT-scan']) {
+    const res = await primaryAgent.get('/api/vault/documents').query({ q });
+    assert.deepEqual(
+      (res.body.data as Array<{ originalName: string }>).map((r) => r.originalName),
+      ['Passport-Scan.pdf'],
+      q,
+    );
+  }
+
   const tagged = await primaryAgent.get('/api/vault/documents?tag=warranty');
   assert.equal(tagged.status, 200);
   const taggedNames = (tagged.body.data as Array<{ originalName: string }>).map((r) => r.originalName);

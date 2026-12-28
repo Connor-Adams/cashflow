@@ -2,7 +2,7 @@
  * Merchant-cleanup cluster service (issue #793).
  *
  * A "cluster" is a *derived view* — a `GROUP BY merchant_clean` aggregation
- * over the household's transactions for a single currency, mirroring the
+ * over the viewer's visible transactions for a single currency, mirroring the
  * grouping query that powers rule proposals
  * (`backend/src/ai/ruleProposals.ts`). There is NO new table and NO new
  * primitive: clusters are a read-side projection of the Transaction
@@ -64,13 +64,25 @@ type SampleRow = {
   merchantRaw: string | null;
 };
 
+/** Whose transactions a cluster listing may draw on; null means superadmin (all). */
+export type ClusterViewer = { householdId: number; userId: number } | null;
+
+/**
+ * Raw-SQL twin of `visibleTransactionWhere` (auth/scope.ts), plus the currency
+ * and non-blank merchant conditions. Clusters carry merchant names, raw
+ * descriptions and totals, so another member's private rows must not feed them.
+ */
+const CLUSTER_ROWS = `(? IS NULL OR (household_id = ? AND (visibility = 'shared' OR created_by_user_id = ?)))
+          AND currency = ?
+          AND TRIM(merchant_clean) != ''`;
+
 /**
  * The four GROUP BY passes that build the cluster view. Split out so the
- * assembling function stays flat. All run on the same WHERE clause (household
- * + currency + non-blank merchant_clean) and are dialect-portable.
+ * assembling function stays flat. All run on the same WHERE clause (visible
+ * rows + currency + non-blank merchant_clean) and are dialect-portable.
  */
 async function fetchClusterRows(
-  householdId: number | null,
+  viewer: ClusterViewer,
   currency: string,
 ): Promise<{
   agg: ClusterAggRow[];
@@ -78,16 +90,15 @@ async function fetchClusterRows(
   canonicals: GroupCountRow[];
   samples: SampleRow[];
 }> {
-  const replacements = [householdId, householdId, currency];
+  const householdId = viewer?.householdId ?? null;
+  const replacements = [householdId, householdId, viewer?.userId ?? null, currency];
   const [agg, categories, canonicals, samples] = await Promise.all([
     sequelize.query<ClusterAggRow>(
       `SELECT merchant_clean AS "merchantClean",
               COUNT(*) AS "count",
               SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END) AS "totalSpend"
          FROM transactions
-        WHERE (? IS NULL OR household_id = ?)
-          AND currency = ?
-          AND TRIM(merchant_clean) != ''
+        WHERE ${CLUSTER_ROWS}
         GROUP BY merchant_clean`,
       { replacements, type: QueryTypes.SELECT },
     ),
@@ -96,9 +107,7 @@ async function fetchClusterRows(
               final_category AS "value",
               COUNT(*) AS "count"
          FROM transactions
-        WHERE (? IS NULL OR household_id = ?)
-          AND currency = ?
-          AND TRIM(merchant_clean) != ''
+        WHERE ${CLUSTER_ROWS}
         GROUP BY merchant_clean, final_category`,
       { replacements, type: QueryTypes.SELECT },
     ),
@@ -107,9 +116,7 @@ async function fetchClusterRows(
               merchant_canonical AS "value",
               COUNT(*) AS "count"
          FROM transactions
-        WHERE (? IS NULL OR household_id = ?)
-          AND currency = ?
-          AND TRIM(merchant_clean) != ''
+        WHERE ${CLUSTER_ROWS}
           AND merchant_canonical IS NOT NULL
           AND TRIM(merchant_canonical) != ''
         GROUP BY merchant_clean, merchant_canonical`,
@@ -119,9 +126,7 @@ async function fetchClusterRows(
       `SELECT DISTINCT merchant_clean AS "merchantClean",
               merchant_raw AS "merchantRaw"
          FROM transactions
-        WHERE (? IS NULL OR household_id = ?)
-          AND currency = ?
-          AND TRIM(merchant_clean) != ''`,
+        WHERE ${CLUSTER_ROWS}`,
       { replacements, type: QueryTypes.SELECT },
     ),
   ]);
@@ -171,18 +176,14 @@ function buildSamples(rows: SampleRow[]): Map<string, string[]> {
 }
 
 /**
- * List merchant clusters for the household, scoped to a single currency,
- * sorted by total spend descending. `householdId === null` means superadmin
- * (no household filter).
+ * List merchant clusters over the transactions `viewer` may see, scoped to a
+ * single currency, sorted by total spend descending.
  */
 export async function listMerchantClusters(
-  householdId: number | null,
+  viewer: ClusterViewer,
   currency: string,
 ): Promise<MerchantCluster[]> {
-  const { agg, categories, canonicals, samples } = await fetchClusterRows(
-    householdId,
-    currency,
-  );
+  const { agg, categories, canonicals, samples } = await fetchClusterRows(viewer, currency);
   if (agg.length === 0) return [];
 
   const spreadByClean = buildSpread(categories);

@@ -6,7 +6,7 @@
  * the service is written to run on both dialects; these tests lock the
  * grouping, per-currency scoping, spend math (negative-amount rows only),
  * dominant-category / dominant-canonical derivation, sort order, and
- * household isolation. The route-level auth / validation paths are covered by
+ * household and member isolation. The route-level auth / validation paths are covered by
  * the Postgres integration suite (`backend/test/integration/merchantClusters.test.ts`).
  */
 import { before, beforeEach, test } from 'node:test';
@@ -16,6 +16,9 @@ let models: typeof import('../models');
 let listMerchantClusters: typeof import('./clusters').listMerchantClusters;
 let householdId: number;
 let otherHouseholdId: number;
+let viewer: { householdId: number; userId: number };
+const VIEWER_ID = 1;
+const OTHER_MEMBER_ID = 2;
 let accountId: number;
 let userId: number;
 let seq = 0;
@@ -35,6 +38,7 @@ beforeEach(async () => {
   await models.Household.destroy({ where: {} });
   const hh = await models.Household.create({ name: 'Clusters HH' });
   householdId = hh.id;
+  viewer = { householdId, userId: VIEWER_ID };
   const other = await models.Household.create({ name: 'Other HH' });
   otherHouseholdId = other.id;
   const acct = await models.Account.create({
@@ -51,6 +55,8 @@ beforeEach(async () => {
 
 type Seed = {
   hh?: number;
+  /** Creator of a private row; omit for a shared one. */
+  privateTo?: number;
   amount: number;
   currency?: string;
   raw?: string;
@@ -64,8 +70,8 @@ async function tx(seed: Seed): Promise<void> {
   await models.Transaction.create({
     accountId,
     householdId: seed.hh ?? householdId,
-    createdByUserId: null,
-    visibility: 'shared',
+    createdByUserId: seed.privateTo ?? null,
+    visibility: seed.privateTo == null ? 'shared' : 'private',
     ownershipType: 'me',
     ownershipContactId: null,
     importBatch: 'unit-clusters',
@@ -115,7 +121,7 @@ test('groups by merchant_clean, sums only negative-amount spend, sorts by spend 
   await tx({ amount: 7, clean: 'BLUE BOTTLE COFFEE', raw: 'REFUND', category: 'Coffee' }); // credit, excluded from spend
   await tx({ amount: -5, clean: 'TINY CAFE', raw: 'TINY CAFE', category: 'Coffee' });
 
-  const clusters = await listMerchantClusters(householdId, 'CAD');
+  const clusters = await listMerchantClusters(viewer, 'CAD');
   assert.equal(clusters.length, 2);
   assert.equal(clusters[0].merchantClean, 'BLUE BOTTLE COFFEE', 'biggest spend first');
   assert.equal(clusters[0].totalSpend, '80.00', 'refund excluded from spend');
@@ -134,12 +140,12 @@ test('scopes to a single currency', async () => {
   await tx({ amount: -100, clean: 'GLOBAL SHOP', currency: 'CAD' });
   await tx({ amount: -200, clean: 'GLOBAL SHOP', currency: 'USD' });
 
-  const cad = await listMerchantClusters(householdId, 'CAD');
+  const cad = await listMerchantClusters(viewer, 'CAD');
   assert.equal(cad.length, 1);
   assert.equal(cad[0].totalSpend, '100.00');
   assert.equal(cad[0].currency, 'CAD');
 
-  const usd = await listMerchantClusters(householdId, 'USD');
+  const usd = await listMerchantClusters(viewer, 'USD');
   assert.equal(usd.length, 1);
   assert.equal(usd[0].totalSpend, '200.00');
 });
@@ -150,7 +156,7 @@ test('dominant canonical is the most-frequent non-null merchant_canonical', asyn
   await tx({ amount: -1, clean: 'STARBUCKS', canonical: 'SBUX Wrong' });
   await tx({ amount: -1, clean: 'STARBUCKS', canonical: null });
 
-  const clusters = await listMerchantClusters(householdId, 'CAD');
+  const clusters = await listMerchantClusters(viewer, 'CAD');
   assert.equal(clusters.length, 1);
   assert.equal(clusters[0].canonical, 'Starbucks');
 });
@@ -160,12 +166,26 @@ test('excludes blank merchant_clean and isolates households', async () => {
   await tx({ amount: -10, clean: 'MINE' });
   await tx({ amount: -10, clean: 'THEIRS', hh: otherHouseholdId });
 
-  const clusters = await listMerchantClusters(householdId, 'CAD');
+  const clusters = await listMerchantClusters(viewer, 'CAD');
   const cleans = clusters.map((c) => c.merchantClean);
   assert.deepEqual(cleans, ['MINE'], 'blank excluded, other household not leaked');
 });
 
-test('superadmin (null household) sees all households', async () => {
+test("another member's private rows feed neither the names, totals, categories nor samples", async () => {
+  await tx({ amount: -10, clean: 'BOTH', raw: 'SHARED RAW', category: 'Dining' });
+  await tx({ amount: -5, clean: 'BOTH', raw: 'MY RAW', category: 'Dining', privateTo: VIEWER_ID });
+  await tx({ amount: -900, clean: 'BOTH', raw: 'THEIR RAW', category: 'Gifts', privateTo: OTHER_MEMBER_ID });
+  await tx({ amount: -900, clean: 'THEIRS ONLY', privateTo: OTHER_MEMBER_ID });
+
+  const clusters = await listMerchantClusters(viewer, 'CAD');
+  assert.deepEqual(clusters.map((c) => c.merchantClean), ['BOTH']);
+  assert.equal(clusters[0].totalSpend, '15.00');
+  assert.equal(clusters[0].count, 2);
+  assert.deepEqual(clusters[0].categorySpread.map((c) => c.category), ['Dining']);
+  assert.deepEqual([...clusters[0].sampleDescriptions].sort(), ['MY RAW', 'SHARED RAW']);
+});
+
+test('superadmin (null viewer) sees all households', async () => {
   await tx({ amount: -10, clean: 'MINE' });
   await tx({ amount: -10, clean: 'THEIRS', hh: otherHouseholdId });
 
@@ -180,7 +200,7 @@ test('returns at most three sample descriptions', async () => {
   await tx({ amount: -1, clean: 'MANY', raw: 'RAW C' });
   await tx({ amount: -1, clean: 'MANY', raw: 'RAW D' });
 
-  const clusters = await listMerchantClusters(householdId, 'CAD');
+  const clusters = await listMerchantClusters(viewer, 'CAD');
   assert.equal(clusters.length, 1);
   assert.ok(clusters[0].sampleDescriptions.length <= 3);
   assert.ok(clusters[0].sampleDescriptions.length >= 1);
