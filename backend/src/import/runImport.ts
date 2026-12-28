@@ -11,13 +11,8 @@ import {
 } from '../models';
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { upsertAccountCardIdentifier } from '../models/AccountCardIdentifier';
-import {
-  hashContent,
-  rowFingerprint,
-  stableFingerprint,
-  stableIdentityFingerprint,
-} from './fingerprint';
-import { findExistingForDedup, nearDuplicateWarnings } from './dedupExisting';
+import { hashContent, rowFingerprint, stableFingerprint } from './fingerprint';
+import { planCashRows } from './planCashRows';
 import { loadAllRules } from './applyRules';
 import { resolveProfileIdForImport } from './inferProfile';
 import { parseCsvRecords } from './csvParse';
@@ -403,69 +398,30 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   // decide how ambiguous ones ('03/04') parse instead of per-row fallback.
   const dateOrdering = inferCsvDateOrdering(records, headers, profileId);
 
-  /**
-   * Existing transaction ids the narrative-rename dedup tier may no longer
-   * claim: rows an earlier incoming row already matched, plus rows this commit
-   * inserted. That tier keys on (account, date, amount, currency) with the
-   * merchant text excluded, and the key is not unique, so without this set two
-   * incoming rows sharing it would both absorb the SAME existing row (or the
-   * second would absorb the first, freshly inserted, row) and a real cash event
-   * would be silently dropped. Same role as `excludeIds` in the investment
-   * fuzzy matcher.
-   */
-  const consumedExistingIds = new Set<number>();
-  /** Date-shifted near-misses dedup declined, one entry per incoming row. */
-  const nearDuplicates: number[][] = [];
+  const mappedRows = records.flatMap((row, i) => {
+    const mapped = mapCsvRow(row, headers, profileId, defaultCurrency, dateOrdering);
+    if ('error' in mapped) {
+      rowErrors += 1;
+      appendParseError(parseErrors, i + 1, mapped.error);
+      return [];
+    }
+    const v = mapped.value;
+    return [{ ...v, sourceRowFingerprint: rowFingerprint({ accountId: account.id, ...v }) }];
+  });
+  /** What the cash-row plan wants the user to know; see planCashRows. */
+  const planWarnings: string[] = [];
+  let nearDuplicateNotes: string[] = [];
 
   await sequelize.transaction(async (t) => {
-    for (let i = 0; i < records.length; i++) {
-      const row = records[i];
-      const mapped = mapCsvRow(row, headers, profileId, defaultCurrency, dateOrdering);
-      if ('error' in mapped) {
-        rowErrors += 1;
-        appendParseError(parseErrors, i + 1, mapped.error);
-        continue;
-      }
-      const v = mapped.value;
-      const fp = rowFingerprint({
-        accountId: account.id,
-        date: v.date,
-        amount: v.amount,
-        currency: v.currency,
-        merchantRaw: v.merchantRaw,
-        sourceReference: v.sourceReference,
-      });
-      const identityFp = stableIdentityFingerprint({
-        accountId: account.id,
-        date: v.date,
-        amount: v.amount,
-        currency: v.currency,
-        merchantRaw: v.merchantRaw,
-      });
-
-      const dedup = await findExistingForDedup({
-        accountId: account.id,
-        sourceIdentityFingerprint: identityFp,
-        sourceReference: normalizeSourceRef(v.sourceReference),
-        t,
-        // CSV-imported rows default to status 'posted' (see Transaction model).
-        // Threading the posted-row context lets the cross-parser merchant-drift
-        // fallback in findExistingForDedup catch a statement re-imported in a
-        // different format (CSV then PDF) where the same charge's merchantRaw is
-        // reconstructed slightly differently and flips the identity fingerprint.
-        incomingStatus: 'posted',
-        incomingDate: v.date,
-        incomingAmount: v.amount,
-        incomingCurrency: v.currency,
-        incomingMerchantRaw: v.merchantRaw,
-        consumedExistingIds,
-      });
-      if (dedup.kind !== 'no-match') {
-        consumedExistingIds.add(dedup.existingId);
+    const plan = await planCashRows({ accountId: account.id, rows: mappedRows, t });
+    planWarnings.push(...plan.warnings);
+    nearDuplicateNotes = plan.nearDuplicateWarnings;
+    for (const [i, v] of mappedRows.entries()) {
+      const rowPlan = plan.rows[i];
+      if (rowPlan.action === 'skip') {
         skippedDup += 1;
         continue;
       }
-      if (dedup.nearMissCandidateIds) nearDuplicates.push(dedup.nearMissCandidateIds);
 
       // All three reads thread `t`: on Postgres an un-threaded raw query runs
       // on a separate pooled connection and cannot see rows inserted earlier
@@ -523,8 +479,8 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
         amount: v.amount,
         currency: v.currency,
         sourceReference: v.sourceReference,
-        sourceRowFingerprint: fp,
-        sourceIdentityFingerprint: identityFp,
+        sourceRowFingerprint: rowPlan.sourceRowFingerprint,
+        sourceIdentityFingerprint: rowPlan.sourceIdentityFingerprint,
       };
       const built = await buildImportedTransaction(
         cashRow,
@@ -557,7 +513,6 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
           ),
         );
         inserted += 1;
-        consumedExistingIds.add(built.txn.id);
         const cold = coldRowFor(built, enriched, cashRow, memory);
         if (cold) coldRows.push(cold);
       } catch (e) {
@@ -652,8 +607,8 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   // as the statement path, from the same shared builder.
   const fallbackWarnings = coldRowFallbackWarnings(embeddingMatch.summary, aiEnhanced);
   if (fallbackWarnings.length > 0) out.enrichmentWarnings = fallbackWarnings;
-  const nearDuplicateNotes = nearDuplicateWarnings(nearDuplicates);
   if (nearDuplicateNotes.length > 0) out.nearDuplicateWarnings = nearDuplicateNotes;
+  if (planWarnings.length > 0) out.warnings = planWarnings;
   if (aiEnhanced.attempted) {
     out.aiBatch = {
       coldRows: aiEnhanced.coldRowCount,

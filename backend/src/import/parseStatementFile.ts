@@ -391,11 +391,18 @@ export function txnDupKey(r: TxnDupKeyFields): string {
   return `${r.date}|${Number(r.amount)}|${r.currency}|${r.merchantRaw}`;
 }
 
-function isTxnDuplicate(newRef: string | null, existingRefs: Array<string | null>): boolean {
-  if (existingRefs.length === 0) return false;
-  if (existingRefs.includes(newRef)) return true;
-  if (newRef == null) return existingRefs.some((er) => er != null);
-  return existingRefs.some((er) => er == null);
+/**
+ * Take the stored row this preview row would match, or null when there is none
+ * left: the commit lets one stored row absorb one incoming row, so the preview
+ * must not flag two repeats against a single stored one. An equal reference
+ * wins over a missing one, as in `findExistingForDedup`.
+ */
+function claimStoredRef(newRef: string | null, storedRefs: Array<string | null>): boolean {
+  let at = storedRefs.indexOf(newRef);
+  if (at === -1) at = storedRefs.findIndex((ref) => newRef == null || ref == null);
+  if (at === -1) return false;
+  storedRefs.splice(at, 1);
+  return true;
 }
 
 async function markDuplicates(preview: Omit<StatementPreview, 'previewToken'>): Promise<void> {
@@ -422,8 +429,8 @@ async function markDuplicates(preview: Omit<StatementPreview, 'previewToken'>): 
     txnIndex.set(k, list);
   }
   preview.transactions.forEach((r) => {
-    const existingRefs = txnIndex.get(txnDupKey(r)) ?? [];
-    r.duplicate = isTxnDuplicate(normalizeSourceRef(r.sourceReference), existingRefs);
+    const storedRefs = txnIndex.get(txnDupKey(r)) ?? [];
+    r.duplicate = claimStoredRef(normalizeSourceRef(r.sourceReference), storedRefs);
   });
 
   const [acts, holds] = await Promise.all([

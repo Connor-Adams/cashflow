@@ -232,9 +232,7 @@ export function nearDuplicateWarnings(candidateIdsPerRow: number[][]): string[] 
  * Either change would otherwise produce a "new" fingerprint and cause a
  * re-imported CSV to insert duplicates.
  *
- * NULL-as-wildcard semantics on `source_reference` are preserved so we
- * don't collapse legitimate same-merchant/same-day/same-amount repeats
- * (e.g., two $25 Starbucks runs on 2025-12-08):
+ * `source_reference` is a wildcard when NULL on either side:
  *   - same identity, same source_reference (incl. both NULL) -> duplicate
  *   - same identity, incoming NULL + existing populated      -> duplicate
  *   - same identity, incoming populated + existing NULL      -> duplicate-backfilled
@@ -242,6 +240,14 @@ export function nearDuplicateWarnings(candidateIdsPerRow: number[][]): string[] 
  *        save so the audit-only sourceRowFingerprint stays untouched)
  *   - same identity, both populated and different            -> no-match
  *       (legitimate distinct charges -- preserved as in the prior dedup)
+ *
+ * A match says "this stored row is that charge", so it can only be said once
+ * per import: `consumedExistingIds` applies to every tier. Without it a second
+ * identical charge in the same file (two $3.35 transit taps) matched the row
+ * the first one had just matched or inserted, and was dropped.
+ *
+ * Importers call this through `planCashRows` (planCashRows.ts), which runs the
+ * exact tiers over the whole file before the fuzzy ones.
  */
 export async function findExistingForDedup(args: {
   accountId: number;
@@ -254,15 +260,39 @@ export async function findExistingForDedup(args: {
   incomingCurrency?: string;
   incomingMerchantRaw?: string;
   /**
-   * Existing transaction ids already claimed by an earlier row of this same
-   * import. Only the narrative-rename tier honours it: that tier matches on
-   * (account, date, amount, currency) alone, so without a consumed set two
-   * incoming rows sharing that key would both absorb into the SAME existing
-   * row and the second — a genuinely distinct charge — would be silently
-   * dropped. Same reason `fuzzyDedupInvestmentActivity` takes `excludeIds`.
+   * The incoming row's `rowFingerprint`. A stored row carrying the same value
+   * was created from this very source line, whatever has happened to its date
+   * or identity hash since (a pending hold adopts its settled date).
+   */
+  sourceRowFingerprint?: string;
+  /**
+   * Existing transaction ids already claimed by another row of this same
+   * import. No tier may return one of these: one stored row absorbs one
+   * incoming row. Same reason `fuzzyDedupInvestmentActivity` takes `excludeIds`.
    */
   consumedExistingIds?: ReadonlySet<number>;
+  /**
+   * Run only the tiers that identify the row outright ('exact': bank reference,
+   * identity hash, row hash) or only the ones that infer it ('fuzzy': pending
+   * window, parser drift, narrative rename). Both when omitted.
+   */
+  tiers?: 'exact' | 'fuzzy';
 }): Promise<DedupOutcome> {
+  if (args.tiers !== 'fuzzy') {
+    const exact = await findExactMatch(args);
+    if (exact.kind !== 'no-match') return exact;
+  }
+  return args.tiers === 'exact' ? { kind: 'no-match' } : findFuzzyMatch(args);
+}
+
+type DedupArgs = Parameters<typeof findExistingForDedup>[0];
+
+/** Drop the stored rows another incoming row of this import already claimed. */
+function unclaimed(args: DedupArgs, rows: Transaction[]): Transaction[] {
+  return rows.filter((row) => !(args.consumedExistingIds?.has(row.id) ?? false));
+}
+
+async function findExactMatch(args: DedupArgs): Promise<DedupOutcome> {
   const incomingRef = normalizeRef(args.sourceReference);
 
   // Tier 0 — bank-issued reference. A provider's own transaction id identifies
@@ -277,10 +307,14 @@ export async function findExistingForDedup(args: {
   // CAD statements). The amount must agree too, so a provider that recycles an
   // id across genuinely distinct charges cannot collapse them.
   if (incomingRef != null) {
-    const refMatches = await Transaction.findAll({
-      where: { accountId: args.accountId, sourceReference: incomingRef },
-      transaction: args.t,
-    });
+    const refMatches = unclaimed(
+      args,
+      await Transaction.findAll({
+        where: { accountId: args.accountId, sourceReference: incomingRef },
+        order: [['id', 'ASC']],
+        transaction: args.t,
+      }),
+    );
     const byRef = refMatches.find(
       (row) => args.incomingAmount == null || Number(row.amount) === args.incomingAmount,
     );
@@ -295,13 +329,17 @@ export async function findExistingForDedup(args: {
     }
   }
 
-  const candidates = await Transaction.findAll({
-    where: {
-      accountId: args.accountId,
-      sourceIdentityFingerprint: args.sourceIdentityFingerprint,
-    },
-    transaction: args.t,
-  });
+  const candidates = unclaimed(
+    args,
+    await Transaction.findAll({
+      where: {
+        accountId: args.accountId,
+        sourceIdentityFingerprint: args.sourceIdentityFingerprint,
+      },
+      order: [['id', 'ASC']],
+      transaction: args.t,
+    }),
+  );
   const incomingIdentity = {
     sourceIdentityFingerprint: args.sourceIdentityFingerprint,
     date: args.incomingDate,
@@ -335,21 +373,48 @@ export async function findExistingForDedup(args: {
     return { kind: 'duplicate-backfilled', existingId: toBackfill.id };
   }
 
+  if (args.sourceRowFingerprint != null) {
+    // This used to be left to the unique index: the insert failed and the
+    // failure was counted as a duplicate. Asking first keeps that outcome
+    // without swallowing a second, genuine copy of the same line.
+    const [sameLine] = unclaimed(
+      args,
+      await Transaction.findAll({
+        where: { accountId: args.accountId, sourceRowFingerprint: args.sourceRowFingerprint },
+        transaction: args.t,
+      }),
+    );
+    if (sameLine) return { kind: 'duplicate', existingId: sameLine.id };
+  }
+  return { kind: 'no-match' };
+}
+
+async function findFuzzyMatch(args: DedupArgs): Promise<DedupOutcome> {
+  const incomingRef = normalizeRef(args.sourceReference);
+  const incomingIdentity = {
+    sourceIdentityFingerprint: args.sourceIdentityFingerprint,
+    date: args.incomingDate,
+  };
+
   if (
     args.incomingStatus === 'posted' &&
     args.incomingDate &&
     typeof args.incomingAmount === 'number'
   ) {
-    const windowCandidates = await Transaction.findAll({
-      where: {
-        accountId: args.accountId,
-        status: 'pending',
-        date: {
-          [Op.between]: [addDays(args.incomingDate, -3), addDays(args.incomingDate, 3)],
+    const windowCandidates = unclaimed(
+      args,
+      await Transaction.findAll({
+        where: {
+          accountId: args.accountId,
+          status: 'pending',
+          date: {
+            [Op.between]: [addDays(args.incomingDate, -3), addDays(args.incomingDate, 3)],
+          },
         },
-      },
-      transaction: args.t,
-    });
+        order: [['date', 'ASC'], ['id', 'ASC']],
+        transaction: args.t,
+      }),
+    );
     const incomingText = normalizePendingMatchText(args.incomingMerchantRaw);
     const incomingCcy =
       args.incomingCurrency != null ? String(args.incomingCurrency).toUpperCase() : null;
@@ -395,10 +460,14 @@ export async function findExistingForDedup(args: {
       if (args.incomingCurrency != null) {
         driftWhere.currency = String(args.incomingCurrency).toUpperCase();
       }
-      const driftCandidates = await Transaction.findAll({
-        where: driftWhere,
-        transaction: args.t,
-      });
+      const driftCandidates = unclaimed(
+        args,
+        await Transaction.findAll({
+          where: driftWhere,
+          order: [['id', 'ASC']],
+          transaction: args.t,
+        }),
+      );
       const driftMatch = driftCandidates.find(
         (row) =>
           Number(row.amount) === args.incomingAmount &&
@@ -417,7 +486,6 @@ export async function findExistingForDedup(args: {
       }
     }
   }
-
 
   // Tier 5 — cross-source NARRATIVE RENAME. Every tier above is anchored on the
   // merchant text (the drift tier included: `aggressiveMerchantKey` only
@@ -466,12 +534,12 @@ export async function findExistingForDedup(args: {
       renameWhere.currency = String(args.incomingCurrency).toUpperCase();
     }
     const incomingIsGeneric = isGenericStatementNarrative(args.incomingMerchantRaw);
-    const inWindow = (
-      await Transaction.findAll({ where: renameWhere, transaction: args.t })
+    const inWindow = unclaimed(
+      args,
+      await Transaction.findAll({ where: renameWhere, transaction: args.t }),
     ).filter(
       (row) =>
         Number(row.amount) === args.incomingAmount &&
-        !(args.consumedExistingIds?.has(row.id) ?? false) &&
         (incomingIsGeneric ||
           isGenericStatementNarrative(row.merchantRaw) ||
           isGenericStatementNarrative(row.merchantClean)) &&

@@ -212,3 +212,17 @@ test('the date-range advisory is left out of a real institution failure', async 
   assert.deepEqual(result.institutionErrors, ['CIBC: Auth required']);
   assert.doesNotMatch(integration.statusReason ?? '', /date range/i);
 });
+
+test('one feed id listed twice is one charge; two ids with identical details are two', async () => {
+  const { integration, amex, cibc } = await seedTwoLinkedAccounts();
+  const listedTwice = remote('ACT-AMEX', 'TRN-1');
+  listedTwice.transactions.push({ ...listedTwice.transactions[0] });
+  const twoTaps = remote('ACT-CIBC', 'TRN-2');
+  twoTaps.transactions.push({ ...twoTaps.transactions[0], id: 'TRN-3' });
+  payload = { errors: [], accounts: [listedTwice, twoTaps] };
+
+  await syncIntegration(integration, NOW);
+
+  assert.equal(await Transaction.count({ where: { accountId: amex.id } }), 1);
+  assert.equal(await Transaction.count({ where: { accountId: cibc.id } }), 2);
+});

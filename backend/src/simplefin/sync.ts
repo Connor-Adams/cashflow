@@ -175,6 +175,15 @@ export function mapSimplefinTransaction(
 }
 
 /**
+ * One entry per feed id. SimpleFIN ids are unique within an account, so the
+ * same id twice is one charge listed twice, whereas two ids with identical
+ * details are two charges and both must land.
+ */
+function uniqueById(transactions: SimplefinTransaction[]): SimplefinTransaction[] {
+  return [...new Map(transactions.map((tx) => [tx.id, tx])).values()];
+}
+
+/**
  * Compute the `start-date` epoch (unix seconds) for an integration:
  * `SYNC_LOOKBACK_DAYS` before `lastSyncedAt`, never further back than the
  * first-sync backfill window.
@@ -457,7 +466,7 @@ export async function syncIntegration(
     }
     const currency = (remote.currency || account.defaultCurrency || 'CAD').toUpperCase();
     const { kept: normalized, covered } = dropCoveredTransactions(
-      remote.transactions.map((tx) => mapSimplefinTransaction(tx, accountId, currency)),
+      uniqueById(remote.transactions).map((tx) => mapSimplefinTransaction(tx, accountId, currency)),
       await importedThrough(accountId),
     );
     // Unique per-run content hash so commitStatementImport's prior-import

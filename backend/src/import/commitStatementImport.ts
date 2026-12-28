@@ -11,10 +11,9 @@ import {
 } from '../models';
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { loadAllRules } from './applyRules';
-import { findExistingForDedup, nearDuplicateWarnings } from './dedupExisting';
+import { planCashRows } from './planCashRows';
 import { normalizeSourceRef } from './normalizeSourceRef';
 import { findExistingInvestmentByFuzzyMatch } from './fuzzyDedupInvestmentActivity';
-import { stableIdentityFingerprint } from './fingerprint';
 import { findMerchantMemory } from '../ai/merchantMemory';
 import { enrichTransaction } from './enrich';
 import {
@@ -521,19 +520,8 @@ export async function commitStatementImport(
   let insertedInvestmentActivities = 0;
   let insertedHoldings = 0;
   let skippedDuplicates = 0;
-  /**
-   * Existing transaction ids the narrative-rename dedup tier may no longer
-   * claim: rows an earlier incoming row already matched, plus rows this commit
-   * inserted. That tier keys on (account, date, amount, currency) with the
-   * merchant text excluded, and the key is not unique, so without this set two
-   * incoming rows sharing it would both absorb the SAME existing row (or the
-   * second would absorb the first, freshly inserted, row) and a real cash event
-   * would be silently dropped. Same role as `excludeIds` in the investment
-   * fuzzy matcher.
-   */
-  const consumedExistingIds = new Set<number>();
-  /** Date-shifted near-misses dedup declined, one entry per incoming row. */
-  const nearDuplicates: number[][] = [];
+  /** What the cash-row plan wants the user to know; see planCashRows. */
+  const planWarnings: string[] = [];
   let ratePeriodsWritten = 0;
   /**
    * Rows the deterministic stages could not resolve (review_flag still true),
@@ -551,32 +539,14 @@ export async function commitStatementImport(
   );
 
   await sequelize.transaction(async (t) => {
-    for (const row of preview.transactions) {
-      const identityFp = stableIdentityFingerprint({
-        accountId: account.id,
-        date: row.date,
-        amount: row.amount,
-        currency: row.currency,
-        merchantRaw: row.merchantRaw,
-      });
-      const dedup = await findExistingForDedup({
-        accountId: account.id,
-        sourceIdentityFingerprint: identityFp,
-        sourceReference: normalizeSourceRef(row.sourceReference),
-        t,
-        incomingStatus: 'posted',
-        incomingDate: row.date,
-        incomingAmount: row.amount,
-        incomingCurrency: row.currency,
-        incomingMerchantRaw: row.merchantRaw,
-        consumedExistingIds,
-      });
-      if (dedup.kind !== 'no-match') {
-        consumedExistingIds.add(dedup.existingId);
+    const plan = await planCashRows({ accountId: account.id, rows: preview.transactions, t });
+    planWarnings.push(...plan.warnings, ...plan.nearDuplicateWarnings);
+    for (const [i, row] of preview.transactions.entries()) {
+      const rowPlan = plan.rows[i];
+      if (rowPlan.action === 'skip') {
         skippedDuplicates += 1;
         continue;
       }
-      if (dedup.nearMissCandidateIds) nearDuplicates.push(dedup.nearMissCandidateIds);
       // All three reads thread `t` — see the matching comment in runImport.ts:
       // un-threaded raw queries cannot see rows inserted earlier in this same
       // import on Postgres (READ COMMITTED, separate pooled connection).
@@ -637,8 +607,8 @@ export async function commitStatementImport(
         amount: row.amount,
         currency: row.currency,
         sourceReference: row.sourceReference,
-        sourceRowFingerprint: row.sourceRowFingerprint,
-        sourceIdentityFingerprint: identityFp,
+        sourceRowFingerprint: rowPlan.sourceRowFingerprint,
+        sourceIdentityFingerprint: rowPlan.sourceIdentityFingerprint,
         overrideTxnType: row.overrideTxnType ?? null,
         txnTypeHint: row.txnTypeHint ?? null,
       };
@@ -670,7 +640,6 @@ export async function commitStatementImport(
           persistImportedTransaction(built.txn, enriched, account.householdId ?? null, sp),
         );
         insertedTransactions += 1;
-        consumedExistingIds.add(built.txn.id);
         const cold = coldRowFor(built, enriched, cashRow, memory);
         if (cold) coldRows.push(cold);
       } catch (e) {
@@ -688,6 +657,8 @@ export async function commitStatementImport(
     // are distinct events, and letting both consume the same candidate
     // silently drops the second one.
     const consumedActivityIds = new Set<number>();
+    const insertedActivityFingerprints = new Set<string>();
+    let identicalActivities = 0;
     for (const row of preview.investmentActivities) {
       // When the preview was produced by a multi-source importer
       // (activities-export), run the fuzzy-window matcher BEFORE attempting
@@ -738,10 +709,23 @@ export async function commitStatementImport(
       const created = await createInvestmentActivity(row, conv, account, preview, t);
       if (created === 'duplicate') {
         skippedDuplicates += 1;
+        if (insertedActivityFingerprints.has(row.sourceRowFingerprint)) identicalActivities += 1;
       } else {
         insertedInvestmentActivities += 1;
         consumedActivityIds.add(created.id);
+        insertedActivityFingerprints.add(row.sourceRowFingerprint);
       }
+    }
+    // Cash rows get a repeat fingerprint instead (planCashRows). Investment rows
+    // still collapse on the unique index: nobody has checked whether a brokerage
+    // parser can read one event out of two sections of a statement, and storing
+    // both would then double a position. So say what was collapsed.
+    if (identicalActivities > 0) {
+      preview.warnings.push(
+        `${identicalActivities} investment row(s) in this file are identical to another row in ` +
+          'it and were stored once. If they are separate trades or payments, add the missing ' +
+          'one by hand.',
+      );
     }
     for (const row of preview.holdings) {
       const status = await createHolding(row, account, preview, t);
@@ -851,7 +835,7 @@ export async function commitStatementImport(
     rowErrors: preview.rowErrors,
     parseErrors: preview.parseErrors,
     acceptedUnreconciled,
-    warnings: [...preview.warnings, ...nearDuplicateWarnings(nearDuplicates)],
+    warnings: [...preview.warnings, ...planWarnings],
     usedParser: preview.usedParser,
     usedProfileId: preview.usedProfileId,
     profileInferred: preview.profileInferred,
