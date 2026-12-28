@@ -103,6 +103,14 @@ test('an export that is still being prepared blocks a second one', async () => {
   assert.equal(res.body.exportId, running);
 });
 
+test('two requests at once start one export', async () => {
+  const answers = await Promise.all([send('post', '/export'), send('post', '/export')]);
+  assert.deepEqual(answers.map((r) => r.status).sort(), [201, 409], JSON.stringify(answers.map((r) => r.body)));
+  assert.equal(await DataExport.count(), 1);
+  const started = answers.find((r) => r.status === 201)!;
+  assert.equal(await finalStatus(started.body.exportId), 'ready');
+});
+
 test('a member of two households exports the one the app signs them in to', async () => {
   const other = await Household.create({ name: 'Second household' } as never);
   await HouseholdMember.create({
