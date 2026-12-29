@@ -108,3 +108,42 @@ test('null classification field on lower-precedence signal does not erase higher
   assert.equal(merged.fields.autoCategory, 'Groceries');
   assert.equal(merged.fields.autoSource, 'rule');
 });
+
+test('a split type brings its own percentages: memory "shared" is not given the AI\'s 100/0', () => {
+  // "shared" with no percentages means 50/50. Filling the gap from the AI's
+  // "me, 100/0" kept the row shared while charging the partner nothing.
+  const merged = mergeSignals([
+    s('memory', 'high', { autoCategory: 'Groceries', autoSplitType: 'shared', autoPctMe: null, autoPctPartner: null }),
+    s('ai', 'high', { autoCategory: 'Groceries', autoSplitType: 'me', autoPctMe: '1', autoPctPartner: '0' }),
+  ]);
+  assert.equal(merged.fields.autoSplitType, 'shared');
+  assert.equal(merged.fields.autoPctMe, null);
+  assert.equal(merged.fields.autoPctPartner, null);
+  assert.equal(merged.fields.autoSource, 'memory');
+});
+
+test('a split type keeps the percentages stated beside it, one-sided or not', () => {
+  const both = mergeSignals([
+    s('rule', 'high', { autoSplitType: 'shared', autoPctMe: '0.7', autoPctPartner: '0.3' }),
+    s('ai', 'high', { autoSplitType: 'me', autoPctMe: '1', autoPctPartner: '0' }),
+  ]);
+  assert.equal(both.fields.autoPctMe, '0.7');
+  assert.equal(both.fields.autoPctPartner, '0.3');
+
+  const oneSided = mergeSignals([
+    s('rule', 'high', { autoSplitType: 'shared', autoPctMe: '0.7', autoPctPartner: null }),
+    s('ai', 'high', { autoSplitType: 'me', autoPctMe: '1', autoPctPartner: '0' }),
+  ]);
+  assert.equal(oneSided.fields.autoPctMe, '0.7');
+  assert.equal(oneSided.fields.autoPctPartner, null);
+});
+
+test('percentages with no split type are not a claim', () => {
+  const merged = mergeSignals([
+    s('ai', 'high', { autoCategory: 'Groceries', autoSplitType: null, autoPctMe: '1', autoPctPartner: '0' }),
+    s('memory', 'medium', { autoSplitType: 'shared', autoPctMe: '0.6', autoPctPartner: '0.4' }),
+  ]);
+  assert.equal(merged.fields.autoSplitType, 'shared');
+  assert.equal(merged.fields.autoPctMe, '0.6');
+  assert.equal(merged.fields.autoPctPartner, '0.4');
+});

@@ -251,6 +251,7 @@ export function PartnerFairnessPage() {
                     <PartnerFairnessSection
                       key={byCurrency.currency}
                       data={byCurrency}
+                      otherName={otherNameOf(contact)}
                       monthly={monthly.filter((p) => p.currency === byCurrency.currency)}
                       recommendation={recs.find(
                         (r) => r.currency === byCurrency.currency,
@@ -268,18 +269,37 @@ export function PartnerFairnessPage() {
   )
 }
 
-function directionLabel(d: 'partner_owes_me' | 'i_owe_partner' | 'even'): string {
-  if (d === 'partner_owes_me') return 'Partner owes you'
-  if (d === 'i_owe_partner') return 'You owe partner'
+/** Name of a contact who is not the partner, so nobody else gets called "partner". */
+function otherNameOf(contact: PartnerFairnessContact): string | null {
+  return contact.isPartner || contact.contactId == null ? null : contact.contactName
+}
+
+function directionLabel(
+  d: 'partner_owes_me' | 'i_owe_partner' | 'even',
+  otherName: string | null,
+): string {
+  if (d === 'partner_owes_me') return `${otherName ?? 'Partner'} owes you`
+  if (d === 'i_owe_partner') return `You owe ${otherName ?? 'partner'}`
   return 'Even'
 }
 
 function recommendationLabel(
   d: 'partner_pays_you' | 'you_pay_partner' | 'none',
+  otherName: string | null,
 ): string {
-  if (d === 'partner_pays_you') return 'Partner pays you'
-  if (d === 'you_pay_partner') return 'You pay partner'
+  if (d === 'partner_pays_you') return `${otherName ?? 'Partner'} pays you`
+  if (d === 'you_pay_partner') return `You pay ${otherName ?? 'partner'}`
   return 'You are square'
+}
+
+function shareColumnLabel(otherName: string | null): string {
+  return otherName ? `${otherName}'s share` : 'Partner share'
+}
+
+function transfersHint(otherName: string | null): string {
+  return otherName
+    ? `Loans to and repayments from ${otherName} in the selected range.`
+    : 'Direct money transfers between you and your partner in the selected range.'
 }
 
 function PaybackList({ paybacks }: { paybacks: PaybackEntry[] }) {
@@ -309,14 +329,17 @@ function PaybackList({ paybacks }: { paybacks: PaybackEntry[] }) {
 
 function PartnerFairnessSection({
   data,
+  otherName,
   monthly,
   recommendation,
 }: {
   data: PartnerFairnessByCurrency
+  otherName: string | null
   monthly: PartnerFairnessMonthlyPoint[]
   recommendation: PartnerSettlementRecommendation | undefined
 }) {
   const cur = data.currency
+  const shareLabel = shareColumnLabel(otherName)
   return (
     <section className="grid gap-4">
       <header className="flex flex-wrap items-baseline justify-between gap-2">
@@ -342,7 +365,7 @@ function PartnerFairnessSection({
         <StatCard
           label="Running balance"
           value={formatMoney(Math.abs(data.balance), cur)}
-          hint={directionLabel(data.direction)}
+          hint={directionLabel(data.direction, otherName)}
           tone={
             data.direction === 'partner_owes_me'
               ? 'inflow'
@@ -360,7 +383,7 @@ function PartnerFairnessSection({
           }
           hint={
             recommendation
-              ? recommendationLabel(recommendation.direction)
+              ? recommendationLabel(recommendation.direction, otherName)
               : 'No outstanding balance'
           }
           tone={
@@ -398,7 +421,7 @@ function PartnerFairnessSection({
           <StatCard
             label="Direct transfers"
             value={`${formatMoney(data.partnerTransfers.in, cur)} in · ${formatMoney(data.partnerTransfers.out, cur)} out`}
-            hint="Direct money transfers between you and your partner in the selected range."
+            hint={transfersHint(otherName)}
             tone="neutral"
           />
         </div>
@@ -419,7 +442,7 @@ function PartnerFairnessSection({
                   <TableHead>Category</TableHead>
                   <TableHead className="text-right">Shared spend</TableHead>
                   <TableHead className="text-right">Your share</TableHead>
-                  <TableHead className="text-right">Partner share</TableHead>
+                  <TableHead className="text-right">{shareLabel}</TableHead>
                   <TableHead className="text-right">Txns</TableHead>
                 </TableRow>
               </TableHeader>
@@ -459,7 +482,7 @@ function PartnerFairnessSection({
                 <TableRow>
                   <TableHead>Month</TableHead>
                   <TableHead className="text-right">Shared spend</TableHead>
-                  <TableHead className="text-right">Partner share</TableHead>
+                  <TableHead className="text-right">{shareLabel}</TableHead>
                   <TableHead className="text-right">Settlement Δ</TableHead>
                   <TableHead className="text-right">Net Δ</TableHead>
                   <TableHead className="text-right">Cumulative balance</TableHead>
@@ -508,7 +531,7 @@ function PartnerFairnessSection({
                   <TableHead>Merchant</TableHead>
                   <TableHead>Category</TableHead>
                   <TableHead className="text-right">Amount</TableHead>
-                  <TableHead className="text-right">Partner share</TableHead>
+                  <TableHead className="text-right">{shareLabel}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>

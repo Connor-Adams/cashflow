@@ -13,6 +13,7 @@ import {
   contactForSharedRow,
   topLargestShared,
   computeTransfersByContact,
+  selectBalanceRows,
   buildPaybacks,
   type SettlementTotals,
   type SharedTxnRow,
@@ -882,4 +883,107 @@ test('buildSettlementRecommendationByContact derives per-contact recs', () => {
   assert.equal(recs[0].contactId, 7);
   assert.equal(recs[0].recommendations[0].direction, 'partner_pays_you');
   assert.equal(recs[0].recommendations[0].amount, 10386.58);
+});
+
+// ---------------- selectBalanceRows: which transfers are debt ----------------
+
+const people = new Map([
+  [7, { name: 'Robin', isPartner: true, loanDefault: false }],
+  [3, { name: 'Sam', isPartner: false, loanDefault: false }],
+  [4, { name: 'Lee', isPartner: false, loanDefault: true }],
+  [8, { name: 'A Client Inc.', isPartner: false, loanDefault: false }],
+]);
+
+/** A transfer to or from a contact: no split, so partnerShare is 0. */
+function transfer(p: Partial<SharedTxnRow>): SharedTxnRow {
+  return row({ myShare: 0, partnerShare: 0, ...p });
+}
+
+function countedIds(rows: SharedTxnRow[]): number[] {
+  return selectBalanceRows(rows, people).map((r) => r.txnId);
+}
+
+test("selectBalanceRows: a partner's untagged transfers count, another contact's do not", () => {
+  assert.deepEqual(
+    countedIds([
+      transfer({ txnId: 1, counterpartyContactId: 7, amount: 300 }),
+      transfer({ txnId: 2, counterpartyContactId: 3, amount: 300 }),
+      // Income from a client is not a debt to the client.
+      transfer({ txnId: 3, counterpartyContactId: 8, amount: 9000 }),
+      transfer({ txnId: 4, counterpartyContactId: null, amount: 300 }),
+    ]),
+    [1],
+  );
+});
+
+test("selectBalanceRows: another contact's transfers follow the role, then the loan default", () => {
+  assert.deepEqual(
+    countedIds([
+      transfer({ txnId: 1, counterpartyContactId: 3, amount: -500, counterpartyRole: 'loan' }),
+      transfer({ txnId: 2, counterpartyContactId: 3, amount: 200, counterpartyRole: 'repayment' }),
+      transfer({ txnId: 3, counterpartyContactId: 3, amount: -90, counterpartyRole: 'purchase' }),
+      transfer({ txnId: 4, counterpartyContactId: 4, amount: -80 }),
+      transfer({ txnId: 5, counterpartyContactId: 4, amount: -70, counterpartyRole: 'gift' }),
+    ]),
+    [1, 2, 4],
+  );
+});
+
+test('selectBalanceRows: a role that says a partner transfer is no repayment takes it out, rent stays in', () => {
+  assert.deepEqual(
+    countedIds([
+      transfer({ txnId: 1, counterpartyContactId: 7, amount: 300, counterpartyRole: 'gift' }),
+      transfer({ txnId: 2, counterpartyContactId: 7, amount: 1000, counterpartyRole: 'rent' }),
+    ]),
+    [2],
+  );
+});
+
+test('selectBalanceRows: both legs of a cancelled e-transfer are dropped', () => {
+  assert.deepEqual(
+    countedIds([
+      transfer({ txnId: 1, counterpartyContactId: 4, amount: -80, merchantRaw: 'E-TRANSFER SENT LEE QW3RTY' }),
+      transfer({ txnId: 2, counterpartyContactId: 4, amount: 80, merchantRaw: 'E-TRANSFER CANCEL LEE QW3RTY' }),
+      transfer({ txnId: 3, counterpartyContactId: 4, amount: -25, merchantRaw: 'E-TRANSFER SENT LEE ZX9CVB' }),
+    ]),
+    [3],
+  );
+});
+
+test('selectBalanceRows: a split row is kept whatever its counterparty', () => {
+  assert.deepEqual(countedIds([row({ txnId: 1, counterpartyContactId: 8 })]), [1]);
+});
+
+test('buildFairnessByContact lists only people with a debt, at the figure the loan ledger gives', () => {
+  const contacts = buildFairnessByContact(
+    [
+      row({ txnId: 1, amount: -100, myShare: -50, partnerShare: -50 }),
+      transfer({ txnId: 2, counterpartyContactId: 7, amount: 20 }),
+      transfer({ txnId: 3, counterpartyContactId: 8, amount: 9000 }),
+      transfer({ txnId: 4, counterpartyContactId: 3, amount: -500, counterpartyRole: 'loan' }),
+      transfer({ txnId: 5, counterpartyContactId: 3, amount: -7000 }),
+    ],
+    [], [], '2026-06-01', '2026-07-01', { partnerContactIds: new Set([7]) }, people,
+  );
+  assert.deepEqual(
+    contacts.map((c) => [c.contactName, c.byCurrency[0].balance]),
+    [['Robin', 30], ['Sam', 500]],
+  );
+  // The payback list shows what the balance counts, no more.
+  assert.deepEqual(contacts[1].paybacks.map((p) => p.txnId), [4]);
+});
+
+test("buildFairnessMonthlyByContact ends on the headline balance, loans included", () => {
+  const rows = [
+    row({ txnId: 1, date: '2026-01-10', amount: -100, myShare: -50, partnerShare: -50 }),
+    transfer({ txnId: 2, date: '2026-02-10', counterpartyContactId: 7, amount: 20 }),
+    transfer({ txnId: 3, date: '2026-01-10', counterpartyContactId: 3, amount: -500, counterpartyRole: 'loan' }),
+    transfer({ txnId: 4, date: '2026-02-10', counterpartyContactId: 3, amount: 120, counterpartyRole: 'repayment' }),
+    transfer({ txnId: 5, date: '2026-02-10', counterpartyContactId: 8, amount: 9000 }),
+  ];
+  const monthly = buildFairnessMonthlyByContact(rows, [], { partnerContactIds: new Set([7]) }, people);
+  assert.deepEqual(
+    monthly.map((c) => [c.contactName, c.points.at(-1)?.cumulativeBalance]),
+    [['Robin', 30], ['Sam', 380]],
+  );
 });

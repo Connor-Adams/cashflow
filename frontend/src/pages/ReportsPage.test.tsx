@@ -184,7 +184,7 @@ describe('ReportsPage', () => {
     try {
       renderPage()
       expect(await screen.findByText('Jordan')).toBeInTheDocument()
-      expect(screen.getByText(/after 3 settlements/)).toBeInTheDocument()
+      expect(screen.getByText(/after 3 payments/)).toBeInTheDocument()
       expect(screen.getByText('2 settlements not reflected below')).toBeInTheDocument()
       expect(screen.getByText(/Riley:/)).toBeInTheDocument()
     } finally {
@@ -269,7 +269,7 @@ describe('ReportsPage', () => {
       await recordSettlement('100')
 
       await waitFor(() => expect(partnerRow()).toHaveTextContent('$325.00'))
-      expect(partnerRow()).toHaveTextContent('after 2 settlements')
+      expect(partnerRow()).toHaveTextContent('after 2 payments')
     })
 
     it('goes back up when a settlement is deleted', async () => {

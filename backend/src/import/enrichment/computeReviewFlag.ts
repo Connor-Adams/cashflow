@@ -49,6 +49,21 @@ const AUTO_FIELD_KEYS: Array<keyof SignalFields> = [
 ];
 
 /**
+ * The percentages describe the split type they came with, so only the signal
+ * that supplies the type may supply them. Merged on their own, memory's
+ * "shared" (no percentages, meaning 50/50) was completed with the AI's "me" 1/0
+ * and the partner was charged nothing.
+ */
+function keepPercentagesWithSplitType(sorted: Signal[]): Signal[] {
+  const splitSource = sorted.find((sig) => sig.fields.autoSplitType != null);
+  return sorted.map((sig) =>
+    sig === splitSource
+      ? sig
+      : { ...sig, fields: { ...sig.fields, autoPctMe: undefined, autoPctPartner: undefined } },
+  );
+}
+
+/**
  * Only classification fields count toward autoSource. Structural fields
  * (merchantClean, merchantCanonical, txnType, isRecurring) are provided by
  * normalize/type-detect stages and should not pollute autoSource with 'composite'
@@ -67,7 +82,9 @@ const CLASSIFICATION_FIELD_KEYS = new Set<keyof SignalFields>([
 ]);
 
 export function mergeSignals(signals: Signal[]): EnrichmentResult {
-  const sorted = [...signals].sort((a, b) => signalRank(b) - signalRank(a));
+  const sorted = keepPercentagesWithSplitType(
+    [...signals].sort((a, b) => signalRank(b) - signalRank(a)),
+  );
 
   const merged: Partial<EnrichmentResultFields> = {};
   const winningSourceByKey = new Map<string, SignalSource>();

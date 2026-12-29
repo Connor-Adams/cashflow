@@ -15,6 +15,7 @@ import {
   buildFairnessMonthlyByContact,
   buildSettlementRecommendationByContact,
   projectSettlementContribution,
+  type ContactMeta,
   type RawSettlementForPayback,
   type SettlementTotals,
   type SharedTxnRow,
@@ -78,6 +79,7 @@ type RawTxnRow = {
   ownershipType: string;
   ownershipContactId: number | null;
   counterpartyContactId: number | null;
+  counterpartyRole: string | null;
   createdByUserId: number | null;
 };
 
@@ -98,7 +100,7 @@ async function loadSharedTxns(req: Request): Promise<{
   rawSettlements: RawSettlementForPayback[];
   partnerContactIds: Set<number>;
   viewerUserId: number | null;
-  contactsMeta: Map<number, { name: string; isPartner: boolean }>;
+  contactsMeta: ContactMeta;
 }> {
   // Resolve the viewing user so fairness/settlement projection is relative to
   // them. Tests may bypass auth — fall back to owner POV (null).
@@ -124,6 +126,7 @@ async function loadSharedTxns(req: Request): Promise<{
         'ownershipType',
         'ownershipContactId',
         'counterpartyContactId',
+        'counterpartyRole',
         'createdByUserId',
       ],
       raw: true,
@@ -135,15 +138,23 @@ async function loadSharedTxns(req: Request): Promise<{
     }),
     Contact.findAll({
       where: householdWhere(req),
-      attributes: ['id', 'name', 'isPartner'],
+      attributes: ['id', 'name', 'isPartner', 'loanDefault'],
       raw: true,
     }),
   ]);
 
-  const typedContacts = contacts as Array<{ id: number; name: string; isPartner: boolean | number }>;
+  const typedContacts = contacts as Array<{
+    id: number;
+    name: string;
+    isPartner: boolean | number;
+    loanDefault: boolean | number | null;
+  }>;
   const contactsById = new Map(typedContacts.map((c) => [c.id, c.name]));
-  const contactsMeta = new Map<number, { name: string; isPartner: boolean }>(
-    typedContacts.map((c) => [c.id, { name: c.name, isPartner: Boolean(c.isPartner) }]),
+  const contactsMeta: ContactMeta = new Map(
+    typedContacts.map((c) => [
+      c.id,
+      { name: c.name, isPartner: Boolean(c.isPartner), loanDefault: Boolean(c.loanDefault) },
+    ]),
   );
   const partnerContactIds = new Set<number>(
     typedContacts.filter((c) => Boolean(c.isPartner)).map((c) => c.id),
@@ -161,6 +172,8 @@ async function loadSharedTxns(req: Request): Promise<{
     ownershipType: r.ownershipType,
     ownershipContactId: r.ownershipContactId,
     counterpartyContactId: r.counterpartyContactId,
+    counterpartyRole: r.counterpartyRole,
+    merchantRaw: r.merchantRaw,
     payerUserId: r.createdByUserId,
     contactName:
       r.ownershipContactId != null ? contactsById.get(r.ownershipContactId) ?? null : null,

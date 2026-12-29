@@ -2,12 +2,13 @@
  * Colocated unit tests for `detectMonthlyCloseCritical`'s outstanding-
  * partner-balance detector.
  *
- * The detector must agree with the production fairness math in
- * `summary/partnerMath.ts`: per (contact, currency) bucket,
+ * The detector reads the production balance (`summary/partnerBalance.ts`): per
+ * (contact, currency) bucket,
  *
  *   net = rawNet(shared spend) + settledAmount(iPaid − partnerPaid)
  *
- * computed from the start of time through period_end. Two failure modes
+ * from the start of time through period_end, where a bank transfer that counts
+ * settles like a recorded settlement. Two failure modes
  * are pinned here because each one was a real bug when the detector
  * summed settlement rows alone:
  *
@@ -194,4 +195,93 @@ test('clean household reports zero buckets', async () => {
   assert.equal(result.counts.outstandingPartnerBuckets, 0);
   assert.equal(result.counts.unreviewedTransactions, 0);
   assert.equal(result.hasCritical, false);
+});
+
+/** A bank transfer to (−) or from (+) a contact: nobody's split, so no partner share. */
+async function createTransfer(opts: {
+  householdId: number;
+  contactId: number;
+  date: string;
+  amount: number;
+  currency?: string;
+  role?: string;
+}): Promise<void> {
+  const fp = crypto.randomBytes(16).toString('hex');
+  await Transaction.create({
+    accountId,
+    householdId: opts.householdId,
+    visibility: 'shared',
+    importBatch: 'monthly-close-critical-test',
+    date: opts.date,
+    amount: opts.amount.toFixed(4),
+    currency: opts.currency ?? 'CAD',
+    merchantRaw: 'E-TRANSFER',
+    merchantClean: 'E-TRANSFER',
+    sourceRowFingerprint: fp,
+    sourceIdentityFingerprint: fp,
+    txnType: 'transfer',
+    reviewFlag: false,
+    ownershipType: 'me',
+    finalSplitType: 'me',
+    myShareAmount: opts.amount.toFixed(4),
+    partnerShareAmount: '0.0000',
+    counterpartyContactId: opts.contactId,
+    counterpartyRole: opts.role ?? null,
+  } as never);
+}
+
+async function outstanding(householdId: number, month: string): Promise<number> {
+  const result = await detectMonthlyCloseCritical({ householdId }, month);
+  return result.counts.outstandingPartnerBuckets;
+}
+
+test('a shared purchase squared by a bank transfer from the partner does not flag', async () => {
+  const { householdId, contactId } = await createHousehold('TransferSquared');
+  await createSharedTxn({ householdId, contactId, date: '2026-03-05', amount: -1000, partnerShare: -500 });
+  await createTransfer({ householdId, contactId, date: '2026-03-20', amount: 500 });
+  assert.equal(await outstanding(householdId, '2026-03'), 0);
+});
+
+test('the last day of the month counts, the first of the next does not', async () => {
+  for (const [month, lastDay, nextDay] of [
+    ['2026-03', '2026-03-31', '2026-04-01'],
+    ['2028-02', '2028-02-29', '2028-03-01'],
+    ['2026-12', '2026-12-31', '2027-01-01'],
+  ]) {
+    const early = await createHousehold(`PaidLastDay ${month}`);
+    await createSharedTxn({ ...early, date: lastDay, amount: -1000, partnerShare: -500 });
+    await createTransfer({ ...early, date: lastDay, amount: 500 });
+    assert.equal(await outstanding(early.householdId, month), 0, `${lastDay} is in ${month}`);
+
+    const late = await createHousehold(`PaidNextDay ${month}`);
+    await createSharedTxn({ ...late, date: lastDay, amount: -1000, partnerShare: -500 });
+    await createTransfer({ ...late, date: nextDay, amount: 500 });
+    assert.equal(await outstanding(late.householdId, month), 1, `${nextDay} is after ${month}`);
+
+    const settledLate = await createHousehold(`SettledNextDay ${month}`);
+    await createSharedTxn({ ...settledLate, date: lastDay, amount: -1000, partnerShare: -500 });
+    await PartnerSettlement.create({
+      ...settledLate, direction: 'partner_paid_me', currency: 'CAD', amount: '500.0000', settledDate: nextDay,
+    } as never);
+    assert.equal(await outstanding(settledLate.householdId, month), 1, `settled ${nextDay}, after ${month}`);
+  }
+});
+
+test('each currency is its own bucket: a transfer in one does not square the other', async () => {
+  const { householdId, contactId } = await createHousehold('TwoCurrencies');
+  await createSharedTxn({ householdId, contactId, date: '2026-03-05', amount: -1000, partnerShare: -500 });
+  await createSharedTxn({ householdId, contactId, date: '2026-03-06', amount: -200, partnerShare: -100, currency: 'USD' });
+  await createTransfer({ householdId, contactId, date: '2026-03-20', amount: 500 });
+  assert.equal(await outstanding(householdId, '2026-03'), 1);
+});
+
+test("somebody else's unsettled split flags, a plain loan to them does not", async () => {
+  const { householdId } = await createHousehold('OtherPeople');
+  const friend = await Contact.create({ householdId, name: 'Sam' } as never);
+  await createTransfer({ householdId, contactId: friend.id, date: '2026-03-02', amount: -900, role: 'loan' });
+  assert.equal(await outstanding(householdId, '2026-03'), 0);
+
+  const other = await Contact.create({ householdId, name: 'Lee' } as never);
+  await createSharedTxn({ householdId, contactId: other.id, date: '2026-03-05', amount: -100, partnerShare: -50 });
+  assert.equal(await outstanding(householdId, '2026-03'), 1);
 });

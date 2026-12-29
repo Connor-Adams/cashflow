@@ -450,4 +450,52 @@ describe('PartnerFairnessPage', () => {
     expect(screen.getByText(/Cash received/)).toBeInTheDocument()
     expect(screen.getByText(/bank transfer/i)).toBeInTheDocument()
   })
+
+  it('names a contact who is not the partner instead of calling them "partner"', async () => {
+    const friend = {
+      ...FAIRNESS_PAYLOAD.contacts[0],
+      contactId: 3,
+      contactName: 'Sam',
+      isPartner: false,
+      byCurrency: [
+        {
+          ...FAIRNESS_PAYLOAD.contacts[0].byCurrency[0],
+          partnerTransfers: { in: 0, out: 500 },
+          balance: 500,
+          direction: 'partner_owes_me',
+        },
+      ],
+    }
+    const recommendation = {
+      contactId: 3,
+      contactName: 'Sam',
+      recommendations: [
+        { currency: 'CAD', amount: 500, direction: 'partner_pays_you', outstandingBalance: 500 },
+      ],
+    }
+    const replies: Record<string, unknown> = {
+      '/api/settings/cashflow': SETTINGS_PAYLOAD,
+      '/api/partner/fairness': { contacts: [friend], excludeNonPartnerInflows: true },
+      '/api/partner/monthly': { contacts: [], excludeNonPartnerInflows: true },
+      '/api/partner/settlement-recommendation': { contacts: [recommendation], excludeNonPartnerInflows: true },
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo) => {
+        const path = String(input).split('?')[0]
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(replies[path] ?? {}) } as Response)
+      }),
+    )
+
+    render(
+      <MemoryRouter>
+        <PartnerFairnessPage />
+      </MemoryRouter>,
+    )
+    await waitFor(() => expect(screen.getByText('Sam owes you')).toBeInTheDocument())
+    expect(screen.getByText('Sam pays you')).toBeInTheDocument()
+    expect(screen.getByText(/Loans to and repayments from Sam/)).toBeInTheDocument()
+    expect(screen.queryByText(/^Partner (owes|pays) you$/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Partner share')).not.toBeInTheDocument()
+  })
 })

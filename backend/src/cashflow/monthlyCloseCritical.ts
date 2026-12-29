@@ -7,19 +7,13 @@
  * keeps them from forgetting (e.g.) a partner balance.
  *
  * `period_month` is 'YYYY-MM'. The function computes [start, endExclusive)
- * date strings and uses them in the WHERE clauses. Date math is done as
- * pure string arithmetic — no Date object timezone surprises.
+ * date strings and uses them in the WHERE clauses. Date math is pure string
+ * arithmetic, or UTC where a day has to be subtracted — no timezone surprises.
  */
 
 import { Op } from 'sequelize';
-import { Contact, PartnerSettlement, Transaction, sequelize } from '../models';
-import {
-  applySettlements,
-  resolveSolePartnerId,
-  summarizeSettlements,
-  type RawPartnerRow,
-} from '../summary/partnerMath';
-import { num } from '../util/numbers';
+import { Transaction } from '../models';
+import { loadPartnerBalanceInScope } from '../summary/partnerBalance';
 
 export type MonthlyCloseCriticalCounts = {
   /** Transactions still flagged for review in the period. */
@@ -71,6 +65,13 @@ export function monthRange(
   return { start, endExclusive };
 }
 
+/** The last day before an exclusive end date: the balance loader's bounds are inclusive. */
+function dayBefore(endExclusive: string): string {
+  const day = new Date(`${endExclusive}T00:00:00Z`);
+  day.setUTCDate(day.getUTCDate() - 1);
+  return day.toISOString().slice(0, 10);
+}
+
 /**
  * Count transactions in `period_month` flagged for review AND scoped to
  * the household (both shared and createdByUserId rows — same scope rules
@@ -103,83 +104,18 @@ export async function detectMonthlyCloseCritical(
     },
   });
 
-  // Outstanding partner balance — same ground truth as the /api/summary
-  // /partner endpoint (`partnerMath.applySettlements`): per (contact,
-  // currency) bucket, net = rawNet(shared spend) + settledAmount
-  // (iPaid − partnerPaid), computed from the start of time through
-  // period_end. Summing settlement rows alone is wrong in both
-  // directions: unsettled shared spend with no settlement rows would
-  // never warn, and any one-directional settlement that squares a real
-  // balance would warn forever after.
-  const [spendRows, settlements, partners] = await Promise.all([
-    Transaction.findAll({
-      where: {
-        ...householdScope,
-        date: {
-          [Op.lt]: range.endExclusive,
-        },
-      },
-      attributes: [
-        'currency',
-        'ownershipType',
-        'ownershipContactId',
-        [
-          sequelize.fn('SUM', sequelize.col('partner_share_amount')),
-          'sumPartner',
-        ],
-      ],
-      group: ['currency', 'ownershipType', 'ownershipContactId'],
-      raw: true,
-    }) as unknown as Promise<
-      ReadonlyArray<{
-        currency: string;
-        ownershipType: string;
-        ownershipContactId: number | null;
-        sumPartner: unknown;
-      }>
-    >,
-    PartnerSettlement.findAll({
-      where: {
-        ...householdScope,
-        settledDate: {
-          [Op.lt]: range.endExclusive,
-        },
-      },
-      attributes: ['contactId', 'currency', 'direction', 'amount'],
-      raw: true,
-    }) as unknown as Promise<
-      ReadonlyArray<{
-        contactId: number;
-        currency: string;
-        direction: 'i_paid_partner' | 'partner_paid_me';
-        amount: string;
-      }>
-    >,
-    Contact.findAll({
-      where: { ...householdScope, isPartner: true },
-      attributes: ['id'],
-      raw: true,
-    }) as unknown as Promise<ReadonlyArray<{ id: number }>>,
-  ]);
-
-  const rawRows: RawPartnerRow[] = spendRows.map((r) => ({
-    currency: r.currency,
-    ownershipType: r.ownershipType,
-    ownershipContactId: r.ownershipContactId,
-    contactName: null,
-    sumMy: null,
-    sumPartner: num(r.sumPartner),
-  }));
-
-  const { byCurrency: adjusted } = applySettlements(
-    rawRows,
-    summarizeSettlements(settlements),
-    { solePartnerId: resolveSolePartnerId(partners.map((p) => p.id)) },
+  // Outstanding partner balance: the very figure Reports and Partner Fairness
+  // show, from the start of time through the end of the period, so spend
+  // squared by a recorded settlement or by a bank transfer does not warn.
+  // Anybody Reports lists with an open balance counts, not only the partner; a
+  // plain loan with no split behind it is not listed and never warns.
+  const { byCurrency } = await loadPartnerBalanceInScope(
+    { transactions: householdScope, household: householdScope },
+    { dateTo: dayBefore(range.endExclusive) },
   );
-  let outstandingPartnerBuckets = 0;
-  for (const row of adjusted) {
-    if (Math.abs(row.net) >= 0.005) outstandingPartnerBuckets += 1;
-  }
+  const outstandingPartnerBuckets = byCurrency.filter(
+    (row) => Math.abs(row.net) >= 0.005,
+  ).length;
 
   const reasons: MonthlyCloseCriticalReason[] = [];
   if (unreviewedTransactions > 0) reasons.push('unreviewed_transactions');

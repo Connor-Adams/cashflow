@@ -95,6 +95,44 @@ export function resolveFinalCategory(
     : autoCategory ?? null;
 }
 
+type SplitPercentages = { me: number | null; partner: number | null };
+
+function toPct(value: string | number | null | undefined): number | null {
+  return value != null && value !== '' ? Number(value) : null;
+}
+
+/**
+ * A split type and its percentages are one answer, so they are taken from the
+ * same place. Percentages the user stated win as a pair (a side left blank is
+ * the remainder, see `splitAmount`). Otherwise the automatic percentages apply
+ * only while the automatic type does: they describe that type, and an explicit
+ * "shared" that inherited the 1/0 of an automatic "me" charged the partner
+ * nothing. "Shared" with no percentages is 50/50.
+ *
+ * Restating the automatic type keeps its percentages, with one exception: rows
+ * stored before the two travelled together can read "shared, 1/0", and nobody
+ * who says "shared" means that one side pays it all.
+ */
+function resolveFinalSplit(split: {
+  splitOverride: string | null | undefined;
+  autoSplitType: string | null | undefined;
+  override: SplitPercentages;
+  auto: SplitPercentages;
+}): { finalSplitType: string; finalPctMe: number | null; finalPctPartner: number | null } {
+  const { splitOverride, autoSplitType, override, auto } = split;
+  const hasExplicitType = splitOverride != null && splitOverride !== '';
+  const hasExplicitPct = override.me != null || override.partner != null;
+  const restatesAuto =
+    splitOverride === autoSplitType &&
+    !(splitOverride === 'shared' && (auto.me === 0 || auto.partner === 0));
+  const pct = hasExplicitPct || (hasExplicitType && !restatesAuto) ? override : auto;
+  return {
+    finalSplitType: hasExplicitType ? splitOverride : autoSplitType || 'me',
+    finalPctMe: pct.me,
+    finalPctPartner: pct.partner,
+  };
+}
+
 /** Apply finals + persisted share columns on a transaction instance or plain object fields. */
 export function recomputeTransactionAmounts(t: TxLike): Record<string, unknown> {
   const categoryOverride = get<string | null>(t, 'categoryOverride', 'category_override');
@@ -119,22 +157,12 @@ export function recomputeTransactionAmounts(t: TxLike): Record<string, unknown> 
   const finalCategory = resolveFinalCategory(categoryOverride, autoCategory);
   const finalBusiness =
     businessOverride != null ? Boolean(businessOverride) : Boolean(autoBusiness);
-  const finalSplitType =
-    splitOverride != null && splitOverride !== ''
-      ? splitOverride
-      : autoSplitType || 'me';
-  const finalPctMe =
-    pctMeOverride != null && pctMeOverride !== ''
-      ? Number(pctMeOverride)
-      : autoPctMe != null && autoPctMe !== ''
-        ? Number(autoPctMe)
-        : null;
-  const finalPctPartner =
-    pctPartnerOverride != null && pctPartnerOverride !== ''
-      ? Number(pctPartnerOverride)
-      : autoPctPartner != null && autoPctPartner !== ''
-        ? Number(autoPctPartner)
-        : null;
+  const { finalSplitType, finalPctMe, finalPctPartner } = resolveFinalSplit({
+    splitOverride,
+    autoSplitType,
+    override: { me: toPct(pctMeOverride), partner: toPct(pctPartnerOverride) },
+    auto: { me: toPct(autoPctMe), partner: toPct(autoPctPartner) },
+  });
 
   const amount = get(t, 'amount', 'amount') as string | number | undefined;
   const { myShareAmount, partnerShareAmount } = splitAmount(
