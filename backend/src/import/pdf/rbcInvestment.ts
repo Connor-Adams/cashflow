@@ -30,6 +30,8 @@ const ACCOUNT_DIGITS_RE = /^\s*(\d{7,12})\b/;
 const PERIOD_HEADER_RE = /^([A-Z][a-z]+\s+\d{1,2},\s+\d{4})\s+to\s+([A-Z][a-z]+\s+\d{1,2},\s+\d{4})/;
 const FUND_HEADING_RE = /^(.+?)\s+\(([A-Z]{3,4}\d{3,5})\)$/;
 const ISO_DATE_RE = /^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{4})\b/; // "Dec 23 2025"
+// Unanchored: these labels appear alone or after the row's date.
+const BALANCE_ROW_RE = /Opening Balance|Closing Balance|Income Record Date Holdings/i;
 const MONEY_TOKEN_RE = /^-?[\d,]+\.\d{2,8}$/; // unit prices can have many decimals
 
 /**
@@ -194,33 +196,91 @@ function parseInvestmentDetails(
  * Extract investment activities from "Your investment activity with Royal
  * Mutual Funds Inc." section.
  *
- * Layout note: pdfjs splits each visual row into two y-buckets — the numeric
- * columns sit on the line just above the "Dec 23 2025  Income Reinvested" date
- * label (gap is ~1.1 user-space units, above our Y_TOLERANCE). So we cache the
- * most recent numeric-only line as `pendingNumerics` and attach it to the next
- * date row.
+ * Layout note: pdfjs splits each visual row into two y-buckets about 1.1 units
+ * apart (above our Y_TOLERANCE), and the date goes with whichever half sits
+ * closer to it. Both of these are one row:
  *
- *   numerics:  "4,717.78  42.9500  109.844  2,299.066  98,744.88"   (line above)
- *   date row:  " Dec 23 2025   Income Reinvested"                   (line below)
+ *   "55.00  11.0000  5.000  105.000  1,155.00"
+ *   " Dec 23 2025   Income Reinvested"
  *
- * Skipped row labels (consume pendingNumerics so it doesn't bleed into the
- * next real activity): Opening Balance, Closing Balance, Income Record Date
+ *   " Jun 03 2026   110.00  11.0000  10.000  110.000  1,210.00"
+ *   "Investment Switch"
+ *
+ * So a numeric-only line waits in `pendingNumerics` for the date row below it,
+ * and a date row with numbers but no label waits in `unlabelled` for the label
+ * below it.
+ *
+ * Skipped row labels: Opening Balance, Closing Balance, Income Record Date
  * Holdings, "(<per-unit-detail>)".
  */
 function parseInvestmentActivity(
   lines: PdfLine[],
   defaultCurrency: string,
-): Omit<NormalizedInvestmentActivity, 'sourceRowFingerprint'>[] {
+): {
+  activities: Omit<NormalizedInvestmentActivity, 'sourceRowFingerprint'>[];
+  warnings: string[];
+} {
   const activities: Omit<NormalizedInvestmentActivity, 'sourceRowFingerprint'>[] = [];
+  const warnings: string[] = [];
 
   let currentFund: { name: string; symbol: string } | null = null;
   let pendingNumerics: number[] = [];
+  let unlabelled: { tradeDate: string; columns: number[] } | null = null;
+
+  const pushActivity = (
+    fund: { name: string; symbol: string },
+    label: string,
+    tradeDate: string,
+    columns: number[],
+  ): void => {
+    // Columns per RBC: amount, unit_price, units, total_units, total_value
+    const [amount, unitPrice, units] = columns;
+    if (amount == null) return;
+    const activityType = classifyFundRow(label, units);
+    // Same signs as every other importer: units traded are positive, and the
+    // amount is what the trade did to cash.
+    const traded = activityType === 'buy' || activityType === 'sell';
+    const signed = traded ? Math.abs(amount) * (activityType === 'buy' ? -1 : 1) : amount;
+    const quantity = traded ? Math.abs(units) : units;
+
+    activities.push({
+      activityType,
+      tradeDate,
+      settlementDate: null,
+      description: `${label} — ${fund.name}`,
+      security: {
+        symbol: fund.symbol,
+        name: fund.name,
+        assetType: 'mutual_fund',
+        currency: defaultCurrency,
+      },
+      quantity: Number.isFinite(quantity) ? quantity : null,
+      price: Number.isFinite(unitPrice) ? unitPrice : null,
+      amount: Number.isFinite(signed) ? signed : null,
+      fees: null,
+      currency: defaultCurrency,
+      sourceReference: null,
+    });
+  };
+  const warnUnlabelled = (tradeDate: string): void => {
+    warnings.push(`Skipped a fund activity row on ${tradeDate}: no description found for it`);
+  };
 
   for (const { text } of iterSection(
     lines,
     /Your investment activity with Royal Mutual Funds Inc\./i,
     /How to reach us|Information about your account|News you can use/i,
   )) {
+    const row = unlabelled;
+    unlabelled = null;
+    if (row && currentFund) {
+      if (isRowLabel(text)) {
+        if (!BALANCE_ROW_RE.test(text)) pushActivity(currentFund, text, row.tradeDate, row.columns);
+        continue;
+      }
+      warnUnlabelled(row.tradeDate);
+    }
+
     const fundHeading = FUND_HEADING_RE.exec(text);
     if (fundHeading) {
       currentFund = { name: fundHeading[1].trim(), symbol: fundHeading[2].trim() };
@@ -229,10 +289,7 @@ function parseInvestmentActivity(
     }
     if (!currentFund) continue;
 
-    // Drop ^ anchor on Opening/Closing Balance because they sometimes appear
-    // alone ("Opening Balance") and sometimes prefixed with a date
-    // ("Mar 31 2025  Closing Balance") — both must be skipped.
-    if (/Opening Balance|Closing Balance|Income Record Date Holdings/i.test(text)) {
+    if (BALANCE_ROW_RE.test(text)) {
       pendingNumerics = [];
       continue;
     }
@@ -241,43 +298,15 @@ function parseInvestmentActivity(
       continue;
     }
 
-    const dateMatch = ISO_DATE_RE.exec(text);
-    if (dateMatch) {
-      const tradeDate = parseShortDate(text);
-      if (!tradeDate) {
-        pendingNumerics = [];
-        continue;
-      }
-      const afterDate = text.replace(ISO_DATE_RE, '').trim();
-      const inlineMoney = afterDate.split(/\s+/).filter((t) => MONEY_TOKEN_RE.test(t)).map(parseMoney);
-      const moneyCols = inlineMoney.length > 0 ? inlineMoney : pendingNumerics;
+    const tradeDate = parseShortDate(text);
+    if (tradeDate) {
+      const tokens = text.replace(ISO_DATE_RE, '').split(/\s+/).filter(Boolean);
+      const inlineMoney = tokens.filter((t) => MONEY_TOKEN_RE.test(t)).map(parseMoney);
+      const label = tokens.filter((t) => !MONEY_TOKEN_RE.test(t)).join(' ');
+      const columns = inlineMoney.length > 0 ? inlineMoney : pendingNumerics;
       pendingNumerics = [];
-
-      const labelMatch = /^([A-Za-z][A-Za-z\s/]+?)\s+(-?[\d,]+\.\d{2,8}|$)/.exec(afterDate);
-      const txLabel = labelMatch ? labelMatch[1].trim() : afterDate.split(/\s{2,}/)[0];
-
-      // Columns per RBC: amount, unit_price, units, total_units, total_value
-      const [amount, unitPrice, units] = moneyCols;
-      if (amount == null) continue;
-
-      activities.push({
-        activityType: classifyActivityType(txLabel),
-        tradeDate,
-        settlementDate: null,
-        description: `${txLabel} — ${currentFund.name}`,
-        security: {
-          symbol: currentFund.symbol,
-          name: currentFund.name,
-          assetType: 'mutual_fund',
-          currency: defaultCurrency,
-        },
-        quantity: Number.isFinite(units) ? units : null,
-        price: Number.isFinite(unitPrice) ? unitPrice : null,
-        amount: Number.isFinite(amount) ? amount : null,
-        fees: null,
-        currency: defaultCurrency,
-        sourceReference: null,
-      });
+      if (label) pushActivity(currentFund, label, tradeDate, columns);
+      else if (columns.length > 0) unlabelled = { tradeDate, columns };
       continue;
     }
 
@@ -290,8 +319,32 @@ function parseInvestmentActivity(
       pendingNumerics = [];
     }
   }
+  if (unlabelled) warnUnlabelled(unlabelled.tradeDate);
 
-  return activities;
+  return { activities, warnings };
+}
+
+/** Whether a line is the text half of an activity row, with no date or numbers of its own. */
+function isRowLabel(text: string): boolean {
+  return /^[A-Za-z]/.test(text)
+    && !ISO_DATE_RE.test(text)
+    && !FUND_HEADING_RE.test(text)
+    && !/^Page \d+ of \d+/i.test(text)
+    && !text.split(/\s+/).some((t) => MONEY_TOKEN_RE.test(t));
+}
+
+/**
+ * RBC names the ways money reaches a fund in many ways (switch, contribution,
+ * grant, bond). A row that moves units is a purchase or a sale whatever it is
+ * called; left as `other`, new money would show up as investment growth.
+ */
+function classifyFundRow(
+  label: string,
+  units: number | undefined,
+): NormalizedInvestmentActivity['activityType'] {
+  const activityType = classifyActivityType(label);
+  if (activityType !== 'other' || !units) return activityType;
+  return units > 0 ? 'buy' : 'sell';
 }
 
 function classifyActivityType(label: string): NormalizedInvestmentActivity['activityType'] {
@@ -363,7 +416,7 @@ export const rbcInvestmentParser: PdfParser = {
   parse: (lines, ctx): PdfParseResult => {
     const header = parseRbcInvestmentHeader(lines);
     const transactions = parseSavingsDeposit(lines, ctx.defaultCurrency, header.periodEnd);
-    const investmentActivities = parseInvestmentActivity(lines, ctx.defaultCurrency);
+    const { activities: investmentActivities, warnings } = parseInvestmentActivity(lines, ctx.defaultCurrency);
     const holdings = parseInvestmentDetails(lines, header.periodEnd, ctx.defaultCurrency);
 
     return {
@@ -371,7 +424,7 @@ export const rbcInvestmentParser: PdfParser = {
       investmentActivities,
       holdings,
       header,
-      warnings: [],
+      warnings,
       parseErrors: [],
     };
   },
