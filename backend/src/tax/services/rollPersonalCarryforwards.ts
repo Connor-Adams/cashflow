@@ -119,6 +119,10 @@ export async function rollPersonalCarryforwards(
   r: RateTable,
 ): Promise<RollResult> {
   const balances = computePersonalCarryforwards(ret, facts, r);
-  await persistCarryforwards(entityId, year, balances);
-  return { written: Object.entries(balances).map(([kind, amount]) => ({ kind, amount })) };
+  const written = await persistCarryforwards(entityId, year, balances);
+  return {
+    written: Object.entries(balances)
+      .filter(([kind]) => written.has(kind))
+      .map(([kind, amount]) => ({ kind, amount })),
+  };
 }

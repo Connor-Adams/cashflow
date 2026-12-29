@@ -12,18 +12,29 @@ export type ClosingBalances = Partial<Record<CarryforwardKind, Decimal>>;
  * and projections compute their balances and carry them in memory: these rows
  * hold one value per entity, kind and year, so writing a what-if's balances
  * replaced the real ones for good.
+ *
+ * A balance typed in from a tax document stays: the CRA's figure beats one worked
+ * out from whatever was imported. Returns the kinds it wrote.
  */
 export async function persistCarryforwards(
   entityId: number,
   asOfYear: number,
   balances: ClosingBalances,
-): Promise<void> {
+): Promise<Set<string>> {
   // One transaction, so a failure cannot leave half a year rolled.
-  await sequelize.transaction(async (transaction) => {
-    for (const [kind, amount] of Object.entries(balances)) {
+  return sequelize.transaction(async (transaction) => {
+    const kept = await Carryforward.findAll({
+      where: { entityId, asOfYear, source: 'entered' },
+      attributes: ['kind'],
+      transaction,
+    });
+    const keptKinds = new Set<string>(kept.map((row) => row.kind));
+    const written = Object.entries(balances).filter(([kind]) => !keptKinds.has(kind));
+    for (const [kind, amount] of written) {
       await Carryforward.upsert({
-        entityId, kind, asOfYear, amount: amount.toFixed(4),
+        entityId, kind, asOfYear, amount: amount.toFixed(4), source: 'rolled',
       } as never, { transaction });
     }
+    return new Set(written.map(([kind]) => kind));
   });
 }

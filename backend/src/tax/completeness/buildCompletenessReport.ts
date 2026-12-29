@@ -83,7 +83,7 @@ export async function buildCompletenessReport(
     Account.findAll({ where: { entityId } }),
     Transaction.findAll({ where: { entityId, date: { [Op.between]: [startDate, endDate] } } }),
     Category.findAll({ where: { householdId } }),
-    Carryforward.findAll({ where: { entityId }, attributes: ['asOfYear'] }),
+    Carryforward.findAll({ where: { entityId }, attributes: ['asOfYear', 'kind', 'source'] }),
     TaxSlip.findAll({ where: { entityId, year } }),
   ]);
 
@@ -124,6 +124,10 @@ export async function buildCompletenessReport(
     // to the period because this runs on every request.
     duplicates: await detectDuplicateTransactions({ householdId, entityId, startDate, endDate }),
     carryforwardYears: [...new Set(carryforwards.map((c) => c.asOfYear))],
+    holdsRrsp: accounts.some((a) => a.taxStatus === 'registered_rrsp'),
+    rrspRoomEntered: carryforwards.some(
+      (c) => c.kind === 'rrsp_room' && c.source === 'entered' && c.asOfYear < year,
+    ),
     slipTypes: [...new Set(slips.map((s) => s.slipType as string))],
     unreconciledSlips: slips
       .filter((s) => !SLIP_TYPES_THE_ENGINE_READS.has(s.slipType as string))
