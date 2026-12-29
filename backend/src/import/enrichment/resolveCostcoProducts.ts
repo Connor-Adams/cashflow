@@ -22,7 +22,7 @@ import type {
 import { itemNumbersMatch } from './costcoResolverShared';
 // Re-export the shared contracts so existing importers of this module keep
 // their import paths unchanged after the extraction.
-export type { ItemNumberToResolve, PerItemResolver, ResolvedProduct } from './costcoResolverShared';
+export type { ItemNumberToResolve } from './costcoResolverShared';
 import { ExternalOrder, ExternalOrderItem, CostcoProduct } from '../../models';
 import { costcoEnrichmentEnabled, costcoEnrichmentMaxItemsPerRun } from '../../config/env';
 import { getCostcoScraperConfig, getCostcoProvider, getGoogleCseConfig } from '../../config/costco';

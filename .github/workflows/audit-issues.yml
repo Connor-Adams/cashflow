@@ -59,6 +59,7 @@ jobs:
           # package manager leaks into the JSON on stdout. `|| true` keeps
           # fallow's non-zero "found issues" exit from aborting the step.
           ./node_modules/.bin/fallow dead-code --format json > reports/fallow-deadcode.json || true
+          ./node_modules/.bin/fallow architecture --format json > reports/fallow-architecture.json || true
 
       - name: File issues for new findings
         env:

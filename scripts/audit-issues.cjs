@@ -25,6 +25,7 @@ const https = require('https');
 
 const ROOT = path.resolve(__dirname, '..');
 const DEADCODE_JSON = path.join(ROOT, 'reports', 'fallow-deadcode.json');
+const ARCHITECTURE_JSON = path.join(ROOT, 'reports', 'fallow-architecture.json');
 // Tracked at repo root (NOT under .fallow/, which is gitignored and carries
 // fallow's own auto-generated `.gitignore: *` that would un-track the file).
 const BASELINE_JSON = path.join(ROOT, 'audit-baseline.json');
@@ -46,58 +47,37 @@ function readJson(file) {
   }
 }
 
+/** The findings worth an issue each, and what to do about them. */
+const REMEDIATION = {
+  'unused-export': 'Remove the export, or add `// fallow-ignore-next-line unused-export` with a one-line justification if it is intentionally public.',
+  'unused-type': 'Remove the type export, or add `// fallow-ignore-next-line unused-type` if it is part of a public API.',
+  'unused-class-member': 'Remove the member, or add `// fallow-ignore-next-line unused-class-member` if it is part of a serialized format.',
+  'unused-enum-member': 'Remove the enum member, or add `// fallow-ignore-next-line unused-enum-member`.',
+  'unused-file': 'Delete the file or wire it into the dependency graph (import it from an active module).',
+  'circular-dependency': 'Break the cycle by extracting shared types to a separate module or inverting a dependency direction.',
+};
+
+function findingName({ location, details = {} }) {
+  if (details.files) return details.files.join(' → ');
+  if (details.member_name) return `${details.parent_name}.${details.member_name}`;
+  return details.export_name ?? location.path;
+}
+
 /**
- * Extract individual dead-code findings from the fallow JSON report.
- * Returns an array of { key, category, name, file, line }.
+ * Extract the findings worth an issue from a fallow JSON report (dead-code or
+ * architecture). Returns an array of { key, category, name, file, line }.
  *
- * The fallow JSON structure is:
- *   { summary: { unused_exports: N, ... }, unused_exports: [...], unused_files: [...], ... }
- *
- * Item shapes vary by category — we normalise to { name, file, line? }.
+ * Every report has the same shape:
+ *   { summary: {...}, findings: [{ rule, location: { path, line }, details: {...} }] }
  */
-function extractFindings(dc) {
-  if (!dc) return [];
-
-  const results = [];
-
-  function add(category, name, file, line) {
-    const key = `${category}:${file}:${name}`;
-    results.push({ key, category, name, file, line: line ?? null });
-  }
-
-  // unused_exports / unused_types / unused_class_members / unused_enum_members
-  for (const cat of ['unused_exports', 'unused_types', 'unused_class_members', 'unused_enum_members']) {
-    const items = dc[cat];
-    if (!Array.isArray(items)) continue;
-    for (const item of items) {
-      const name = item.name ?? item.symbol ?? String(item);
-      const file = item.file ?? item.path ?? '(unknown)';
-      add(cat, name, file, item.line ?? item.start_line);
-    }
-  }
-
-  // unused_files — the item itself is the file
-  const unusedFiles = dc.unused_files;
-  if (Array.isArray(unusedFiles)) {
-    for (const item of unusedFiles) {
-      const file = item.path ?? item.file ?? String(item);
-      add('unused_file', file, file, null);
-    }
-  }
-
-  // circular_dependencies — pairs of files
-  const circular = dc.circular_dependencies;
-  if (Array.isArray(circular)) {
-    for (const item of circular) {
-      // Typically { from: 'a.ts', to: 'b.ts' } or similar
-      const from = item.from ?? item.file ?? String(item);
-      const to = item.to ?? '';
-      const name = to ? `${from} → ${to}` : from;
-      add('circular_dependency', name, from, item.line ?? null);
-    }
-  }
-
-  return results;
+function extractFindings(report) {
+  return (report?.findings ?? [])
+    .filter((finding) => REMEDIATION[finding.rule])
+    .map((finding) => {
+      const name = findingName(finding);
+      const { path: file, line } = finding.location;
+      return { key: `${finding.rule}:${file}:${name}`, category: finding.rule, name, file, line: line ?? null };
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -180,28 +160,9 @@ async function createIssue(repo, title, body, labels) {
 // Issue body builder
 // ---------------------------------------------------------------------------
 
-const RULE_LABELS = {
-  unused_exports: 'unused-export',
-  unused_types: 'unused-type',
-  unused_class_members: 'unused-class-member',
-  unused_enum_members: 'unused-enum-member',
-  unused_file: 'unused-file',
-  circular_dependency: 'circular-dependency',
-};
-
-const REMEDIATION = {
-  unused_exports: 'Remove the export, or add `// fallow-ignore-unused-exports` with a one-line justification if it is intentionally public.',
-  unused_types: 'Remove the type export, or add `// fallow-ignore-unused-exports` if it is part of a public API.',
-  unused_class_members: 'Remove the member, or mark it with `// fallow-ignore-unused-members` if it is part of a serialized format.',
-  unused_enum_members: 'Remove the enum member, or mark it with `// fallow-ignore-unused-members`.',
-  unused_file: 'Delete the file or wire it into the dependency graph (import it from an active module).',
-  circular_dependency: 'Break the cycle by extracting shared types to a separate module or inverting a dependency direction.',
-};
-
 function buildIssueBody(finding, sha, serverUrl, repo) {
-  const { category, name, file, line } = finding;
-  const rule = RULE_LABELS[category] ?? category;
-  const remedy = REMEDIATION[category] ?? 'Remove or document this finding.';
+  const { category: rule, name, file, line } = finding;
+  const remedy = REMEDIATION[rule];
 
   const blobBase = `${serverUrl}/${repo}/blob/${sha ?? 'main'}`;
   const fileLink = line
@@ -222,8 +183,7 @@ _Auto-created by the [code-audit workflow](${serverUrl}/${repo}/actions/workflow
 }
 
 function buildIssueTitle(finding) {
-  const { category, name, file } = finding;
-  const rule = RULE_LABELS[category] ?? category;
+  const { category: rule, name, file } = finding;
   // Trim long file paths to the last two segments
   const shortFile = file.split('/').slice(-2).join('/');
   return `[chore] ${rule} \`${name}\` in ${shortFile}`;
@@ -234,13 +194,13 @@ function buildIssueTitle(finding) {
 // ---------------------------------------------------------------------------
 
 async function main() {
-  const dc = readJson(DEADCODE_JSON);
-  if (!dc) {
-    console.log('No fallow dead-code report found at', DEADCODE_JSON, '— skipping.');
+  const reports = [DEADCODE_JSON, ARCHITECTURE_JSON].map(readJson);
+  if (reports.includes(null)) {
+    console.log('No fallow reports found in', path.dirname(DEADCODE_JSON), '— skipping.');
     process.exit(0);
   }
 
-  const findings = extractFindings(dc);
+  const findings = reports.flatMap(extractFindings);
   console.log(`Found ${findings.length} total dead-code findings.`);
 
   if (WRITE_BASELINE) {
@@ -306,7 +266,6 @@ module.exports = {
   diffFindings,
   buildIssueTitle,
   buildIssueBody,
-  RULE_LABELS,
   REMEDIATION,
 };
 

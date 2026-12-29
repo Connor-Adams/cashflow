@@ -23,7 +23,7 @@ jobs:
           fetch-depth: 0
 
       - name: Run Fallow audit
-        uses: fallow-rs/fallow@e36b983adf074a1382fb1041fa1a40068986a69d # v2
+        uses: fallow-rs/fallow@e36b983adf074a1382fb1041fa1a40068986a69d # v4.0.1
         with:
           command: audit
           # Summary comment is rendered by the ci.yml `code-audit` job (see
@@ -42,15 +42,14 @@ jobs:
           # Blocking gate (Phase 1 "stop the bleeding"). The audit verdict is
           # severity-aware: it fails only on error-tier findings. Severity lives in
           # .fallowrc.json `rules`: dead-code rules are "error" and BLOCK; the
-          # three `complexity-*` rules are "warn" (the backlog is out of scope).
+          # complexity rules are "warn" (the backlog is out of scope).
           # New clones only warn here — fallow has no duplication severity rule —
           # so the duplication gate is the jscpd ceiling in scripts/audit-gate.cjs.
-          # `max-crap` just keeps estimated CRAP scores out of the inline review
-          # comments; on its own it does not stop complexity from blocking, because
-          # cyclomatic and cognitive findings default to "error".
+          # `health.maxCrap` there keeps estimated CRAP scores out of the inline
+          # review comments; on its own it does not stop complexity from blocking,
+          # because cyclomatic and cognitive findings default to "error".
           #
           # CLI version: the action installs whatever package.json's `fallow` spec
           # resolves to on npm, ignoring yarn.lock. Keep that spec EXACT, or CI
           # drifts to a CLI this pinned action may be unable to verify.
-          max-crap: "1000000"
-          fail-on-issues: true
+          findings-gate: true

@@ -15,6 +15,7 @@
  *
  * Sources (already emitted by the `code-audit` job before this step runs):
  *   - reports/fallow-deadcode.json     (`fallow dead-code --format json`)
+ *   - reports/fallow-architecture.json (`fallow architecture --format json`)
  *   - reports/jscpd/jscpd-report.json  (`jscpd --reporters json`)
  *
  * Complexity is deliberately untouched: the 488-finding complexity backlog is
@@ -28,11 +29,13 @@ const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
 const DEADCODE_JSON = path.join(ROOT, 'reports', 'fallow-deadcode.json');
+const ARCHITECTURE_JSON = path.join(ROOT, 'reports', 'fallow-architecture.json');
 const JSCPD_JSON = path.join(ROOT, 'reports', 'jscpd', 'jscpd-report.json');
 
-// The eight dead-code categories that were driven to 0 and must stay at 0.
-// Keys match the snake_case fields of `fallow dead-code --format json`'s
-// `summary` object (same fields scripts/audit-summary.cjs renders). Categories
+// The eight categories that were driven to 0 and must stay at 0. Keys match the
+// snake_case fields of the `summary` object in fallow's JSON reports (same fields
+// scripts/audit-summary.cjs renders). Cycles are in the architecture report, the
+// rest in the dead-code one. Categories
 // fallow can report but that are NOT in the zeroable baseline — unused_enum_members,
 // unresolved_imports, private_type_leaks — are intentionally excluded so the gate
 // only enforces what the remediation cluster actually drove to 0.
@@ -70,22 +73,23 @@ function readJson(file) {
  * Fails *closed*: a missing or unparseable report is a violation, because the
  * gate cannot confirm the baseline holds (a silent empty scan must never pass).
  *
- * @param {{ deadcode: object|null, jscpd: object|null }} reports
+ * @param {{ deadcode: object|null, architecture: object|null, jscpd: object|null }} reports
  * @returns {{ ok: boolean, failures: string[] }}
  */
-function evaluateAudit({ deadcode, jscpd }) {
+function evaluateAudit({ deadcode, architecture, jscpd }) {
   const failures = [];
 
   // --- Dead code: every zeroable category must be 0 ---
-  if (!deadcode || !deadcode.summary) {
+  if (!deadcode?.summary || !architecture?.summary) {
     failures.push(
-      'fallow dead-code report missing or unparseable (reports/fallow-deadcode.json) — cannot confirm baseline',
+      'fallow report missing or unparseable (reports/fallow-deadcode.json, reports/fallow-architecture.json) — cannot confirm baseline',
     );
   } else {
+    const counts = { ...deadcode.summary, ...architecture.summary };
     for (const [key, label] of ZEROABLE_CATEGORIES) {
-      const n = deadcode.summary[key];
-      if (typeof n === 'number' && n > 0) {
-        failures.push(`${label} (${key}) = ${n}, must be 0`);
+      // A count that is not there was not checked, so it cannot pass.
+      if (counts[key] !== 0) {
+        failures.push(`${label} (${key}) = ${counts[key] ?? 'not reported'}, must be 0`);
       }
     }
   }
@@ -108,6 +112,7 @@ function evaluateAudit({ deadcode, jscpd }) {
 function main() {
   const result = evaluateAudit({
     deadcode: readJson(DEADCODE_JSON),
+    architecture: readJson(ARCHITECTURE_JSON),
     jscpd: readJson(JSCPD_JSON),
   });
 
