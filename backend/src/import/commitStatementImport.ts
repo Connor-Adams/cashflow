@@ -9,6 +9,7 @@ import {
 } from '../models';
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { loadAllRules } from './applyRules';
+import { DROPPED_REPEATS_NOTE, findDroppedRepeats } from './droppedRepeats';
 import { findPriorImports, importedElsewhereWarnings, openImportRun } from './importRun';
 import { planCashRows } from './planCashRows';
 import { normalizeSourceRef } from './normalizeSourceRef';
@@ -408,13 +409,43 @@ function isAlreadyFullyImported(
   const inserted = prior.rowCount ?? 0;
   if (inserted <= 0) return false;
   const priorRowsSeen = inserted + (prior.skippedDuplicateCount ?? 0);
-  const parsedRows =
-    preview.transactions.length + preview.investmentActivities.length + preview.holdings.length;
-  return parsedRows <= priorRowsSeen;
+  return parsedRowCount(preview) <= priorRowsSeen;
+}
+
+function parsedRowCount(preview: StatementPreview): number {
+  return (
+    preview.transactions.length + preview.investmentActivities.length + preview.holdings.length
+  );
+}
+
+/**
+ * The part of an already-imported statement still worth importing: the repeat
+ * charges its first import dropped. Null when there are none. A bank feed has no
+ * file to upload again, so it never has any.
+ */
+async function droppedRepeatsOnly(
+  prior: { skippedDuplicateCount?: number | null },
+  preview: StatementPreview,
+  accountId: number,
+): Promise<StatementPreview | null> {
+  if (preview.sourceTier === 'provisional') return null;
+  const repeats = await findDroppedRepeats(
+    accountId,
+    preview.transactions,
+    prior.skippedDuplicateCount,
+  );
+  if (repeats.length === 0) return null;
+  return {
+    ...preview,
+    transactions: repeats,
+    investmentActivities: [],
+    holdings: [],
+    warnings: [...preview.warnings, DROPPED_REPEATS_NOTE],
+  };
 }
 
 export async function commitStatementImport(
-  preview: StatementPreview,
+  statement: StatementPreview,
   userId: number | null,
   householdId: number | null,
   options: CommitStatementImportOptions = {},
@@ -440,6 +471,7 @@ export async function commitStatementImport(
   usedProfileId?: string;
   profileInferred?: boolean;
 }> {
+  let preview = statement;
   // Reconciliation gate FIRST — before the account lookup, before the
   // already-imported short-circuit, before any write. A statement whose
   // arithmetic does not add up must leave no trace at all: no transactions,
@@ -466,7 +498,11 @@ export async function commitStatementImport(
     accountId: account.id,
     statuses: ['success', 'partial'],
   });
-  if (prior && isAlreadyFullyImported(prior, preview)) {
+  const alreadyImported = prior != null && isAlreadyFullyImported(prior, preview);
+  const repeatsOnly = alreadyImported
+    ? await droppedRepeatsOnly(prior, preview, account.id)
+    : null;
+  if (alreadyImported && !repeatsOnly) {
     // Transactions are what this short-circuit exists to suppress, and it
     // still suppresses every one of them. Rate windows are not transactions:
     // they are idempotent reference data keyed by UNIQUE(account_id,
@@ -509,6 +545,14 @@ export async function commitStatementImport(
     };
   }
 
+  // Rows left out because the first import stored them. They count as skipped, so
+  // this run accounts for the whole file the way the first one did.
+  let skippedDuplicates = 0;
+  if (repeatsOnly) {
+    skippedDuplicates = parsedRowCount(preview) - parsedRowCount(repeatsOnly);
+    preview = repeatsOnly;
+  }
+
   const rules = await loadAllRules(account.householdId);
   const amazonOrdersCache = await loadAmazonOrdersCache(account.householdId ?? null);
   const householdAccountIds = await loadHouseholdAccountIds(account.id, account.householdId ?? null);
@@ -521,7 +565,6 @@ export async function commitStatementImport(
   let insertedTransactions = 0;
   let insertedInvestmentActivities = 0;
   let insertedHoldings = 0;
-  let skippedDuplicates = 0;
   /** What this run wants the user to check, besides what the parser found. */
   const planWarnings: string[] =
     preview.usedProfileId === WS_ACTIVITIES_EXPORT_PROFILE

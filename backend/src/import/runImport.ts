@@ -12,6 +12,7 @@ import {
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { upsertAccountCardIdentifier } from '../models/AccountCardIdentifier';
 import { hashContent, rowFingerprint, stableFingerprint } from './fingerprint';
+import { DROPPED_REPEATS_NOTE, findDroppedRepeats } from './droppedRepeats';
 import { findPriorImports, importedElsewhereWarnings, openImportRun } from './importRun';
 import { planCashRows } from './planCashRows';
 import { loadAllRules } from './applyRules';
@@ -218,16 +219,18 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   // but the audit log accumulates noise. Fix: short-circuit when prior exists
   // regardless of rowCount, or treat (status='success', rowCount=0) as
   // "already imported, nothing to do" and update prior.updatedAt instead.
-  if (prior != null && priorRows != null && priorRows > 0) {
-    return {
-      file: name,
-      skipped: true,
-      reason: 'already_imported',
-      contentHash,
-      message:
-        'This file was already imported. Change the CSV or clear duplicate import history to try again.',
-    };
-  }
+  const alreadyImported = prior != null && priorRows != null && priorRows > 0;
+  const alreadyImportedResult: Record<string, unknown> = {
+    file: name,
+    skipped: true,
+    reason: 'already_imported',
+    contentHash,
+    message:
+      'This file was already imported. Change the CSV or clear duplicate import history to try again.',
+  };
+  // The one thing a second import of a file may add is a repeat charge the first
+  // one dropped, and it can only have dropped one if it skipped something.
+  if (alreadyImported && !prior.skippedDuplicateCount) return alreadyImportedResult;
 
   // Delegate PDF files to parseStatementFile + commitStatementImport.
   // Note: /api/import/upload calls importCsvFile directly (not parseStatementFile), so PDF
@@ -237,12 +240,13 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
     if (Number.isNaN(chosenAccountId)) {
       return { file: name, skipped: true, reason: 'invalid_account', error: 'Invalid accountId for PDF' };
     }
-    return importThroughStatementParser(opts, {
+    const result = await importThroughStatementParser(opts, {
       fileName: name,
       contentHash,
       accountId: chosenAccountId,
       failure: { batchLabel: 'pdf-parse-error', reason: 'pdf_parse_error' },
     });
+    return alreadyImported && result.inserted === 0 ? alreadyImportedResult : result;
   }
 
   const rules = await loadAllRules(opts.householdId);
@@ -394,12 +398,13 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   if (isActivitiesExportHeaders(headers)) {
     // None of the CSV profiles below fit this format, which holds trades and
     // dividends for several accounts rather than one account's cash rows.
-    return importThroughStatementParser(opts, {
+    const result = await importThroughStatementParser(opts, {
       fileName: name,
       contentHash,
       accountId: account.id,
       failure: { batchLabel: 'parse-error', reason: 'parse_error' },
     });
+    return alreadyImported && result.inserted === 0 ? alreadyImportedResult : result;
   }
 
   const defaultCurrency =
@@ -424,7 +429,7 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   // decide how ambiguous ones ('03/04') parse instead of per-row fallback.
   const dateOrdering = inferCsvDateOrdering(records, headers, profileId);
 
-  const mappedRows = records.flatMap((row, i) => {
+  const parsedRows = records.flatMap((row, i) => {
     const mapped = mapCsvRow(row, headers, profileId, defaultCurrency, dateOrdering);
     if ('error' in mapped) {
       rowErrors += 1;
@@ -436,6 +441,13 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   });
   /** What this run wants the user to check. */
   const planWarnings: string[] = importedElsewhereWarnings(elsewhere);
+  let mappedRows = parsedRows;
+  if (alreadyImported) {
+    mappedRows = await findDroppedRepeats(account.id, parsedRows, prior.skippedDuplicateCount);
+    if (mappedRows.length === 0) return alreadyImportedResult;
+    skippedDup = parsedRows.length - mappedRows.length;
+    planWarnings.push(DROPPED_REPEATS_NOTE);
+  }
   let nearDuplicateNotes: string[] = [];
 
   await sequelize.transaction(async (t) => {
