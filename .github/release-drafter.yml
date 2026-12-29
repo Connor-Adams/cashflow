@@ -90,7 +90,7 @@ autolabeler:
     title:
       - '/^(\[codex\]\s+)?[a-z]+(\(.+\))?!:/'
 
-change-template: '- $TITLE (#$NUMBER) by @$AUTHOR'
+change-template: '- $CHANGE_TITLE ($CHANGE_REFERENCE) by $CHANGE_AUTHORS'
 change-title-escapes: '\<*_&'
 
 template: |
