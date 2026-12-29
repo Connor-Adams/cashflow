@@ -4,6 +4,7 @@ import type { SurplusPayoffVsInvest } from '@/types/api'
 
 function pvi(over: Partial<SurplusPayoffVsInvest> = {}): SurplusPayoffVsInvest {
   return {
+    amount: 1000,
     interestSaved: 300,
     investGain: 800,
     assumedAnnualReturnRate: 0.05,
@@ -28,7 +29,7 @@ describe('payoffVsInvestSentence', () => {
       pvi({ recommendation: 'payoff', interestSaved: 900, investGain: 400 }),
       'CAD',
     )
-    expect(s).toMatch(/^Paying down debt saves ~/)
+    expect(s).toMatch(/^Paying \$1,000\.00 off your debt saves ~\$900\.00 in interest over 10 years/)
     expect(s).toContain('in interest')
     expect(s).toContain('more than')
   })
@@ -38,7 +39,7 @@ describe('payoffVsInvestSentence', () => {
       pvi({ recommendation: 'invest', interestSaved: 200, investGain: 900 }),
       'CAD',
     )
-    expect(s).toMatch(/^Invested at 5%, this surplus could grow ~/)
+    expect(s).toMatch(/^Invested at 5%, \$1,000\.00 could grow ~\$900\.00 over 10 years/)
     expect(s).toContain('vs. ~')
   })
 

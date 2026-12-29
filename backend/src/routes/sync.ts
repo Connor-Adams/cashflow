@@ -14,7 +14,7 @@
  * inside a `bundle` field. The browser decodes/encodes base64 natively
  * and the user downloads the JSON file directly.
  */
-import { Router, type Request } from 'express';
+import { Router, type Request, type RequestHandler } from 'express';
 import { currentAuth } from '../auth/middleware';
 import { isHouseholdOwner } from '../auth/scope';
 import { sequelize, SyncBackup } from '../models';
@@ -27,6 +27,7 @@ import {
 } from '../sync/bundleFormat';
 import { buildBundle } from '../sync/buildBundle';
 import { restoreBundle } from '../sync/restoreBundle';
+import { largeJsonBody } from '../http/jsonBody';
 import { aiSuggestLimiter } from './aiRateLimit';
 
 const router = Router();
@@ -34,6 +35,9 @@ const router = Router();
 const BUNDLE_ENVELOPE_VERSION = 1;
 const MIN_PASSPHRASE_LEN = 8;
 const MAX_BUNDLE_BYTES = 25 * 1024 * 1024; // 25 MB cap to prevent OOM
+/** Body parser for the restore routes: whatever /backup may hand out must fit,
+ *  plus the passphrase and JSON around it. */
+const restoreBody = largeJsonBody(MAX_BUNDLE_BYTES + 64 * 1024);
 
 function validatePassphrase(value: unknown): string {
   if (typeof value !== 'string' || value.length < MIN_PASSPHRASE_LEN) {
@@ -61,18 +65,20 @@ function badRequest(message: string): Error & { status: number } {
  * already reach — it just folds the gate onto the canonical helper. (#836's AC
  * said strictly role==='owner'; #816's superadmin carve-out supersedes it.)
  *
- * Throwing a 403 here keeps the gate at the very top of each handler, before
- * any passphrase validation, decryption, or destructive table scan runs.
+ * A middleware rather than a check inside the handlers, so that it also runs
+ * before the restore routes parse their large body.
  */
-function requireOwner(req: Request): void {
-  if (!isHouseholdOwner(req)) {
-    const e = new Error('Only the household owner can back up or restore data') as Error & {
-      status: number;
-    };
-    e.status = 403;
-    throw e;
+const requireOwner: RequestHandler = (req, _res, next) => {
+  if (isHouseholdOwner(req)) {
+    next();
+    return;
   }
-}
+  const e = new Error('Only the household owner can back up or restore data') as Error & {
+    status: number;
+  };
+  e.status = 403;
+  next(e);
+};
 
 /**
  * POST /api/sync/backup { passphrase }
@@ -81,10 +87,9 @@ function requireOwner(req: Request): void {
  * user-supplied passphrase, records a row in sync_backups, and
  * returns the base64 bundle + metadata.
  */
-router.post('/backup', aiSuggestLimiter, async (req, res, next) => {
+router.post('/backup', aiSuggestLimiter, requireOwner, async (req, res, next) => {
   try {
     const auth = currentAuth(req);
-    requireOwner(req);
     const passphrase = validatePassphrase(req.body?.passphrase);
 
     const payload = await buildBundle(sequelize, {
@@ -155,9 +160,8 @@ function decryptRequestBundle(req: Request): { bundle: string; payload: BundlePa
  * WITHOUT writing anything. UI uses this to confirm the user picked
  * the right file before they commit.
  */
-router.post('/restore/preview', aiSuggestLimiter, async (req, res, next) => {
+router.post('/restore/preview', aiSuggestLimiter, requireOwner, restoreBody, async (req, res, next) => {
   try {
-    requireOwner(req);
     const { bundle, payload } = decryptRequestBundle(req);
 
     const stats = bundleStats(bundle, payload);
@@ -199,10 +203,9 @@ function validateRestoreMode(value: unknown): void {
  * empty (restoreBundle refuses otherwise). `mode` is optional and may only be
  * 'merge'. Records a row in sync_backups for audit.
  */
-router.post('/restore', aiSuggestLimiter, async (req, res, next) => {
+router.post('/restore', aiSuggestLimiter, requireOwner, restoreBody, async (req, res, next) => {
   try {
     const auth = currentAuth(req);
-    requireOwner(req);
     validateRestoreMode(req.body?.mode);
     const { bundle, payload } = decryptRequestBundle(req);
 

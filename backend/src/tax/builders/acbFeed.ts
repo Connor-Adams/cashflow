@@ -155,9 +155,13 @@ export async function loadAcbFeed(
       const tradeDate = a.tradeDate as unknown as string;
       let amount = a.amount != null ? Number(a.amount) : null;
       let fees = a.fees != null ? Number(a.fees) : null;
+      let cashComponent = a.cashComponent != null ? Number(a.cashComponent) : null;
       if (currency !== 'CAD') {
         if (amount != null) amount = (await toCad(D(amount), currency, tradeDate)).toNumber();
         if (fees != null) fees = (await toCad(D(fees), currency, tradeDate)).toNumber();
+        if (cashComponent != null) {
+          cashComponent = (await toCad(D(cashComponent), currency, tradeDate)).toNumber();
+        }
       }
       acbInput.push({
         id: a.id as number,
@@ -170,7 +174,7 @@ export async function loadAcbFeed(
         splitRatio: a.splitRatio != null ? Number(a.splitRatio) : null,
         costBasisAllocationPct:
           a.costBasisAllocationPct != null ? Number(a.costBasisAllocationPct) : null,
-        cashComponent: a.cashComponent != null ? Number(a.cashComponent) : null,
+        cashComponent,
         recipientSecurityId: a.recipientSecurityId ?? null,
       });
     }

@@ -159,6 +159,12 @@ export type StatementPreview = {
   sourceTier?: 'provisional' | 'authoritative';
   headers?: string[];
   transactions: NormalizedCashTransaction[];
+  /**
+   * SimpleFIN rows the sync holds back because a statement covers their dates.
+   * Never inserted. They are passed along so that each still accounts for its
+   * own statement line when the others are matched (planCashRows).
+   */
+  coveredTransactions?: NormalizedCashTransaction[];
   investmentActivities: NormalizedInvestmentActivity[];
   holdings: NormalizedHoldingSnapshot[];
   warnings: string[];

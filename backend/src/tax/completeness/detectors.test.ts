@@ -60,6 +60,8 @@ function healthy(over: Partial<CompletenessContext> = {}): CompletenessContext {
     },
     // `asOfYear = N` is consumed by year N+1, so a healthy 2026 return reads 2025.
     carryforwardYears: [2025],
+    holdsRrsp: false,
+    rrspRoomEntered: true,
     slipTypes: ['T5'],
     unreconciledSlips: [],
     unverifiedEligibility: [],
@@ -364,6 +366,28 @@ test('carryforwards not rolled: detected when last year is missing', () => {
 
 test('carryforwards not rolled: silent when last year is present', () => {
   assert.deepEqual(kinds(healthy({ carryforwardYears: [2024, 2025] })), []);
+});
+
+test('RRSP room never entered: detected when last year was worked out from nothing', () => {
+  const ctx = healthy({ holdsRrsp: true, rrspRoomEntered: false });
+  const item = only(ctx, 'rrsp_room_never_entered');
+  assert.equal(item.amount, null, 'the missing room is not known');
+  assert.equal(item.fix.surface, 'carryforwards');
+});
+
+test('RRSP room never entered: a contribution counts even with no RRSP account here', () => {
+  const rrspContribs = [{ amount: D('500') }] as unknown as TaxYearFacts['rrspContribs'];
+  only(healthy({ rrspRoomEntered: false, facts: facts({ rrspContribs }) }), 'rrsp_room_never_entered');
+});
+
+test('RRSP room never entered: silent without an RRSP, and once the limit is entered', () => {
+  assert.deepEqual(kinds(healthy({ rrspRoomEntered: false })), []);
+  assert.deepEqual(kinds(healthy({ holdsRrsp: true, rrspRoomEntered: true })), []);
+});
+
+test('RRSP room never entered: leaves a missing year to the carryforwards item', () => {
+  const ctx = healthy({ holdsRrsp: true, rrspRoomEntered: false, carryforwardYears: [2024] });
+  assert.deepEqual(kinds(ctx), ['carryforwards_not_rolled']);
 });
 
 test('projected rates: detected for a projected table', () => {

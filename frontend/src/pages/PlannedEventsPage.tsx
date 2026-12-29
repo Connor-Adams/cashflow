@@ -23,6 +23,7 @@ import {
   buildInput,
   buildPatch,
   emptyForm,
+  forOccurrence,
   rowToForm,
   statusLabel,
   typeLabel,
@@ -200,9 +201,10 @@ export function PlannedEventsPage() {
       })
       return
     }
+    const row = events.find((ev) => ev.id === editId)
     setEditSaving(true)
     try {
-      await putPlannedEvent(editId, patch)
+      await putPlannedEvent(editId, row ? forOccurrence(patch, row, row.expectedDate) : patch)
       cancelEdit()
       await loadEvents()
       showToast({ title: 'Planned event updated', variant: 'success' })

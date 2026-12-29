@@ -24,8 +24,7 @@ const FIX_TARGETS: Record<CompletenessFixSurface, { tab?: string; href?: string 
   securities: { href: '/portfolio' },
   // No duplicate-review surface exists yet; part 1b ships a script, not a page.
   duplicates: null,
-  // No carryforward editor exists; the roll happens via ?roll=true on the return.
-  carryforwards: null,
+  carryforwards: { tab: 'slips' },
   rates: null,
 }
 

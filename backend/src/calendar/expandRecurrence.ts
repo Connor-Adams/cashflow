@@ -181,7 +181,7 @@ function parseRule(rule: string): RruleParts {
  * - any FREQ recognised but with no occurrences in window → []
  * - runaway rule (DAILY * 100y) → capped at MAX_OCCURRENCES to be safe
  */
-export function expandRecurrence(
+export function expandCalendarRecurrence(
   rule: string | null | undefined,
   anchorDate: string,
   windowStart: string,

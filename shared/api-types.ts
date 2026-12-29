@@ -2493,6 +2493,16 @@ export interface CompletenessReportDto {
   gaps: CompletenessItemDto[]
 }
 
+/** A balance at the end of `asOfYear`, which the next year's return opens on. */
+export interface CarryforwardDto {
+  id: number
+  kind: string
+  asOfYear: number
+  amount: string
+  /** Typed in from a tax document, or worked out by closing the year. */
+  source: 'entered' | 'rolled'
+}
+
 /** The personal T1 / corp T2 return as the scenario and return routes serve it. */
 export interface TaxReturnDto {
   cached: boolean
@@ -2599,4 +2609,39 @@ export interface TaxOutlookDto {
   provenanceWarnings: string[]
   obligation: InstalmentObligationDto
   forward: ForwardViewDto
+}
+
+/** #654 — the top active goal the surplus could be put toward, or null. */
+export type SurplusTopGoal = {
+  id: number
+  name: string
+  currency: string
+}
+
+/** #654 — recommendation from the payoff-vs-invest comparison. */
+export type SurplusRecommendation = 'payoff' | 'invest' | 'tie'
+
+/** #654 — static "pay off debt vs. invest the surplus" comparison. */
+export type SurplusPayoffVsInvest = {
+  /** The money both sides are about: the surplus, up to what is owed. */
+  amount: number
+  /** Interest avoided over the horizon by paying `amount` off the debts today. */
+  interestSaved: number
+  /** Growth from investing `amount` once over the same horizon. */
+  investGain: number
+  assumedAnnualReturnRate: number
+  horizonYears: number
+  recommendation: SurplusRecommendation
+}
+
+/**
+ * #654 — the actionable surplus block. Safe-to-spend is already net of the
+ * minimum buffer, so `amount` (max(0, value)) is genuinely spendable beyond it.
+ */
+export type Surplus = {
+  amount: number
+  buffer: number
+  topGoal: SurplusTopGoal | null
+  /** null without a surplus, or without a debt that has an interest rate, in this currency. */
+  payoffVsInvest: SurplusPayoffVsInvest | null
 }

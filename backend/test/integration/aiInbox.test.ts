@@ -14,6 +14,7 @@ let authed: ReturnType<typeof request.agent>;
 let regularAgent: ReturnType<typeof request.agent>;
 let householdId: number;
 let otherHouseholdId: number;
+let otherUserId: number;
 let testDb: PgTestDb;
 
 before(async () => {
@@ -44,6 +45,7 @@ before(async () => {
     passwordSalt: pwd.salt,
     passwordParams: pwd.params,
   });
+  otherUserId = otherUser.id;
   const otherHousehold = await Household.create({ name: 'Other Household' });
   otherHouseholdId = otherHousehold.id;
   await HouseholdMember.create({ householdId: otherHouseholdId, userId: otherUser.id, role: 'owner' });
@@ -209,7 +211,7 @@ test('GET /api/ai/inbox scopes by household', async () => {
     fingerprint: 'inbox:other-household', metadata: null, detectedAt: new Date(),
   });
   const ownAudit = await AiSuggestion.create({
-    householdId: otherHouseholdId, userId: null, kind: 'transaction_audit',
+    householdId: otherHouseholdId, userId: otherUserId, kind: 'transaction_audit',
     status: 'suggested', inputSnapshot: {}, output: { issues: [{ id: 1 }] },
   } as never);
   // regularAgent belongs to otherHouseholdId and is not superadmin, so it should only see

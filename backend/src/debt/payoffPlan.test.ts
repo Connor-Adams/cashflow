@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import {
   computePayoffPlan,
   comparePayoff,
+  interestAvoidedByLumpSum,
   payoffOrder,
   type PayoffDebtInput,
 } from './payoffPlan.js';
@@ -190,4 +191,45 @@ test('empty debt list returns an empty, non-stalled plan', () => {
   assert.deepEqual(plan.order, []);
   assert.deepEqual(plan.months, []);
   assert.deepEqual(plan.scheduledPayments, []);
+});
+
+const CARD: PayoffDebtInput = { id: 1, name: 'Card', balance: 8000, apr: 22.99, minimumPayment: 200 };
+
+test('interestAvoidedByLumpSum: one debt saves the difference between the two schedules', () => {
+  const interest = (balance: number) => computePayoffPlan({
+    debts: [{ ...CARD, balance }], strategy: 'avalanche', extraMonthlyPayment: 0,
+  }).totalInterest;
+  const saved = interestAvoidedByLumpSum([CARD], 2000, 120);
+  assert.equal(saved, Math.round((interest(8000) - interest(6000)) * 100) / 100);
+  assert.ok(saved > 4000, `paying $2,000 off a 22.99% card avoids thousands, got ${saved}`);
+});
+
+test('interestAvoidedByLumpSum: goes to the highest rate first, then the next debt', () => {
+  const small: PayoffDebtInput = { id: 2, name: 'Store card', balance: 500, apr: 29.99, minimumPayment: 50 };
+  const loan: PayoffDebtInput = { id: 3, name: 'Loan', balance: 5000, apr: 8, minimumPayment: 100 };
+  const total = (debts: PayoffDebtInput[]) => computePayoffPlan({
+    debts, strategy: 'avalanche', extraMonthlyPayment: 0,
+  }).totalInterest;
+  const expected = total([loan, CARD, small])
+    - total([loan, { ...CARD, balance: 6500 }, { ...small, balance: 0 }]);
+  assert.ok(Math.abs(interestAvoidedByLumpSum([loan, CARD, small], 2000, 600) - expected) < 0.01);
+});
+
+test('interestAvoidedByLumpSum: counts only interest inside the horizon', () => {
+  const year = interestAvoidedByLumpSum([CARD], 2000, 12);
+  assert.ok(year > 400 && year < 600, `about a year of 22.99% on $2,000, got ${year}`);
+  assert.ok(year < interestAvoidedByLumpSum([CARD], 2000, 120));
+});
+
+test('interestAvoidedByLumpSum: a missing or too-small minimum does not compound the debt', () => {
+  // No minimum on file: assume the interest is at least being paid, so $2,000
+  // avoids 22.99% simple interest a year rather than ten years of compounding.
+  const saved = interestAvoidedByLumpSum([{ ...CARD, minimumPayment: 0 }], 2000, 120);
+  assert.ok(Math.abs(saved - 2000 * 0.2299 * 10) < 10, `got ${saved}`);
+});
+
+test('interestAvoidedByLumpSum: clearing the debt saves all of its interest', () => {
+  const all = interestAvoidedByLumpSum([CARD], 50_000, 600);
+  const total = computePayoffPlan({ debts: [CARD], strategy: 'avalanche', extraMonthlyPayment: 0 }).totalInterest;
+  assert.equal(all, total);
 });

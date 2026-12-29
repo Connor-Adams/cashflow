@@ -7,7 +7,7 @@
  * payload. The codec in bundleFormat.ts then wraps it with PBKDF2 +
  * AES-256-GCM.
  */
-import { QueryTypes, type Sequelize } from 'sequelize';
+import { QueryTypes, Transaction, type Sequelize } from 'sequelize';
 import { BUNDLE_SCHEMA_VERSION, type BundlePayload } from './bundleFormat';
 import { TABLES } from './tables';
 
@@ -34,18 +34,26 @@ export async function buildBundle(
     throw new Error('buildBundle requires a positive integer householdId');
   }
 
+  // One snapshot for all tables. With a separate snapshot per SELECT, an import
+  // that commits in between leaves transactions in the bundle whose account is
+  // not, and such a bundle cannot be restored.
   const tables: Record<string, unknown[]> = {};
-  for (const spec of TABLES) {
-    const cols = spec.columns.map((c) => `"${c}"`).join(', ');
-    const rows = await sequelize.query<Record<string, unknown>>(
-      `SELECT ${cols} FROM "${spec.table}" WHERE "household_id" = :hid`,
-      {
-        replacements: { hid: householdId },
-        type: QueryTypes.SELECT,
-      },
-    );
-    tables[spec.table] = rows;
-  }
+  await sequelize.transaction(
+    { isolationLevel: Transaction.ISOLATION_LEVELS.REPEATABLE_READ },
+    async (transaction) => {
+      for (const spec of TABLES) {
+        const cols = spec.columns.map((c) => `"${c}"`).join(', ');
+        tables[spec.table] = await sequelize.query<Record<string, unknown>>(
+          `SELECT ${cols} FROM "${spec.table}" WHERE "household_id" = :hid ORDER BY "id"`,
+          {
+            replacements: { hid: householdId },
+            type: QueryTypes.SELECT,
+            transaction,
+          },
+        );
+      }
+    },
+  );
 
   return {
     schemaVersion: BUNDLE_SCHEMA_VERSION,

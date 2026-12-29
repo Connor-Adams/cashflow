@@ -60,6 +60,20 @@ export async function getJson<T>(path: string): Promise<T> {
   return parseJson<T>(r)
 }
 
+/**
+ * GET a generated file such as an export. The content type is checked because a
+ * request that misses the API is answered by the web host with the app's own
+ * page and status 200, which would otherwise be saved as the user's file.
+ */
+export async function getFile(path: string, contentType: string): Promise<Blob> {
+  const r = await fetch(`${apiBase()}${path}`, { credentials: 'include', cache: 'no-store' })
+  if (!r.ok) throw await apiError(r, path)
+  if (!r.headers.get('content-type')?.toLowerCase().startsWith(contentType)) {
+    throw new ApiError('The server did not return the exported file.', r.status, path, null)
+  }
+  return r.blob()
+}
+
 export async function postJson<T>(path: string, body?: unknown): Promise<T> {
   const r = await fetch(`${base}${path}`, {
     method: 'POST',

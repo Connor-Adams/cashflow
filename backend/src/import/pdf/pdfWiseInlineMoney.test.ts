@@ -158,3 +158,48 @@ test('Wise three-line layout still parses (older statements)', () => {
   assert.deepEqual(result.parseErrors, []);
   assert.equal(result.transactions[0].amount, -14223.53);
 });
+
+// A payment with a file attached is listed a second time under a "Download
+// attachments" heading after the last transaction. The entry is a link, with a
+// "·" where a transaction line has "|", and carries no amount.
+test('Wise attachments: a link repeating an imported transaction is not an unreadable row', () => {
+  const result = wiseStatementParser.parse(
+    [
+      ...usdStmtHeader(),
+      mk(' Sent money to Carta   -757.73   42.27'),
+      mk(' 9 October 2026 | Transaction: TRANSFER-2300000001'),
+      mk(' Download attachments'),
+      mk(' 9 October 2026 ·   Transaction: TRANSFER-2300000001'),
+    ],
+    { defaultCurrency: 'USD' },
+  );
+  assert.deepEqual(result.parseErrors, []);
+  assert.equal(result.transactions.length, 1);
+  assert.equal(result.transactions[0].amount, -757.73);
+});
+
+test('Wise attachments: a link to a transaction that was not imported is still reported', () => {
+  const result = wiseStatementParser.parse(
+    [
+      ...usdStmtHeader(),
+      mk(' Download attachments'),
+      mk(' 9 October 2026 ·   Transaction: TRANSFER-2300000001'),
+    ],
+    { defaultCurrency: 'USD' },
+  );
+  assert.equal(result.transactions.length, 0);
+  assert.equal(result.parseErrors?.length, 1);
+});
+
+test('Wise attachments: the heading does not leak into a later description', () => {
+  const result = wiseStatementParser.parse(
+    [
+      ...usdStmtHeader(),
+      mk(' Download attachments'),
+      mk(' Sent money to Carta   -757.73   42.27'),
+      mk(' 9 October 2026 | Transaction: TRANSFER-2300000001'),
+    ],
+    { defaultCurrency: 'USD' },
+  );
+  assert.equal(result.transactions[0].merchantRaw, 'Sent money to Carta');
+});

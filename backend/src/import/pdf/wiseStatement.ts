@@ -27,6 +27,10 @@ import { parseLongDate, parseMoney } from './dateHelpers';
  *   Header row:   "Account Holder    Account number    Institution number"
  *                 (or "… IBAN  Swift/BIC" for EUR/GBP). Column labels are
  *                 followed by an aligned value row that splits on 2+ spaces.
+ *                 After Wise moves a balance to new bank details the header
+ *                 instead carries a "Current" and a "Previous" block whose
+ *                 columns interleave with the address, so the account number
+ *                 sits several lines below the holder (seen 2026-12).
  *   Section:      starts at "<CCY> on <date> [GMT-04:00]    <amt> <CCY>"
  *   Columns:      Description | Incoming | Outgoing | Amount (running balance)
  *
@@ -54,6 +58,10 @@ import { parseLongDate, parseMoney } from './dateHelpers';
  * Page breaks can split a 3-line block across pages — the walker treats lines
  * as a flat stream and ignores page footers (`ref:... N / N`).
  *
+ * Payments with a file attached are listed again after the last transaction,
+ * under "Download attachments", as "<date> · Transaction: <TXNID>" links with
+ * no amount. They repeat transactions already read and are skipped.
+ *
  * TXNID forms: `TRANSFER-12345`, `BALANCE-12345`, `CARD-12345`,
  * `BANK_DETAILS_ORDER_CHECKOUT-invoice-12345`. Used as `sourceReference` for
  * dedup and (for `BALANCE-*` IDs) FX-pair linking across the matching USD/CAD
@@ -74,13 +82,16 @@ const DATE_TXNID_RE =
   /^(\d{1,2}\s+[A-Z][a-z]+\s+\d{4}|[A-Z][a-z]+\s+\d{1,2},\s+\d{4})\s+.*?Transaction:\s+([A-Z_]+(?:-[a-z]+)*-\d+)(?:\s+Reference:\s+(\S+))?/;
 const MONEY_TOKEN_RE = /^-?[\d,]+\.\d{2}$/;
 const MONEY_GLOBAL_RE = /-?[\d,]+\.\d{2}/g;
+const ATTACHMENTS_HEADING_RE = /^Download attachments$/i;
 const PAGE_FOOTER_RE = /^ref:[a-f0-9-]+\s+\d+\s*\/\s*\d+$/;
 const FOOTER_HINTS = [
   /money service business/i,
   /wise\.com\/help/i,
   /FINTRAC/i,
 ];
-const ACCOUNT_NUMBER_RE = /\b\d{10,15}\b/;
+// Wise's newer Canadian account numbers are 9 digits; the older ones are 12.
+const ACCOUNT_NUMBER_RE = /\b\d{9,15}\b/;
+const PREVIOUS_DETAILS_RE = /^Previous$/i;
 
 /**
  * Return the space-stripped IBAN if `token` is one (EUR/GBP Wise accounts are
@@ -123,28 +134,59 @@ function isLikelyDescription(text: string): boolean {
   return true;
 }
 
-function parseHolderAndAccountNumber(
-  lines: PdfLine[],
-): { holder: string | null; accountNumber: string | null } {
-  for (let i = 0; i < lines.length; i++) {
-    if (!ACCOUNT_HOLDER_LABEL_RE.test(lines[i].text)) continue;
-    for (let j = i + 1; j < lines.length && j <= i + 4; j++) {
-      const text = lines[j].text.trim();
-      if (!text) continue;
-      const tokens = text.split(/\s{2,}/).map((t) => t.trim()).filter(Boolean);
-      const numericToken = tokens.find((t) => ACCOUNT_NUMBER_RE.test(t));
-      const accountNumber = numericToken
-        ? (ACCOUNT_NUMBER_RE.exec(numericToken)?.[0] ?? null)
-        : (tokens.map(cleanIban).find(Boolean) ?? null);
-      const holderToken = tokens.find(
-        (t) => !ACCOUNT_NUMBER_RE.test(t) && !/^\d+$/.test(t) && !cleanIban(t),
-      );
-      if (accountNumber || holderToken) {
-        return { holder: holderToken ?? null, accountNumber };
-      }
-    }
+function columnTokens(text: string): string[] {
+  return text.trim().split(/\s{2,}/).map((t) => t.trim()).filter(Boolean);
+}
+
+/** The account number (or IBAN) among a line's column tokens, if it has one. */
+function accountNumberIn(tokens: string[]): string | null {
+  const numericToken = tokens.find((t) => ACCOUNT_NUMBER_RE.test(t));
+  if (numericToken) return ACCOUNT_NUMBER_RE.exec(numericToken)?.[0] ?? null;
+  return tokens.map(cleanIban).find(Boolean) ?? null;
+}
+
+/** The holder name: the first non-numeric token in the lines under the label. */
+function holderBelow(lines: PdfLine[], labelIndex: number): string | null {
+  for (let j = labelIndex + 1; j < lines.length && j <= labelIndex + 4; j++) {
+    const holder = columnTokens(lines[j].text).find(
+      (t) => !ACCOUNT_NUMBER_RE.test(t) && !/^\d+$/.test(t) && !cleanIban(t),
+    );
+    if (holder) return holder;
   }
-  return { holder: null, accountNumber: null };
+  return null;
+}
+
+/**
+ * Read the holder and account number(s) from the bank-details block, which runs
+ * from the "Account Holder" label to the first balance line. The first number
+ * is the account's own; the first one under a "Previous" heading is the number
+ * it had before Wise moved it. Both layouts in the file header are covered: the
+ * value may share the holder's line or sit several lines below it.
+ */
+function parseHolderAndAccountNumber(lines: PdfLine[]): {
+  holder: string | null;
+  accountNumber: string | null;
+  previousAccountNumber: string | null;
+} {
+  const labelIndex = lines.findIndex((l) => ACCOUNT_HOLDER_LABEL_RE.test(l.text));
+  if (labelIndex < 0) return { holder: null, accountNumber: null, previousAccountNumber: null };
+
+  let accountNumber: string | null = null;
+  let previousAccountNumber: string | null = null;
+  let inPrevious = false;
+  for (let j = labelIndex + 1; j < lines.length; j++) {
+    const text = lines[j].text.trim();
+    if (BALANCE_HEADER_RE.test(text)) break;
+    if (PREVIOUS_DETAILS_RE.test(text)) {
+      inPrevious = true;
+      continue;
+    }
+    const found = accountNumberIn(columnTokens(text));
+    if (!found) continue;
+    if (inPrevious) previousAccountNumber ??= found;
+    else accountNumber ??= found;
+  }
+  return { holder: holderBelow(lines, labelIndex), accountNumber, previousAccountNumber };
 }
 
 export function parseWiseStatementHeader(lines: PdfLine[]): PdfStatementHeader {
@@ -177,7 +219,7 @@ export function parseWiseStatementHeader(lines: PdfLine[]): PdfStatementHeader {
     throw new Error('Wise header: could not parse statement period');
   }
 
-  const { holder, accountNumber } = parseHolderAndAccountNumber(lines);
+  const { holder, accountNumber, previousAccountNumber } = parseHolderAndAccountNumber(lines);
   if (!accountNumber) {
     throw new Error('Wise header: could not find account number');
   }
@@ -185,6 +227,7 @@ export function parseWiseStatementHeader(lines: PdfLine[]): PdfStatementHeader {
 
   return {
     accountSuffix,
+    previousAccountSuffix: previousAccountNumber?.slice(-4),
     productLabel: `Wise ${currency}`,
     accountType: 'checking',
     periodStart,
@@ -264,6 +307,18 @@ function extractAmountFromInline(
   return Number.isFinite(signed) ? signed : null;
 }
 
+/**
+ * True for the "Download attachments" heading and for a link under it to a
+ * transaction already in `rows`. A link to one that is NOT in `rows` stays
+ * unmatched, so a transaction the walker missed is still reported.
+ */
+function isAttachmentLine(text: string, rows: WiseRow[]): boolean {
+  if (ATTACHMENTS_HEADING_RE.test(text)) return true;
+  if (!/·\s*Transaction:/.test(text)) return false;
+  const sourceReference = DATE_TXNID_RE.exec(text)?.[2];
+  return rows.some((r) => r.sourceReference === sourceReference);
+}
+
 export function parseWiseStatementBody(
   lines: PdfLine[],
 ): { rows: WiseRow[]; parseErrors: ParseErrors } {
@@ -283,6 +338,7 @@ export function parseWiseStatementBody(
     if (isPageFooter(text)) continue;
     if (isColumnHeader(text)) continue;
     if (BALANCE_HEADER_RE.test(text)) continue;
+    if (isAttachmentLine(text, rows)) continue;
 
     const dateIdMatch = DATE_TXNID_RE.exec(text);
     if (dateIdMatch) {

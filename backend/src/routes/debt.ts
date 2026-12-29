@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import {
   Account,
   LiabilityAccount,
@@ -6,7 +6,7 @@ import {
   PlannedEvent,
 } from '../models';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere } from '../auth/scope';
+import { householdWhere, visibleAccountWhere } from '../auth/scope';
 import {
   computePayoffPlan,
   comparePayoff,
@@ -35,6 +35,12 @@ function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
+/** The household's liabilities, minus the other members' private accounts. */
+function loadVisibleLiabilities(req: Request, asOf: string): Promise<LiabilityRow[]> {
+  const { household } = currentAuth(req);
+  return loadLiabilities(household.id, asOf, undefined, visibleAccountWhere(req));
+}
+
 type ValidationResult<T> =
   | { ok: true; value: T }
   | { ok: false; status: number; error: string };
@@ -45,9 +51,8 @@ type ValidationResult<T> =
 
 router.get('/', async (req, res, next) => {
   try {
-    const { household } = currentAuth(req);
     const asOf = todayIso();
-    const liabilities = await loadLiabilities(household.id, asOf);
+    const liabilities = await loadVisibleLiabilities(req, asOf);
 
     let extraMonthlyPayment = 0;
     if (req.query.extraMonthlyPayment !== undefined && req.query.extraMonthlyPayment !== '') {
@@ -145,7 +150,7 @@ router.put('/accounts/:accountId', async (req, res, next) => {
       return;
     }
 
-    const account = await Account.findOne({ where: { id: accountId, ...householdWhere(req) } });
+    const account = await Account.findOne({ where: { id: accountId, ...visibleAccountWhere(req) } });
     if (!account) {
       res.status(404).json({ error: 'Account not found' });
       return;
@@ -268,8 +273,37 @@ function validateScenarioInput(raw: Record<string, unknown>): ValidationResult<S
   };
 }
 
+/**
+ * The stored payload minus the debts the caller may not see. It snapshots every
+ * liability by name and balance, and scenarios are listed to the whole
+ * household, so the private ones have to be taken out on the way back.
+ */
+function visiblePayload(payloadJson: string | null, visibleAccountIds: Set<number>): string | null {
+  if (!payloadJson) return null;
+  try {
+    const { liabilities, ...rest } = JSON.parse(payloadJson) as {
+      liabilities?: Array<{ accountId: number }>;
+    };
+    if (!Array.isArray(liabilities)) return JSON.stringify(rest);
+    const visible = liabilities.filter((l) => visibleAccountIds.has(l.accountId));
+    return JSON.stringify({ ...rest, liabilities: visible });
+  } catch {
+    return null;
+  }
+}
+
+async function loadVisibleAccountIds(req: Request): Promise<Set<number>> {
+  const { household } = currentAuth(req);
+  const accounts = await Account.findAll({
+    where: { ...visibleAccountWhere(req), householdId: household.id },
+    attributes: ['id'],
+  });
+  return new Set(accounts.map((a) => a.id));
+}
+
 function serializeScenario(
   row: InstanceType<typeof DebtPayoffScenario>,
+  visibleAccountIds: Set<number>,
 ): {
   id: number;
   householdId: number;
@@ -288,7 +322,7 @@ function serializeScenario(
     name: row.name,
     strategy: row.strategy,
     extraMonthlyPayment: String(row.extraMonthlyPayment),
-    payloadJson: row.payloadJson,
+    payloadJson: visiblePayload(row.payloadJson, visibleAccountIds),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -321,8 +355,9 @@ function planForScenario(
  * minimums + extra) until debts clear, so one recurring event with that amount
  * faithfully represents the household-level cash impact.
  *
- * Idempotent: any prior debt-sourced planned events for the household are
- * removed first, so re-saving a scenario does not accumulate duplicates.
+ * Idempotent: the household's still-planned debt events are removed first, so
+ * re-saving a scenario does not accumulate duplicates. Payments already marked
+ * paid or skipped are history and stay.
  */
 async function syncForecastDebtEvent(
   householdId: number,
@@ -333,7 +368,7 @@ async function syncForecastDebtEvent(
   startDate: string,
 ): Promise<void> {
   // Clear prior debt-sourced events for this household (single-scenario feed).
-  await PlannedEvent.destroy({ where: { householdId, source: 'debt' } });
+  await PlannedEvent.destroy({ where: { householdId, source: 'debt', status: 'planned' } });
 
   // Same CAD basis as the plan: sum FX-converted minimums (rows with no rate
   // are already out of the plan) so the forecast outflow never mixes currencies.
@@ -377,7 +412,7 @@ router.post('/scenarios', async (req, res, next) => {
     }
 
     const asOf = todayIso();
-    const liabilities = await loadLiabilities(household.id, asOf);
+    const liabilities = await loadVisibleLiabilities(req, asOf);
 
     const payload = JSON.stringify({
       order: result.value.customOrder ?? null,
@@ -418,7 +453,10 @@ router.post('/scenarios', async (req, res, next) => {
       );
     }
 
-    res.status(201).json({ scenario: serializeScenario(scenario), plan });
+    res.status(201).json({
+      scenario: serializeScenario(scenario, await loadVisibleAccountIds(req)),
+      plan,
+    });
   } catch (e) {
     next(e);
   }
@@ -434,7 +472,8 @@ router.get('/scenarios', async (req, res, next) => {
       where: { ...householdWhere(req) },
       order: [['createdAt', 'DESC']],
     });
-    res.json({ data: rows.map(serializeScenario) });
+    const visibleAccountIds = await loadVisibleAccountIds(req);
+    res.json({ data: rows.map((row) => serializeScenario(row, visibleAccountIds)) });
   } catch (e) {
     next(e);
   }
@@ -446,7 +485,6 @@ router.get('/scenarios', async (req, res, next) => {
 
 router.get('/scenarios/:id', async (req, res, next) => {
   try {
-    const { household } = currentAuth(req);
     const id = parseInt(req.params.id, 10);
     if (!Number.isInteger(id) || id < 1) {
       res.status(400).json({ error: 'Invalid id' });
@@ -473,7 +511,7 @@ router.get('/scenarios/:id', async (req, res, next) => {
     }
 
     const asOf = todayIso();
-    const liabilities = await loadLiabilities(household.id, asOf);
+    const liabilities = await loadVisibleLiabilities(req, asOf);
     const plan = planForScenario(
       liabilities,
       scenario.strategy,
@@ -482,7 +520,11 @@ router.get('/scenarios/:id', async (req, res, next) => {
       asOf,
     );
 
-    res.json({ scenario: serializeScenario(scenario), plan, liabilities });
+    res.json({
+      scenario: serializeScenario(scenario, await loadVisibleAccountIds(req)),
+      plan,
+      liabilities,
+    });
   } catch (e) {
     next(e);
   }

@@ -303,6 +303,31 @@ test('PUT /api/planned-events/:id patches partial fields', async () => {
   assert.equal(patched.body.expectedDate, '2026-06-01');
 });
 
+test('PUT /api/planned-events/:id marks one date of a recurring event, once, under concurrent clicks', async () => {
+  const created = await primaryAgent.post('/api/planned-events').send({
+    type: 'expense',
+    name: 'Concurrent rent',
+    amount: 1500,
+    currency: 'CAD',
+    expectedDate: '2027-01-01',
+    recurrenceRule: 'FREQ=MONTHLY',
+  });
+  const id = created.body.id as number;
+  const pay = () =>
+    primaryAgent
+      .put(`/api/planned-events/${id}`)
+      .send({ status: 'posted', occurrenceDate: '2027-01-01' });
+
+  const results = await Promise.all([pay(), pay()]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
+
+  const list = await primaryAgent.get('/api/planned-events');
+  const rows = (list.body.data as Array<{ name: string; expectedDate: string; status: string }>)
+    .filter((r) => r.name === 'Concurrent rent')
+    .map((r) => `${r.expectedDate} ${r.status}`);
+  assert.deepEqual(rows, ['2027-01-01 posted', '2027-02-01 planned']);
+});
+
 test('PUT /api/planned-events/:id rejects switching to an account in another household', async () => {
   const created = await primaryAgent.post('/api/planned-events').send({
     type: 'expense',

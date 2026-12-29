@@ -108,7 +108,7 @@ export const DATA_QUALITY_ACTION_LINKS: readonly DataQualityActionLink[] = [
   {
     key: 'categorization',
     label: 'Categorized',
-    href: '/transactions?finalCategory=__none__',
+    href: '/transactions?category=(uncategorized)',
     description:
       'Share of spend transactions assigned to a category. Uncategorized rows make budgets and tax filtering noisy.',
   },
@@ -122,28 +122,28 @@ export const DATA_QUALITY_ACTION_LINKS: readonly DataQualityActionLink[] = [
   {
     key: 'receipts',
     label: 'Receipts',
-    href: '/transactions?missingReceipt=1',
+    href: '/receipts',
     description:
       'Share of spend rows that have at least one receipt attached. Drives audit-trail completeness.',
   },
   {
     key: 'duplicates',
     label: 'Duplicates',
-    href: '/transactions?duplicates=1',
+    href: '/transactions',
     description:
       'Transactions that look like duplicates (same date, merchant, currency, amount).',
   },
   {
     key: 'transfers',
     label: 'Unmatched transfers',
-    href: '/transactions?txnType=transfer&unmatched=1',
+    href: '/transactions/transfers',
     description:
       'Transfers with no paired row. Unmatched transfers double-count cashflow on both sides.',
   },
   {
     key: 'subscriptions',
     label: 'Stale subscriptions',
-    href: '/subscriptions?status=unknown',
+    href: '/planned/subscriptions',
     description: 'Recurring charges the system can’t classify as active or cancelled.',
   },
   {

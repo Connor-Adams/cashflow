@@ -1,43 +1,103 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { RATES_2026 } from './rates-2026';
-import { RATES_2027, INDEXATION_FACTOR_2027 } from './rates-2027';
+import { RATES_2027, INDEXATION_FACTOR_2027, INDEXATION_FACTOR_ONTARIO_2027 } from './rates-2027';
 import { ratesFor, supportedYears } from '../engine/brackets';
 import { D } from '../util/decimal';
 
-// RATES_2027 is a PROJECTION: CRA publishes the real 2027 indexation factor in
-// ~Nov 2026. Until then 2027 is 2026 indexed by INDEXATION_FACTOR_2027, with
-// statutorily fixed amounts left alone. These tests lock that contract so a
-// later hand-edit that forgets the "fixed" list is caught.
+// Published 2027 figures, read 2026-12-28. Each group names the page it was
+// taken from; rates-2027.ts carries the URLs. One entry per value so a
+// regression names the value.
 
-// Bases are read from RATES_2026 rather than hardcoded. An earlier version wrote
-// the 2026 numbers as literals here, so correcting 2026 left this file asserting
-// against values that no longer existed anywhere.
-/** 2026 value × factor, rounded half-up to the nearest dollar (CRA convention). */
-function indexed(base: string): string {
-  return D(base).times(D(String(INDEXATION_FACTOR_2027))).toDecimalPlaces(0, 4).toString();
-}
+type Pick = (r: typeof RATES_2027) => { toString(): string } | null | undefined;
+
+// CRA "Indexation adjustment for personal income tax and benefit amounts", 2027
+// column (federal factor 2.6%); brackets and BPA repeated in T4032-ON 2027.
+const FEDERAL: Array<[string, Pick, string]> = [
+  ['bracket 1 upTo', (r) => r.federalBrackets[0].upTo, '60044'],
+  ['bracket 2 upTo', (r) => r.federalBrackets[1].upTo, '120088'],
+  ['bracket 3 upTo', (r) => r.federalBrackets[2].upTo, '186157'],
+  ['bracket 4 upTo', (r) => r.federalBrackets[3].upTo, '265203'],
+  ['basic personal amount', (r) => r.basicPersonalAmountFederal, '16879'],
+  ['basic personal amount floor', (r) => r.bpaFederalMin, '15214'],
+  ['spousal amount', (r) => r.spousalAmountFederal, '16879'],
+  ['age amount', (r) => r.ageAmountFederal, '9448'],
+  ['age amount threshold', (r) => r.ageAmountFederalThreshold, '47639'],
+  ['Canada employment amount', (r) => r.employmentAmountFederal, '1540'],
+  ['medical 3% ceiling', (r) => r.medicalThresholdCap, '2966'],
+  ['disability amount', (r) => r.dtcBaseFederal, '10610'],
+  ['disability supplement', (r) => r.dtcSupplementFederal, '6189'],
+  ['disability supplement care threshold', (r) => r.dtcSupplementThreshold, '3625'],
+  ['caregiver amount (infirm 18+)', (r) => r.caregiverAmountFederalInfirmAdult, '9001'],
+  ['caregiver reduction threshold', (r) => r.caregiverThresholdFederal, '21136'],
+  ['OAS recovery threshold', (r) => r.oasClawbackThreshold, '97801'],
+];
+
+// Form TD1ON 2027 (credits) and T4032-ON 2027 (brackets, surtax); factor 2.1%.
+const ONTARIO: Array<[string, Pick, string]> = [
+  ['bracket 1 upTo', (r) => r.provincialBrackets[0].upTo, '55023'],
+  ['bracket 2 upTo', (r) => r.provincialBrackets[1].upTo, '110049'],
+  ['surtax band 1', (r) => r.onSurtaxBands?.[0].threshold, '5940'],
+  ['surtax band 2', (r) => r.onSurtaxBands?.[1].threshold, '7603'],
+  ['basic personal amount', (r) => r.basicPersonalAmountOntario, '13261'],
+  ['spousal amount', (r) => r.spousalAmountOntario, '11261'],
+  ['age amount', (r) => r.ageAmountOntario, '6475'],
+  ['age amount threshold', (r) => r.ageAmountOntarioThreshold, '48202'],
+  ['pension income amount', (r) => r.pensionIncomeAmountCapOntario, '1834'],
+  ['disability amount', (r) => r.dtcBaseOntario, '10714'],
+];
+
+// T4032-ON 2027 (CPP/EI) and CRA's MP/RRSP/YMPE limits page (RRSP). These follow
+// average wages or an annual decision, not either CPI factor.
+const WAGE_INDEXED: Array<[string, Pick, string]> = [
+  ['YMPE', (r) => r.cpp.ympe, '76700'],
+  ['YAMPE', (r) => r.cpp.yampe, '87400'],
+  ['CPP rate', (r) => r.cpp.employeeRate, '0.0575'],
+  ['CPP base rate', (r) => r.cpp.baseRate, '0.0475'],
+  ['CPP2 rate', (r) => r.cpp.cpp2Rate, '0.04'],
+  ['EI maximum insurable earnings', (r) => r.ei.maxInsurable, '70800'],
+  ['EI rate', (r) => r.ei.employeeRate, '0.0164'],
+  ['RRSP dollar limit', (r) => r.rrspAnnualLimit, '35390'],
+];
 
 test('2027 is a supported rate year', () => {
   assert.deepEqual(ratesFor(2027), RATES_2027);
   assert.ok(supportedYears().includes(2027));
 });
 
-test('2027 federal bracket thresholds are 2026 indexed by the declared factor', () => {
-  const expected = RATES_2026.federalBrackets.map((b) =>
-    b.upTo === null ? null : indexed(b.upTo.toString()),
-  );
-  const actual = RATES_2027.federalBrackets.map((b) =>
-    b.upTo === null ? null : b.upTo.toString(),
-  );
-  assert.deepEqual(actual, expected);
+test('every 2027 amount is the published one', () => {
+  for (const [group, rows] of [['federal', FEDERAL], ['Ontario', ONTARIO], ['wage-indexed', WAGE_INDEXED]] as const) {
+    for (const [name, pick, expected] of rows) {
+      assert.equal(pick(RATES_2027)?.toString(), expected, `${group}: ${name}`);
+    }
+  }
 });
 
-test('2027 federal bracket rates are unchanged from 2026 (no legislated change known)', () => {
-  assert.deepEqual(
-    RATES_2027.federalBrackets.map((b) => b.rate.toString()),
-    RATES_2026.federalBrackets.map((b) => b.rate.toString()),
-  );
+// A second check on the transcription: each published amount must sit within a
+// dollar of its 2026 value × the published factor. Not equality, because the
+// governments index the unrounded prior amount (58,523 × 1.026 rounds to 60,045;
+// the published threshold is 60,044).
+test('indexed 2027 amounts agree with the published factors to the dollar', () => {
+  for (const [factor, rows] of [
+    [INDEXATION_FACTOR_2027, FEDERAL],
+    [INDEXATION_FACTOR_ONTARIO_2027, ONTARIO],
+  ] as const) {
+    for (const [name, pick] of rows) {
+      const base = D(String(pick(RATES_2026)));
+      const drift = D(String(pick(RATES_2027))).minus(base.times(String(factor))).abs();
+      assert.ok(drift.lessThanOrEqualTo(1), `${name}: ${base} × ${factor} is off by ${drift}`);
+    }
+  }
+});
+
+test('2027 federal and Ontario bracket rates are unchanged from 2026', () => {
+  for (const key of ['federalBrackets', 'provincialBrackets'] as const) {
+    assert.deepEqual(
+      RATES_2027[key].map((b) => b.rate.toString()),
+      RATES_2026[key].map((b) => b.rate.toString()),
+      key,
+    );
+  }
 });
 
 test('2027 Ontario top two bracket thresholds stay unindexed at 150k/220k', () => {
@@ -45,52 +105,26 @@ test('2027 Ontario top two bracket thresholds stay unindexed at 150k/220k', () =
   assert.equal(RATES_2027.provincialBrackets[3].upTo?.toString(), '220000');
 });
 
-test('2027 Ontario lower bracket thresholds are 2026 indexed', () => {
-  assert.equal(RATES_2027.provincialBrackets[0].upTo?.toString(), indexed(RATES_2026.provincialBrackets[0].upTo!.toString()));
-  assert.equal(RATES_2027.provincialBrackets[1].upTo?.toString(), indexed(RATES_2026.provincialBrackets[1].upTo!.toString()));
-});
-
-test('2027 federal BPA is 2026 indexed and its phaseout tracks the top two brackets', () => {
-  assert.equal(RATES_2027.basicPersonalAmountFederal.toString(), indexed(RATES_2026.basicPersonalAmountFederal.toString()));
-  assert.equal(
-    RATES_2027.bpaFederalPhaseoutStart.toString(),
-    RATES_2027.federalBrackets[2].upTo?.toString(),
-  );
-  assert.equal(
-    RATES_2027.bpaFederalPhaseoutEnd.toString(),
-    RATES_2027.federalBrackets[3].upTo?.toString(),
-  );
-});
-
-test('2027 AMT exemption tracks the bottom of the 4th federal bracket', () => {
-  assert.equal(
-    RATES_2027.amtExemption.toString(),
-    RATES_2027.federalBrackets[2].upTo?.toString(),
-  );
+test('2027 BPA phaseout and AMT exemption track the top two federal brackets', () => {
+  assert.equal(RATES_2027.bpaFederalPhaseoutStart.toString(), RATES_2027.federalBrackets[2].upTo?.toString());
+  assert.equal(RATES_2027.bpaFederalPhaseoutEnd.toString(), RATES_2027.federalBrackets[3].upTo?.toString());
+  assert.equal(RATES_2027.amtExemption.toString(), RATES_2027.federalBrackets[2].upTo?.toString());
 });
 
 test('2027 leaves statutorily fixed amounts unindexed', () => {
-  const fixed: Array<[string, string]> = [
-    ['cpp.basicExemption', RATES_2027.cpp.basicExemption.toString()],
-    ['pensionIncomeAmountCap', RATES_2027.pensionIncomeAmountCap.toString()],
-    ['fhsaAnnualLimit', RATES_2027.fhsaAnnualLimit.toString()],
-    ['fhsaLifetimeLimit', RATES_2027.fhsaLifetimeLimit.toString()],
-    ['donationHighRateThreshold', RATES_2027.donationHighRateThreshold.toString()],
-    ['capitalGainsInclusionThreshold', RATES_2027.capitalGainsInclusionThreshold!.toString()],
-    ['corpSbdAnnualLimit', RATES_2027.corpSbdAnnualLimit.toString()],
-    ['corpAaiiGrindThreshold', RATES_2027.corpAaiiGrindThreshold.toString()],
+  const fixed: Array<[string, Pick]> = [
+    ['cpp.basicExemption', (r) => r.cpp.basicExemption],
+    ['pensionIncomeAmountCap', (r) => r.pensionIncomeAmountCap],
+    ['fhsaAnnualLimit', (r) => r.fhsaAnnualLimit],
+    ['fhsaLifetimeLimit', (r) => r.fhsaLifetimeLimit],
+    ['donationHighRateThreshold', (r) => r.donationHighRateThreshold],
+    ['capitalGainsInclusionThreshold', (r) => r.capitalGainsInclusionThreshold],
+    ['corpSbdAnnualLimit', (r) => r.corpSbdAnnualLimit],
+    ['corpAaiiGrindThreshold', (r) => r.corpAaiiGrindThreshold],
   ];
-  const expected: Array<[string, string]> = [
-    ['cpp.basicExemption', RATES_2026.cpp.basicExemption.toString()],
-    ['pensionIncomeAmountCap', RATES_2026.pensionIncomeAmountCap.toString()],
-    ['fhsaAnnualLimit', RATES_2026.fhsaAnnualLimit.toString()],
-    ['fhsaLifetimeLimit', RATES_2026.fhsaLifetimeLimit.toString()],
-    ['donationHighRateThreshold', RATES_2026.donationHighRateThreshold.toString()],
-    ['capitalGainsInclusionThreshold', RATES_2026.capitalGainsInclusionThreshold!.toString()],
-    ['corpSbdAnnualLimit', RATES_2026.corpSbdAnnualLimit.toString()],
-    ['corpAaiiGrindThreshold', RATES_2026.corpAaiiGrindThreshold.toString()],
-  ];
-  assert.deepEqual(fixed, expected);
+  for (const [name, pick] of fixed) {
+    assert.equal(pick(RATES_2027)?.toString(), pick(RATES_2026)?.toString(), name);
+  }
 });
 
 test('2027 federal corp T2 rates and Ontario general rate are unchanged from 2026', () => {
@@ -116,52 +150,6 @@ test('2027 Ontario non-eligible dividend tax credit is 1.9863% of the grossed-up
   assert.equal(ofGrossUp.toFixed(4), '0.1523');
 });
 
-// Every scalar the projection indexes, read off both tables by the same picker.
-// A field left on an older 2026 placeholder (rather than the published 2026
-// value) fails here — which is how the ON age amount, disability, caregiver and
-// ON pension amounts drifted before.
-const INDEXED_SCALARS: Array<[string, (r: typeof RATES_2026) => { toString(): string }]> = [
-  ['basicPersonalAmountFederal', (r) => r.basicPersonalAmountFederal],
-  ['bpaFederalMin', (r) => r.bpaFederalMin],
-  ['basicPersonalAmountOntario', (r) => r.basicPersonalAmountOntario],
-  ['spousalAmountOntario', (r) => r.spousalAmountOntario],
-  ['ageAmountFederal', (r) => r.ageAmountFederal],
-  ['ageAmountOntario', (r) => r.ageAmountOntario],
-  ['ageAmountFederalThreshold', (r) => r.ageAmountFederalThreshold],
-  ['ageAmountOntarioThreshold', (r) => r.ageAmountOntarioThreshold],
-  ['employmentAmountFederal', (r) => r.employmentAmountFederal],
-  ['cpp.ympe', (r) => r.cpp.ympe],
-  ['cpp.yampe', (r) => r.cpp.yampe],
-  ['ei.maxInsurable', (r) => r.ei.maxInsurable],
-  ['onSurtaxBands[0]', (r) => r.onSurtaxBands[0].threshold],
-  ['onSurtaxBands[1]', (r) => r.onSurtaxBands[1].threshold],
-  ['medicalThresholdCap', (r) => r.medicalThresholdCap],
-  ['rrspAnnualLimit', (r) => r.rrspAnnualLimit],
-  ['dtcBaseFederal', (r) => r.dtcBaseFederal],
-  ['dtcSupplementFederal', (r) => r.dtcSupplementFederal],
-  ['dtcSupplementThreshold', (r) => r.dtcSupplementThreshold],
-  ['dtcBaseOntario', (r) => r.dtcBaseOntario],
-  ['caregiverAmountFederalInfirmAdult', (r) => r.caregiverAmountFederalInfirmAdult],
-  ['caregiverThresholdFederal', (r) => r.caregiverThresholdFederal],
-  ['pensionIncomeAmountCapOntario', (r) => r.pensionIncomeAmountCapOntario],
-  ['oasClawbackThreshold', (r) => r.oasClawbackThreshold],
-];
-
-test('every indexed 2027 amount is the published 2026 value × the declared factor', () => {
-  for (const [name, pick] of INDEXED_SCALARS) {
-    const base = pick(RATES_2026).toString();
-    assert.equal(pick(RATES_2027).toString(), indexed(base), `${name} (2026 base ${base})`);
-  }
-});
-
-test('2027 federal spousal amount tracks the federal BPA', () => {
-  assert.equal(RATES_2027.spousalAmountFederal.toString(), RATES_2027.basicPersonalAmountFederal.toString());
-});
-
-test('2027 EI premium rate is carried forward from 2026 (set annually, not indexed)', () => {
-  assert.equal(RATES_2027.ei.employeeRate.toString(), RATES_2026.ei.employeeRate.toString());
-});
-
-test('2027 stays marked projected', () => {
-  assert.equal(RATES_2027.provenance, 'projected');
+test('the 2027 table declares itself published', () => {
+  assert.equal(RATES_2027.provenance, 'published');
 });

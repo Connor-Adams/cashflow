@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { Op } from 'sequelize';
 import { currentAuth } from '../auth/middleware';
-import { visibleTransactionWhere } from '../auth/scope';
+import { viewerOf, visibleTransactionWhere } from '../auth/scope';
 import { Account, Entity, TaxReturn, TaxSlip, Carryforward, ShareholderLoan, InstalmentPayment, Transaction, sequelize } from '../models';
 import { buildPersonalFacts } from '../tax/builders/buildPersonalFacts';
 import { buildCorpFacts } from '../tax/builders/buildCorpFacts';
@@ -14,9 +14,16 @@ import { buildCompletenessReport } from '../tax/completeness/buildCompletenessRe
 import { buildOutlook } from '../tax/forward/buildOutlook';
 import type { CorpFiscalYear } from '../tax/engine/types';
 import { rollPersonalCarryforwards } from '../tax/services/rollPersonalCarryforwards';
+import { rollCorpCarryforwards } from '../tax/services/rollCorpCarryforwards';
 import { buildReconciliationReport } from '../tax/reconciliation/buildReport';
 import { computeShareholderLoanBalance } from '../tax/services/shareholderLoanBalance';
-import { resolvePersonalEntity } from '../tax/services/personalEntityOwner';
+import { resolveOwnPersonalEntity, resolvePersonalEntity } from '../tax/services/personalEntityOwner';
+import {
+  parseOpeningBalances,
+  removeOpeningBalances,
+  saveOpeningBalances,
+} from '../tax/services/openingBalances';
+import { withVisibleInputs } from '../tax/services/visibleInputs';
 import { parseSlipAmount } from '../tax/util/parseSlipAmount';
 import { assertDistributionDirection, entityKindsFor } from '../tax/util/distributionDirection';
 import { apiReadLimiter, apiWriteLimiter } from './apiRateLimit';
@@ -82,6 +89,14 @@ router.get('/classification-queue', async (req, res, next) => {
       ? await Transaction.findAll({ where: { id: { [Op.in]: linkedIds } } })
       : [];
     const linkedById = new Map(linkedTxns.map((t) => [t.id, t]));
+    // A draw the caller received is theirs to classify even when the corp leg is
+    // private to the other member. The pair stays; that leg goes out unnamed.
+    const namedIds = new Set(
+      (await Transaction.findAll({
+        where: { ...visibleTransactionWhere(req), id: { [Op.in]: linkedIds } },
+        attributes: ['id'],
+      })).map((t) => t.id),
+    );
     const corpDistributions: Array<{ personal: Transaction; corp: Transaction }> = [];
     for (const leg of personalLegs) {
       const other = linkedById.get(leg.linkedTransactionId as number);
@@ -124,7 +139,10 @@ router.get('/classification-queue', async (req, res, next) => {
     res.json({
       corpDistributions: corpDistributions.map((d) => ({
         personal: slim(d.personal as Transaction),
-        corp: slim(d.corp as Transaction),
+        corp: {
+          ...slim(d.corp as Transaction),
+          ...(namedIds.has(d.corp.id) ? {} : { merchantClean: null, accountName: null }),
+        },
       })),
       payroll: payroll.map(slim),
     });
@@ -550,14 +568,15 @@ router.get('/personal/:year/return', apiReadLimiter, async (req, res, next) => {
     // Deliberately not part of `factsHash`: import coverage changes without any fact
     // changing.
     const completeness = await buildCompletenessReport({
-      entityId: entity.id, year, facts, rates,
+      entityId: entity.id, year, facts, rates, viewerUserId: viewerOf(req),
     });
+    const { lines } = await withVisibleInputs(req, result);
 
     if (result.cached) {
       res.json({
         cached: true,
         computedAt: result.computedAt,
-        lines: result.lines,
+        lines,
         totals: result.totals,
         warnings: result.warnings,
         completeness,
@@ -578,7 +597,7 @@ router.get('/personal/:year/return', apiReadLimiter, async (req, res, next) => {
     res.json({
       cached: false,
       computedAt: result.computedAt,
-      lines: result.lines,
+      lines,
       totals: result.totals,
       warnings: result.warnings,
       completeness,
@@ -646,27 +665,42 @@ router.get('/carryforwards', apiReadLimiter, async (req, res, next) => {
   }
 });
 
-// POST /api/tax/carryforwards — upsert a carryforward entry.
-router.post('/carryforwards', async (req, res, next) => {
+// POST /api/tax/carryforwards — store the balances a notice of assessment shows
+// for the end of a tax year, on the requesting user's own personal entity.
+router.post('/carryforwards', apiWriteLimiter, async (req, res, next) => {
   try {
-    const { household } = currentAuth(req);
-    const { entityId, kind, asOfYear, amount, notes } = (req.body ?? {}) as Record<string, unknown>;
-    const entity = await Entity.findOne({
-      where: { id: entityId as number, householdId: household.id },
-    });
-    if (!entity) {
-      res.status(404).json({ error: 'entity_not_found' });
+    const { household, user } = currentAuth(req);
+    const parsed = parseOpeningBalances((req.body ?? {}) as Record<string, unknown>);
+    if ('error' in parsed) {
+      res.status(400).json({ error: 'invalid_balance', message: parsed.error });
       return;
     }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const [row] = await (Carryforward.upsert as any)({
-      entityId: entity.id,
-      kind,
-      asOfYear,
-      amount,
-      notes,
-    });
-    res.status(201).json({ carryforward: row });
+    const entity = await resolveOwnPersonalEntity(household.id, user.id);
+    if (!entity) {
+      res.status(404).json({
+        error: 'no_personal_entity',
+        message: 'You have no personal tax return in this household.',
+      });
+      return;
+    }
+    const carriedThrough = await saveOpeningBalances(entity.id, parsed.value);
+    res.status(201).json({ carriedThrough });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/tax/carryforwards/:year — take back the balances entered for a year.
+router.delete('/carryforwards/:year', apiWriteLimiter, async (req, res, next) => {
+  try {
+    const { household, user } = currentAuth(req);
+    const year = Number(req.params.year);
+    const entity = await resolveOwnPersonalEntity(household.id, user.id);
+    if (!Number.isInteger(year) || !entity || !(await removeOpeningBalances(entity.id, year))) {
+      res.status(404).json({ error: 'not_found', message: 'No balances were entered for that year.' });
+      return;
+    }
+    res.status(204).end();
   } catch (err) {
     next(err);
   }
@@ -755,19 +789,9 @@ router.post('/personal/:year/roll-forward', apiWriteLimiter, async (req, res, ne
     }
 
     const facts = await buildPersonalFacts(entity.id, year);
-    let rates;
-    try {
-      rates = ratesFor(year);
-    } catch (err) {
-      if (err instanceof RateTableMissingError) {
-        res.status(409).json({ error: 'rate_table_missing', message: (err as Error).message });
-        return;
-      }
-      throw err;
-    }
-
-    // Build a minimal synthetic TaxReturn for roll — we only need the return shell
+    const rates = ratesFor(year);
     const ret = buildT1(facts, rates);
+    // Needs next year's table too: new RRSP room is capped at its dollar limit.
     const result = await rollPersonalCarryforwards(entity.id, year, ret, facts, rates);
 
     res.status(200).json({
@@ -776,6 +800,10 @@ router.post('/personal/:year/roll-forward', apiWriteLimiter, async (req, res, ne
       written: result.written.map(w => ({ kind: w.kind, amount: w.amount.toFixed(4) })),
     });
   } catch (err) {
+    if (err instanceof RateTableMissingError) {
+      res.status(409).json({ error: 'rate_table_missing', message: err.message });
+      return;
+    }
     next(err);
   }
 });
@@ -1038,29 +1066,30 @@ router.post('/corp/shareholder-loans', async (req, res, next) => {
   }
 });
 
+/** 'YYYY' (calendar year) or 'YYYY-MM-DD/YYYY-MM-DD'. */
+function parseFiscalYear(raw: string): { fiscalYear: CorpFiscalYear } | { error: string } {
+  if (raw.includes('/')) {
+    const parts = raw.split('/');
+    if (parts.length !== 2) return { error: 'Use YYYY or YYYY-MM-DD/YYYY-MM-DD.' };
+    return { fiscalYear: { startDate: parts[0], endDate: parts[1] } };
+  }
+  const year = Number(raw);
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+    return { error: 'Year must be between 2000 and 2100.' };
+  }
+  return { fiscalYear: { startDate: `${year}-01-01`, endDate: `${year}-12-31` } };
+}
+
 // GET /api/tax/corp/:fiscalYear/return — compute (or return cached) T2 for the corp entity.
-// fiscalYear param: 'YYYY' (calendar year) or 'YYYY-MM-DD/YYYY-MM-DD'
 router.get('/corp/:fiscalYear/return', async (req, res, next) => {
   try {
     const { household } = currentAuth(req);
-    const rawParam = req.params.fiscalYear;
-
-    let fiscalYear: CorpFiscalYear;
-    if (rawParam.includes('/')) {
-      const parts = rawParam.split('/');
-      if (parts.length !== 2) {
-        res.status(400).json({ error: 'invalid_fiscal_year', message: 'Use YYYY or YYYY-MM-DD/YYYY-MM-DD.' });
-        return;
-      }
-      fiscalYear = { startDate: parts[0], endDate: parts[1] };
-    } else {
-      const year = Number(rawParam);
-      if (!Number.isInteger(year) || year < 2000 || year > 2100) {
-        res.status(400).json({ error: 'invalid_fiscal_year', message: 'Year must be between 2000 and 2100.' });
-        return;
-      }
-      fiscalYear = { startDate: `${year}-01-01`, endDate: `${year}-12-31` };
+    const parsed = parseFiscalYear(req.params.fiscalYear);
+    if ('error' in parsed) {
+      res.status(400).json({ error: 'invalid_fiscal_year', message: parsed.error });
+      return;
     }
+    const { fiscalYear } = parsed;
 
     const entity = await Entity.findOne({ where: { householdId: household.id, kind: 'corp' } });
     if (!entity) {
@@ -1089,7 +1118,7 @@ router.get('/corp/:fiscalYear/return', async (req, res, next) => {
     res.json({
       cached: result.cached,
       computedAt: result.computedAt,
-      lines: result.lines,
+      lines: (await withVisibleInputs(req, result)).lines,
       totals: result.totals,
       warnings: result.warnings,
     });
@@ -1113,63 +1142,31 @@ router.get('/corp/:fiscalYear/return', async (req, res, next) => {
   }
 });
 
-// POST /api/tax/corp/:fiscalYear/roll-forward
-// Triggers rollCorpCarryforwards from the most recent snapshot for the fiscal year.
+// POST /api/tax/corp/:fiscalYear/roll-forward — explicit carryforward roll.
+// Computes the return afresh, as the personal roll does. It used to read the last
+// stored snapshot, which can come from an older engine or older transactions.
 router.post('/corp/:fiscalYear/roll-forward', async (req, res, next) => {
   try {
     const { household } = currentAuth(req);
-    const householdId = household.id;
-    const entity = await Entity.findOne({ where: { householdId, kind: 'corp' } });
+    const entity = await Entity.findOne({ where: { householdId: household.id, kind: 'corp' } });
     if (!entity) {
       res.status(404).json({ error: 'no_corp_entity' });
       return;
     }
-    // Parse fiscalYear param: 'YYYY' or 'YYYY-MM-DD/YYYY-MM-DD'
-    const fy = String(req.params.fiscalYear);
-    const yearStr = fy.includes('/') ? fy.split('/')[1].slice(0, 4) : fy;
-    const asOfYear = Number(yearStr);
-    if (!Number.isInteger(asOfYear) || asOfYear < 2000 || asOfYear > 2100) {
-      res.status(400).json({ error: 'invalid_fiscal_year' });
+    const parsed = parseFiscalYear(req.params.fiscalYear);
+    if ('error' in parsed) {
+      res.status(400).json({ error: 'invalid_fiscal_year', message: parsed.error });
       return;
     }
-    // Look up the snapshot
-    const snapshot = await TaxReturn.findOne({ where: { entityId: entity.id, year: asOfYear } });
-    if (!snapshot) {
-      res.status(404).json({
-        error: 'no_snapshot',
-        message: 'Compute corp return first via GET /api/tax/corp/:fiscalYear/return',
-      });
-      return;
-    }
-    // Reconstruct minimal CorpTaxReturn from snapshot.totals (stored as Decimal toFixed(2) strings)
-    const totals = snapshot.totals as Record<string, string>;
-    const { D } = await import('../tax/util/decimal');
-    const corpRet = {
-      fiscalYear: { startDate: `${asOfYear}-01-01`, endDate: `${asOfYear}-12-31` },
-      lines: [],
-      totals: {
-        activeBusinessIncome: D(totals.activeBusinessIncome ?? '0'),
-        sbdEligibleIncome: D(totals.sbdEligibleIncome ?? '0'),
-        generalRateIncome: D(totals.generalRateIncome ?? '0'),
-        personalServicesBusinessIncome: D(totals.personalServicesBusinessIncome ?? '0'),
-        aii: D(totals.aii ?? '0'),
-        taxableIncome: D(totals.taxableIncome ?? '0'),
-        federalTax: D(totals.federalTax ?? '0'),
-        provincialTax: D(totals.provincialTax ?? '0'),
-        refundableTaxOnAii: D(totals.refundableTaxOnAii ?? '0'),
-        dividendRefund: D(totals.dividendRefund ?? '0'),
-        netTaxPayable: D(totals.netTaxPayable ?? '0'),
-        gripEnding: D(totals.gripEnding ?? '0'),
-        cdaEnding: D(totals.cdaEnding ?? '0'),
-        erdtohEnding: D(totals.erdtohEnding ?? '0'),
-        nerdtohEnding: D(totals.nerdtohEnding ?? '0'),
-      },
-      warnings: [],
-    };
-    const { rollCorpCarryforwards } = await import('../tax/services/rollCorpCarryforwards');
-    const result = await rollCorpCarryforwards(entity.id, asOfYear, corpRet as any);
-    res.json(result);
+    const startYear = Number(parsed.fiscalYear.startDate.slice(0, 4));
+    const rates = ratesFor(startYear);
+    const ret = buildT2(await buildCorpFacts(entity.id, parsed.fiscalYear), rates);
+    res.json(await rollCorpCarryforwards(entity.id, startYear, ret));
   } catch (err) {
+    if (err instanceof RateTableMissingError) {
+      res.status(409).json({ error: 'rate_table_missing', message: err.message });
+      return;
+    }
     next(err);
   }
 });

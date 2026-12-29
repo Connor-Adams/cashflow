@@ -69,6 +69,12 @@ describe('describeProvenance', () => {
     expect(p.isProjection).toBe(false)
   })
 
+  it('does not call a baseline with overrides on it actuals', () => {
+    const overrides = { 'income.employment': 90000 }
+    expect(describeProvenance(scenario({ id: 11, kind: 'baseline', overrides })).label)
+      .toBe('Actuals + overrides')
+  })
+
   it('labels a fork as actuals plus overrides', () => {
     const p = describeProvenance(scenario({ id: 12, kind: 'fork', parentId: 11 }))
     expect(p.label).toBe('Actuals + overrides')

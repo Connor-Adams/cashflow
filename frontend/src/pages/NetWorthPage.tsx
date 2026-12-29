@@ -1,9 +1,9 @@
 import { useMemo, useRef, useState } from 'react'
 import {
   Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, } from 'recharts'
-import {
-  useBalanceIntegrity, useNetWorthCurrent, useNetWorthSeries, updateOpeningBalance, } from '@/hooks/useNetWorth'
+import { useBalanceIntegrity, useNetWorthCurrent, useNetWorthSeries } from '@/hooks/useNetWorth'
 import { BalanceIntegrityAlerts } from '@/components/networth/BalanceIntegrityAlerts'
+import { OpeningBalanceRow } from '@/components/networth/OpeningBalanceRow'
 import {
   Table, TableHeader, TableBody, TableHead, TableRow, TableCell } from '@connor-adams/designsystem'
 import { Button } from '@connor-adams/designsystem'
@@ -121,8 +121,6 @@ function rangeToParams(range: Range): {
 export function NetWorthPage() {
   const [range, setRange] = useState<Range>('1Y')
   const [editorOpen, setEditorOpen] = useState(false)
-  const [drafts, setDrafts] = useState<Record<number, string>>({})
-  const [openingErrors, setOpeningErrors] = useState<Record<number, string>>({})
   const current = useNetWorthCurrent()
   const integrity = useBalanceIntegrity()
   const seriesParams = useMemo(() => rangeToParams(range), [range])
@@ -141,28 +139,11 @@ export function NetWorthPage() {
     return out
   }, [current.data])
 
-  async function saveOpening(accountId: number) {
-    const raw = drafts[accountId] ?? ''
-    const val = Number(raw)
-    if (!Number.isFinite(val)) return
-    if (assetAccountIds.has(accountId) && val < 0) {
-      setOpeningErrors((prev) => ({
-        ...prev,
-        [accountId]: "Opening balance for an asset account can't be negative.",
-      }))
-      return
-    }
-    setOpeningErrors((prev) => {
-      if (!(accountId in prev)) return prev
-      const { [accountId]: _drop, ...rest } = prev
-      void _drop
-      return rest
-    })
-    await updateOpeningBalance(accountId, {
-      openingBalance: val,
-      openingBalanceDate: null,
-    })
+  /** Totals, trend and balance warnings are all derived from the opening balance. */
+  function refreshAfterOpeningSaved() {
     current.refresh()
+    series.refresh()
+    integrity.refresh()
   }
 
   function openEditorAndScroll() {
@@ -246,9 +227,11 @@ export function NetWorthPage() {
   }
 
   const accountRows = [...cur.breakdown.assets, ...cur.breakdown.liabilities]
+  // One row per account: an account holding several currencies has a breakdown
+  // row for each, and only its default-currency row carries the opening balance.
   const editableAccounts = accountRows.filter(
-    (r): r is typeof r & { accountId: number } =>
-      r.source === 'account' && r.accountId != null,
+    (r): r is typeof r & { accountId: number; openingBalance: number } =>
+      r.source === 'account' && r.accountId != null && r.openingBalance != null,
   )
   const needsOpeningCount = editableAccounts.filter(
     (r) => !r.openingBalanceSet,
@@ -415,60 +398,26 @@ export function NetWorthPage() {
             {editableAccounts.length === 0 ? (
               <div className="text-sm text-muted-foreground">No accounts to edit.</div>
             ) : (
-              editableAccounts.map((row) => (
-                <div
-                  key={`${row.accountId}-${row.currency}`}
-                  className="flex flex-col gap-1"
-                >
-                  <div className="flex items-center gap-3">
-                    <label
-                      className="w-40 truncate"
-                      htmlFor={`opening-${row.accountId}`}
-                    >
-                      {row.label}
-                      {!row.openingBalanceSet && (
-                        <span className="ml-2 text-xs text-warning">(unset)</span>
-                      )}
-                    </label>
-                    <input
-                      id={`opening-${row.accountId}`}
-                      aria-label={`Opening balance for ${row.label}`}
-                      type="number"
-                      className="border rounded px-2 py-1"
-                      aria-invalid={openingErrors[row.accountId] ? true : undefined}
-                      aria-describedby={
-                        openingErrors[row.accountId]
-                          ? `opening-error-${row.accountId}`
-                          : undefined
-                      }
-                      onChange={(e) =>
-                        setDrafts((d) => ({
-                          ...d,
-                          [row.accountId]: e.target.value,
-                        }))
-                      }
-                    />
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => saveOpening(row.accountId)}
-                      aria-label={`Save ${row.label}`}
-                    >
-                      Save
-                    </Button>
-                  </div>
-                  {openingErrors[row.accountId] && (
-                    <span
-                      id={`opening-error-${row.accountId}`}
-                      className="error text-sm text-danger ml-40"
-                      role="alert"
-                    >
-                      {openingErrors[row.accountId]}
-                    </span>
-                  )}
-                </div>
-              ))
+              <>
+                <p className="text-sm text-muted-foreground">
+                  The balance at the end of the given date; later transactions are added to
+                  it. With no date, it counts as standing before all imported history. A box
+                  left blank keeps what is stored.
+                </p>
+                {editableAccounts.map((row) => (
+                  <OpeningBalanceRow
+                    key={row.accountId}
+                    accountId={row.accountId}
+                    label={row.label}
+                    currency={row.currency}
+                    storedAmount={row.openingBalance}
+                    storedDate={row.openingBalanceDate}
+                    isAsset={assetAccountIds.has(row.accountId)}
+                    needsOpening={!row.openingBalanceSet}
+                    onSaved={refreshAfterOpeningSaved}
+                  />
+                ))}
+              </>
             )}
           </div>
         )}

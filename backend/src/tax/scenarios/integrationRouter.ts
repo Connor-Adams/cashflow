@@ -12,8 +12,10 @@ export interface OwnerCompPlan {
 
 export interface CorpReturnSummary {
   corpScenarioId: number;
-  gripEnding: Decimal;
-  cdaEnding: Decimal;
+  /** GRIP these eligible dividends can draw on, before they are paid. */
+  gripAvailable: Decimal;
+  /** CDA these capital dividends can draw on, before they are paid. */
+  cdaAvailable: Decimal;
   retainedEarningsAfter: Decimal;
 }
 
@@ -116,7 +118,7 @@ function routeOwnerCompPlans(plans: OwnerCompPlan[]): RoutedShareholderState {
 }
 
 // Compare per-corp eligible / capital dividend totals against the GRIP / CDA
-// balances on the corp's return summary. Excess emits a soft warning — the
+// each corp has available to pay them. Excess emits a soft warning — the
 // engine still computes the result, but downstream review surfaces the breach.
 function checkDividendCaps(
   corpReturns: CorpReturnSummary[],
@@ -126,21 +128,21 @@ function checkDividendCaps(
   const warnings: IntegrationWarning[] = [];
   for (const corp of corpReturns) {
     const eligTotal = eligibleDivByCorp[corp.corpScenarioId] ?? D('0');
-    if (eligTotal.greaterThan(corp.gripEnding)) {
+    if (eligTotal.greaterThan(corp.gripAvailable)) {
       warnings.push({
         severity: 'warning',
         shareholderEntityId: null,
         corpScenarioId: corp.corpScenarioId,
-        message: `Eligible dividends paid (${eligTotal.toFixed(2)}) exceed GRIP balance (${corp.gripEnding.toFixed(2)}). Excess would be reclassified non-eligible at filing.`,
+        message: `Eligible dividends paid (${eligTotal.toFixed(2)}) exceed GRIP balance (${corp.gripAvailable.toFixed(2)}). Excess would be reclassified non-eligible at filing.`,
       });
     }
     const capTotal = capDivByCorp[corp.corpScenarioId] ?? D('0');
-    if (capTotal.greaterThan(corp.cdaEnding)) {
+    if (capTotal.greaterThan(corp.cdaAvailable)) {
       warnings.push({
         severity: 'warning',
         shareholderEntityId: null,
         corpScenarioId: corp.corpScenarioId,
-        message: `Capital dividends paid (${capTotal.toFixed(2)}) exceed CDA balance (${corp.cdaEnding.toFixed(2)}). Excess loses CDA tax-free treatment.`,
+        message: `Capital dividends paid (${capTotal.toFixed(2)}) exceed CDA balance (${corp.cdaAvailable.toFixed(2)}). Excess loses CDA tax-free treatment.`,
       });
     }
   }

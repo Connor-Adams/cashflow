@@ -1,7 +1,8 @@
-import { Op } from 'sequelize';
+import { Op, type Transaction as SqlTransaction } from 'sequelize';
 import { sequelize } from '../db';
 import { ExternalOrder, ExternalOrderItem, TransactionOrderLink, Receipt, ExternalOrderTender } from '../models';
 import { logger } from '../observability/logger';
+import { isFullerTitle, pairSameProducts } from './pairOrderItems';
 
 /**
  * Fold Amazon orders that share a vendorOrderId into one row.
@@ -39,12 +40,14 @@ import { logger } from '../observability/logger';
  *  - Receipts and ExternalOrderTenders on a losing order are re-pointed too,
  *    for the same reason — a user may have manually attached a receipt image
  *    to whichever row existed at the time.
- *  - Items are unioned onto the survivor, skipping an item that is already
- *    present by (title, totalPrice, quantity) so a re-run (or an order that
- *    already got partially merged) doesn't duplicate them. Cross-source items
- *    rarely collide on this key in practice (the CSV and email format titles
- *    differently), so this is mostly a duplicate-import guard rather than a
- *    real cross-source de-dupe — unioning is the safe default when in doubt.
+ *  - Items are unioned onto the survivor, one line per product. A losing item
+ *    whose twin the survivor already holds is folded into that twin: the same
+ *    title, quantity and price (or no price on one copy), or the same quantity
+ *    and price with one title a truncation of the other (the email cuts long
+ *    titles short, the CSV does not). See `pairSameProducts` in
+ *    pairOrderItems.ts. Anything less certain is kept, so an
+ *    order can still list a product twice. That does not inflate spend:
+ *    `splitTxnByItems` caps an order's items at what the order cost.
  *
  * Idempotent: once a vendorOrderId's losers are destroyed, later runs see a
  * single row for that id and skip it.
@@ -121,33 +124,7 @@ export async function mergeDuplicateAmazonOrders(args: {
         );
 
         for (const loser of losers) {
-          // --- items: union onto the survivor, skipping ones already present ---
-          const [survivorItems, loserItems] = await Promise.all([
-            ExternalOrderItem.findAll({ where: { externalOrderId: survivor.id }, transaction: t }),
-            ExternalOrderItem.findAll({ where: { externalOrderId: loser.id }, transaction: t }),
-          ]);
-          const survivorItemsByKey = new Map(survivorItems.map((it) => [itemDedupeKey(it), it]));
-          for (const item of loserItems) {
-            const key = itemDedupeKey(item);
-            const existing = survivorItemsByKey.get(key);
-            if (existing) {
-              // categoryOverride/categoryOverrideId/businessUseOverride are hand-entered
-              // values the survivor's twin may lack; businessUsePercent is the
-              // exception — scanReceipts.ts writes it from the extractor at item
-              // creation, but coalescing it the same direction as the rest is still
-              // right for two rows describing one order. Copy any of these the
-              // survivor is missing before discarding the loser item, so a nightly
-              // merge never silently deletes them.
-              const overridePatch = missingOverrideFields(existing, item);
-              if (Object.keys(overridePatch).length > 0) {
-                await existing.update(overridePatch as never, { transaction: t });
-              }
-              await item.destroy({ transaction: t });
-            } else {
-              survivorItemsByKey.set(key, item);
-              await item.update({ externalOrderId: survivor.id }, { transaction: t });
-            }
-          }
+          await foldItems(survivor.id, loser.id, t);
 
           // --- transaction<->order links: re-parent, resolving same-transaction conflicts ---
           const loserLinks = await TransactionOrderLink.findAll({
@@ -208,6 +185,28 @@ export async function mergeDuplicateAmazonOrders(args: {
   return { merged };
 }
 
+/** Union the loser's items onto the survivor, folding the same product into one line. */
+async function foldItems(survivorId: number, loserId: number, transaction: SqlTransaction): Promise<void> {
+  const [survivorItems, loserItems] = await Promise.all([
+    ExternalOrderItem.findAll({ where: { externalOrderId: survivorId }, transaction }),
+    ExternalOrderItem.findAll({ where: { externalOrderId: loserId }, transaction }),
+  ]);
+  const twins = pairSameProducts(survivorItems, loserItems);
+  for (const item of loserItems) {
+    const twin = twins.get(item);
+    if (!twin) {
+      await item.update({ externalOrderId: survivorId }, { transaction });
+      continue;
+    }
+    // Copy what only the losing item knows before discarding it, so a nightly
+    // merge never silently deletes a user's choice.
+    const patch = missingItemFields(twin, item);
+    if (isFullerTitle(item.title, twin.title)) patch.title = item.title;
+    if (Object.keys(patch).length > 0) await twin.update(patch as never, { transaction });
+    await item.destroy({ transaction });
+  }
+}
+
 /** The Gmail message id an ExternalOrder's rawPayload carries, or null. Every
  * gmail-scan order stamps this at creation (scanReceipts.ts). */
 function extractGmailMessageId(rawPayload: unknown): string | null {
@@ -218,30 +217,30 @@ function extractGmailMessageId(rawPayload: unknown): string | null {
   return null;
 }
 
-const ITEM_OVERRIDE_FIELDS = [
-  'categoryOverride',
-  'categoryOverrideId',
-  'businessUseOverride',
-  'businessUsePercent',
+/**
+ * Item fields worth keeping from a discarded twin: the user's overrides, and
+ * the category, name and prices a source or the AI supplied. Each group is one
+ * fact, led by its value, and is taken whole or not at all. Filling them in
+ * field by field could pair one item's category name with the other's id.
+ */
+const COALESCED_ITEM_FIELDS = [
+  ['categoryOverride', 'categoryOverrideId'],
+  ['businessUseOverride'],
+  ['businessUsePercent'],
+  ['inferredCategory', 'inferredCategoryId', 'confidence'],
+  ['displayName', 'displayNameConfidence'],
+  ['itemNumber'],
+  ['unitPrice'],
+  ['totalPrice'],
 ] as const;
 
-type ItemOverrideField = (typeof ITEM_OVERRIDE_FIELDS)[number];
-type ItemWithOverrides = Pick<ExternalOrderItem, ItemOverrideField>;
-
-/**
- * Hand-entered override fields the survivor item lacks but its about-to-be-
- * destroyed dedupe-collision twin (loser) carries (businessUsePercent is the
- * one exception — scanReceipts.ts writes it from the extractor at item
- * creation, not by hand — but it coalesces the same direction as the rest).
- * Never includes a field the survivor item already has a value for — the
- * survivor's own override always wins.
- */
-function missingOverrideFields(survivorItem: ItemWithOverrides, loserItem: ItemWithOverrides): Record<string, unknown> {
+/** The facts the survivor's item lacks and its losing twin carries. A value the
+ * survivor's item already has always wins. */
+function missingItemFields(survivorItem: ExternalOrderItem, loserItem: ExternalOrderItem): Record<string, unknown> {
   const patch: Record<string, unknown> = {};
-  for (const field of ITEM_OVERRIDE_FIELDS) {
-    if (survivorItem[field] == null && loserItem[field] != null) {
-      patch[field] = loserItem[field];
-    }
+  for (const group of COALESCED_ITEM_FIELDS) {
+    if (survivorItem[group[0]] != null || loserItem[group[0]] == null) continue;
+    for (const field of group) patch[field] = loserItem[field];
   }
   return patch;
 }
@@ -250,10 +249,6 @@ function numberOrNull(value: unknown): number | null {
   if (value == null || value === '') return null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
-}
-
-function itemDedupeKey(item: { title: string; totalPrice: string | null; quantity: number }): string {
-  return `${item.title}|${item.totalPrice}|${item.quantity}`;
 }
 
 const STATUS_RANK: Record<string, number> = { accepted: 3, rejected: 2, suggested: 1 };

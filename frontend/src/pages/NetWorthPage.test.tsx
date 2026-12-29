@@ -1,6 +1,6 @@
 import React from 'react'
 import { afterEach, describe, it, expect, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { NetWorthPage } from './NetWorthPage'
@@ -30,6 +30,8 @@ const loadedCurrent = () => ({
             native: 5000,
             cadValue: 5000,
             openingBalanceSet: true,
+            openingBalance: 1000,
+            openingBalanceDate: '2025-12-31',
           },
         ],
         liabilities: [
@@ -41,6 +43,8 @@ const loadedCurrent = () => ({
             native: -2100,
             cadValue: -2100,
             openingBalanceSet: true,
+            openingBalance: -500,
+            openingBalanceDate: null,
           },
         ],
       },
@@ -248,6 +252,162 @@ describe('NetWorthPage', () => {
       1,
       expect.objectContaining({ openingBalance: 0 }),
     )
+  })
+
+  describe('opening-balance editor', () => {
+    async function openEditor() {
+      vi.mocked(updateOpeningBalance).mockClear()
+      const user = userEvent.setup()
+      render(
+        <MemoryRouter>
+          <NetWorthPage />
+        </MemoryRouter>,
+      )
+      await user.click(screen.getByRole('button', { name: /^opening balances/i }))
+      return user
+    }
+
+    const amountBox = () => screen.getByLabelText('Opening balance for Chq')
+    const dateBox = () => screen.getByLabelText('Opening balance date for Chq')
+    const saveButton = () => screen.getByRole('button', { name: 'Save Chq' })
+
+    it('shows the stored balance and date', async () => {
+      await openEditor()
+      expect(amountBox()).toHaveValue(1000)
+      expect(dateBox()).toHaveValue('2025-12-31')
+      expect(screen.getByLabelText('Opening balance for Visa')).toHaveValue(-500)
+      expect(screen.getByLabelText('Opening balance date for Visa')).toHaveValue('')
+    })
+
+    it('has nothing to save until something is edited', async () => {
+      const user = await openEditor()
+      expect(saveButton()).toBeDisabled()
+      await user.click(saveButton())
+      expect(updateOpeningBalance).not.toHaveBeenCalled()
+    })
+
+    it('treats a blank box as no change, never as 0', async () => {
+      const user = await openEditor()
+      await user.clear(amountBox())
+      expect(saveButton()).toBeDisabled()
+      await user.clear(dateBox())
+      expect(saveButton()).toBeDisabled()
+    })
+
+    it('leaves the date out of an amount edit so the stored date survives', async () => {
+      const user = await openEditor()
+      await user.clear(amountBox())
+      await user.type(amountBox(), '2500')
+      await user.click(saveButton())
+      expect(updateOpeningBalance).toHaveBeenCalledExactlyOnceWith(1, { openingBalance: 2500 })
+    })
+
+    it('can change just the date, even with the amount box blank', async () => {
+      const user = await openEditor()
+      await user.clear(amountBox())
+      fireEvent.change(dateBox(), { target: { value: '2026-01-31' } })
+      await user.click(saveButton())
+      expect(updateOpeningBalance).toHaveBeenCalledExactlyOnceWith(1, {
+        openingBalanceDate: '2026-01-31',
+      })
+    })
+
+    it('clears only through Clear, after confirming', async () => {
+      const user = await openEditor()
+      await user.click(screen.getByRole('button', { name: 'Clear Chq' }))
+      expect(updateOpeningBalance).not.toHaveBeenCalled()
+      const dialog = await screen.findByRole('dialog')
+      expect(dialog).toHaveTextContent('$1,000.00')
+      expect(dialog).toHaveTextContent('2025-12-31')
+      await user.click(within(dialog).getByRole('button', { name: 'Clear balance' }))
+      await waitFor(() =>
+        expect(updateOpeningBalance).toHaveBeenCalledExactlyOnceWith(1, {
+          openingBalance: 0,
+          openingBalanceDate: null,
+        }),
+      )
+    })
+
+    it('refreshes the totals, the trend and the balance warnings after a save', async () => {
+      const refresh = { current: vi.fn(), series: vi.fn(), integrity: vi.fn() }
+      vi.mocked(useNetWorthCurrent).mockImplementation(
+        () => ({ ...loadedCurrent(), refresh: refresh.current }) as never,
+      )
+      vi.mocked(useNetWorthSeries).mockImplementation(
+        () => ({ ...loadedSeries(), refresh: refresh.series }) as never,
+      )
+      vi.mocked(useBalanceIntegrity).mockImplementation(
+        () => ({ ...cleanIntegrity(), refresh: refresh.integrity }) as never,
+      )
+      try {
+        const user = await openEditor()
+        await user.clear(amountBox())
+        await user.type(amountBox(), '2500')
+        await user.click(saveButton())
+        await waitFor(() => expect(refresh.current).toHaveBeenCalledOnce())
+        expect(refresh.series).toHaveBeenCalledOnce()
+        expect(refresh.integrity).toHaveBeenCalledOnce()
+      } finally {
+        vi.mocked(useNetWorthCurrent).mockImplementation(() => loadedCurrent() as never)
+        vi.mocked(useNetWorthSeries).mockImplementation(() => loadedSeries() as never)
+        vi.mocked(useBalanceIntegrity).mockImplementation(() => cleanIntegrity() as never)
+      }
+    })
+
+    it('says so when a save fails and keeps what was typed', async () => {
+      const user = await openEditor()
+      vi.mocked(updateOpeningBalance).mockRejectedValueOnce(new Error('HTTP 500'))
+      await user.clear(amountBox())
+      await user.type(amountBox(), '2500')
+      await user.click(saveButton())
+      expect(await screen.findByText(/couldn't save.*HTTP 500/i)).toBeInTheDocument()
+      expect(amountBox()).toHaveValue(2500)
+    })
+
+    it('shows an unset account as blank, and asks for a date before recording a real zero', async () => {
+      const loaded = loadedCurrent()
+      Object.assign(loaded.data.breakdown.assets[0], {
+        openingBalanceSet: false,
+        openingBalance: 0,
+        openingBalanceDate: null,
+      })
+      vi.mocked(useNetWorthCurrent).mockImplementation(() => loaded as never)
+      try {
+        const user = await openEditor()
+        expect(amountBox()).toHaveValue(null)
+        expect(screen.queryByRole('button', { name: 'Clear Chq' })).not.toBeInTheDocument()
+
+        await user.type(amountBox(), '0')
+        await user.click(saveButton())
+        expect(screen.getByText(/add the date/i)).toBeInTheDocument()
+        expect(updateOpeningBalance).not.toHaveBeenCalled()
+
+        fireEvent.change(dateBox(), { target: { value: '2025-01-01' } })
+        await user.click(saveButton())
+        expect(updateOpeningBalance).toHaveBeenCalledExactlyOnceWith(1, {
+          openingBalanceDate: '2025-01-01',
+        })
+      } finally {
+        vi.mocked(useNetWorthCurrent).mockImplementation(() => loadedCurrent() as never)
+      }
+    })
+
+    it('lists an account that holds several currencies once', async () => {
+      const loaded = loadedCurrent()
+      loaded.data.breakdown.assets.push({
+        ...loaded.data.breakdown.assets[0],
+        currency: 'USD',
+        openingBalance: null,
+        openingBalanceDate: null,
+      } as never)
+      vi.mocked(useNetWorthCurrent).mockImplementation(() => loaded as never)
+      try {
+        await openEditor()
+        expect(screen.getAllByLabelText('Opening balance for Chq')).toHaveLength(1)
+      } finally {
+        vi.mocked(useNetWorthCurrent).mockImplementation(() => loadedCurrent() as never)
+      }
+    })
   })
 
   it('shows no balance warning when every statement reconciles', () => {

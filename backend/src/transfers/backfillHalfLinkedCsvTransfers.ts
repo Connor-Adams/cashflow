@@ -24,7 +24,7 @@
 import { Op } from 'sequelize';
 import type { Transaction as DbTransaction } from 'sequelize';
 import { ImportHistory, Transaction, sequelize } from '../models';
-import { GUESSED_TXN_TYPES } from '../import/importedTransaction';
+import { GUESSED_TXN_TYPES } from '../import/enrichment/storedTxnType';
 
 export type ImportSourceKind =
   | 'csv_direct'

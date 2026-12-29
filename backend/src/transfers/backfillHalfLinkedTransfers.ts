@@ -22,7 +22,7 @@
 import { Op } from 'sequelize';
 import type { Transaction as DbTransaction } from 'sequelize';
 import { Transaction, TransactionRevision } from '../models';
-import { GUESSED_TXN_TYPES } from '../import/importedTransaction';
+import { GUESSED_TXN_TYPES } from '../import/enrichment/storedTxnType';
 import {
   closeInOneTransaction,
   loadHalfLinks,

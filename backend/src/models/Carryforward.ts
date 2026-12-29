@@ -21,6 +21,12 @@ export type CarryforwardKind =
   | 'fhsa_room'
   | 'fhsa_lifetime_contribs';
 
+/**
+ * `entered`: typed in from a tax document. `rolled`: worked out by closing the
+ * year. The roll never replaces an entered balance.
+ */
+export type CarryforwardSource = 'entered' | 'rolled';
+
 export class Carryforward extends Model<
   InferAttributes<Carryforward>,
   InferCreationAttributes<Carryforward>
@@ -30,6 +36,7 @@ export class Carryforward extends Model<
   declare kind: CarryforwardKind;
   declare asOfYear: number;
   declare amount: string;
+  declare source: CreationOptional<CarryforwardSource>;
   declare notes: string | null;
   declare readonly createdAt: CreationOptional<Date>;
   declare readonly updatedAt: CreationOptional<Date>;
@@ -51,6 +58,7 @@ export function initCarryforward(sequelize: Sequelize): typeof Carryforward {
         allowNull: false,
       },
       amount: { type: DataTypes.DECIMAL(14, 4), allowNull: false },
+      source: { type: DataTypes.STRING(8), allowNull: false, defaultValue: 'rolled' },
       notes: { type: DataTypes.TEXT, allowNull: true },
     } as ModelAttributes<Carryforward>,
     {

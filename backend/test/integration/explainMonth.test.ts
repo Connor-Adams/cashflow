@@ -288,7 +288,7 @@ test('GET /api/reports/explain-month returns spend_change and missing_receipt fi
     category: 'Groceries',
     merchant: 'Loblaws',
   });
-  // Current month: 300 spent on Groceries (delta = -200, more spend)
+  // Current month: 300 spent on Groceries (200 more than last month)
   await seedTxn({
     householdId: primaryHouseholdId,
     accountId: primaryAccountId,
@@ -314,12 +314,17 @@ test('GET /api/reports/explain-month returns spend_change and missing_receipt fi
   assert.equal(res.body.month, '2024-09');
   const findings = res.body.findings as Array<{
     kind: string;
+    title: string;
     currency: string;
     monthlyImpact: number;
     transactionFilter?: Record<string, unknown>;
   }>;
-  const spendChange = findings.find((f) => f.kind === 'spend_change');
-  assert.ok(spendChange, 'expected at least one spend_change finding');
+  const spendChange = findings.find(
+    (f) => f.kind === 'spend_change' && f.title.startsWith('Groceries'),
+  );
+  assert.ok(spendChange, 'expected a Groceries spend_change finding');
+  assert.equal(spendChange.title, 'Groceries up 200.00 CAD');
+  assert.equal(spendChange.monthlyImpact, 200);
   const missingReceipt = findings.find((f) => f.kind === 'missing_receipt');
   assert.ok(missingReceipt, 'expected a missing_receipt finding');
 });

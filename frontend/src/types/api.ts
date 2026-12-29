@@ -127,7 +127,10 @@ export type {
   CardPaymentPlannedEvent,
   CardSafeToSpendImpact,
   CreditCardPaymentResponse,
+  SurplusPayoffVsInvest,
+  Surplus,
 } from '@cashflow/shared'
+import type { Surplus } from '@cashflow/shared'
 
 /** Response item from GET /api/recurring — one detected recurring merchant. */
 export type RecurringItem = {
@@ -718,19 +721,29 @@ export type SankeyDrilldownResponse = {
 }
 
 /**
- * Filter shape accepted by POST /api/transactions/bulk-patch-filter. Mirrors
- * the subset of GET /api/transactions query params relevant for narrowing
- * the bulk-apply scope. Field names match the backend query helper.
+ * Filter shape shared by GET /api/transactions, its /export and POST
+ * /api/transactions/bulk-patch-filter. Field names match the backend query
+ * helper, which refuses any it does not know. Built only by
+ * `buildTransactionFilter` in pages/transactionsFilter.ts.
  */
 export type TransactionFilterPayload = {
-  accountId?: number
+  accountId?: string
   reviewFlag?: boolean
   currency?: string
   category?: string
+  merchant?: string
   importBatch?: string
   dateFrom?: string
   dateTo?: string
   status?: import('@cashflow/shared').TransactionStatus
+  /** Comma-separated transaction ids. */
+  ids?: string
+  /** Comma-separated label ids; a row matches if it has any of them. */
+  labels?: string
+  autoSource?: string
+  autoConfidence?: string
+  txnType?: string
+  merchantCanonical?: string
 }
 
 /**
@@ -738,7 +751,8 @@ export type TransactionFilterPayload = {
  * body but limited to fields a household-wide override can sensibly set.
  */
 export type TransactionBulkPatch = {
-  categoryOverride?: string
+  /** By id, never by the picker's "Parent / Child" path. */
+  categoryOverrideId?: number | null
   businessOverride?: boolean
   splitOverride?: 'me' | 'partner' | 'shared'
   pctMeOverride?: number
@@ -751,6 +765,8 @@ export type TransactionBulkPatch = {
 /** Request body for POST /api/transactions/bulk-patch-filter. */
 export type BulkPatchFilterRequest = {
   filter: TransactionFilterPayload
+  /** Rows the user confirmed. The server refuses with 409 if it finds another number. */
+  expectedCount: number
   patch: TransactionBulkPatch
 }
 
@@ -1053,7 +1069,13 @@ export type PlannedEventInput = {
 }
 
 /** PUT /api/planned-events/:id body shape — every field optional. */
-export type PlannedEventPatch = Partial<PlannedEventInput>
+export type PlannedEventPatch = Partial<PlannedEventInput> & {
+  /**
+   * The date being marked. Required to set a recurring event to `posted` or
+   * `skipped`: only that date is affected, and the series carries on.
+   */
+  occurrenceDate?: string
+}
 
 /**
  * One event row from GET /api/calendar/events. Mirrors `CalendarEventResponse`
@@ -1243,10 +1265,11 @@ export type ForecastEventDirection = 'in' | 'out' | 'neutral'
 
 /**
  * Source of a forecast occurrence row in GET /api/forecast.events.
- * 'planned_event' came from the planned_events table; 'recurring_detection'
- * was inferred from transaction history.
+ * 'planned_event' is a planned event the user can mark paid or skipped;
+ * 'subscription' is a tracked subscription, which they cannot;
+ * 'recurring_detection' was inferred from transaction history.
  */
-export type ForecastEventSource = 'planned_event' | 'recurring_detection'
+export type ForecastEventSource = 'planned_event' | 'subscription' | 'recurring_detection'
 
 /** One projected occurrence inside the forecast window. */
 export type ForecastEvent = {
@@ -1483,6 +1506,9 @@ export type NetWorthBreakdownRow = {
   native: number | null;
   cadValue: number | null;
   openingBalanceSet: boolean;
+  /** Stored opening balance and its date; null except on the account's default-currency row. */
+  openingBalance: number | null;
+  openingBalanceDate: string | null;
   dataQualityWarning?: 'asset_balance_negative';
 };
 
@@ -1597,39 +1623,6 @@ export type SafeToSpendBreakdown = {
    */
   staleCreditCardStatements: string[];
   minimumBuffer: number;
-};
-
-/** #654 — the top active goal the surplus could be put toward, or null. */
-export type SurplusTopGoal = {
-  id: number;
-  name: string;
-  currency: string;
-};
-
-/** #654 — recommendation from the payoff-vs-invest comparison. */
-export type SurplusRecommendation = 'payoff' | 'invest' | 'tie';
-
-/** #654 — static "pay off debt vs. invest the surplus" comparison. */
-export type SurplusPayoffVsInvest = {
-  /** Interest avoided by throwing the surplus at debt (from the payoff engine). */
-  interestSaved: number;
-  /** Growth from investing the surplus one-time over the horizon. */
-  investGain: number;
-  assumedAnnualReturnRate: number;
-  horizonYears: number;
-  recommendation: SurplusRecommendation;
-};
-
-/**
- * #654 — the actionable surplus block. Safe-to-spend is already net of the
- * minimum buffer, so `amount` (max(0, value)) is genuinely spendable beyond it.
- */
-export type Surplus = {
-  amount: number;
-  buffer: number;
-  topGoal: SurplusTopGoal | null;
-  /** null when the household has no debt in the surplus currency. */
-  payoffVsInvest: SurplusPayoffVsInvest | null;
 };
 
 /** Response shape for GET /api/forecast/safe-to-spend. */
@@ -1842,7 +1835,7 @@ export type DataExport = {
   expiresAt: string | null;
   byteSize: number | null;
   errorMessage: string | null;
-  /** Backend-generated signed download URL; present only when status=ready */
+  /** Signed download path without a host: prefix it with apiBase(). Present only when status=ready */
   downloadUrl: string | null;
 };
 

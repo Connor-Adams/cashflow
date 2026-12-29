@@ -16,15 +16,26 @@
  * Primary-key collisions are handled by a per-table id-remap. The
  * incoming row's id is replaced by the autoincrement value picked by
  * the DB; references to that id from later tables get rewritten on
- * the fly. This is why TABLES is ordered parent-first. Self-references
- * (transactions.linked_transaction_id) are patched in a second pass once
- * the whole table is written — see SELF_REF_REMAP.
+ * the fly. This is why TABLES is ordered parent-first. Which columns are
+ * references is declared per table in tables.ts (`references`).
+ *
+ * Self-references (transactions.linked_transaction_id,
+ * categories.parent_id, accounts.merged_into_id) are patched in a second
+ * pass once the whole table is written: at INSERT time the target row may
+ * not exist yet, and Postgres enforces the FK immediately. A reference
+ * whose target was not in the bundle (e.g. it pointed at another
+ * household's row) becomes NULL rather than dangling.
+ *
+ * Older bundles carry fewer columns. A column a row does not have is left
+ * to the database default, or derived in legacyRows.ts where that default
+ * would be wrong.
  *
  * `household_id` is rewritten everywhere to the target household.
  */
 import { QueryTypes, type Sequelize, type Transaction } from 'sequelize';
 import type { BundlePayload } from './bundleFormat';
 import { TABLES, TABLE_NAMES, type BundleTableSpec } from './tables';
+import { fillMissingColumns, type RestoredKeys } from './legacyRows';
 import { getOrCreatePersonalEntity } from '../tax/services/getOrCreatePersonalEntity';
 
 export interface RestoreOptions {
@@ -48,49 +59,6 @@ export interface RestoreResult {
   dryRun: boolean;
 }
 
-/** Tables also have FK columns whose values are themselves primary
- *  keys of earlier tables — these need to be remapped on insert. */
-const FK_REMAP: Record<string, Array<{ column: string; refTable: string }>> = {
-  transactions: [
-    { column: 'account_id', refTable: 'accounts' },
-    { column: 'applied_rule_id', refTable: 'rules' },
-    { column: 'ownership_contact_id', refTable: 'contacts' },
-    // linked_transaction_id is a SELF-reference — see SELF_REF_REMAP.
-  ],
-};
-
-/** Self-referencing FK columns (a row pointing at another row of the SAME
- *  table), e.g. transactions.linked_transaction_id pairing transfer legs and
- *  charge/refund. They can't be remapped at INSERT time: the target row may
- *  not be written yet, and the FK is enforced immediately on Postgres. So the
- *  column is inserted as NULL, and once every row of the table is in (and the
- *  table's old-id -> new-id map is complete) a second pass UPDATEs it to the
- *  target's NEW id. A link whose target was not in the bundle (e.g. it pointed
- *  at another household's row) stays NULL rather than dangling.
- *
- *  entity_id is deliberately NOT handled by any remap: the bundle's source
- *  entity id is meaningless in the target, but accounts/transactions.entity_id
- *  is NOT NULL (migration 20260619000001) and Postgres rejects a NULL at
- *  INSERT time, so restore re-derives the target-household entity_id up front
- *  (see restoreBundle) rather than nulling-then-fixing. */
-const SELF_REF_REMAP: Record<string, string[]> = {
-  transactions: ['linked_transaction_id'],
-};
-
-/** User-id columns whose bundle value is NEVER trusted (#837, security): a
- *  crafted bundle could set them to a user id from another household, which
- *  would mis-attribute ownership/authorship and corrupt owner-scoped
- *  `visibility` queries. On restore we force any non-null value to the
- *  restoring user's id (the only safe known-member value); a null source value
- *  stays null, and when no restoring user is supplied we null them rather than
- *  trust the bundle. Keep this in sync with the `*_user_id` columns in
- *  tables.ts. */
-const USER_ID_COLUMNS: Record<string, string[]> = {
-  accounts: ['owner_user_id'],
-  rules: ['created_by_user_id'],
-  transactions: ['created_by_user_id'],
-};
-
 function targetIsEmpty(
   sequelize: Sequelize,
   table: string,
@@ -109,11 +77,19 @@ function targetIsEmpty(
     .then((rows) => Number(rows[0]?.n ?? 0) === 0);
 }
 
-function pickColumnValues(
-  row: Record<string, unknown>,
-  columns: string[],
-): unknown[] {
-  return columns.map((c) => (c in row ? row[c] : null));
+/** JSON columns (rules.actions) read back from Postgres as parsed values, and
+ *  its driver would bind a JS array as a Postgres array. Send JSON text. */
+function bindValue(value: unknown): unknown {
+  const isJson = value !== null && typeof value === 'object' && !(value instanceof Date);
+  return isJson ? JSON.stringify(value) : value;
+}
+
+/** Labels are not in the bundle, so a `set_label` action's id would name an
+ *  unrelated label of the target database, or none. */
+function withoutLabelActions(actions: unknown): unknown {
+  const list: unknown = typeof actions === 'string' ? JSON.parse(actions) : actions;
+  if (!Array.isArray(list)) return actions;
+  return list.filter((a: { type?: unknown } | null) => a?.type !== 'set_label');
 }
 
 async function insertRow(
@@ -122,12 +98,14 @@ async function insertRow(
   row: Record<string, unknown>,
   transaction: Transaction,
 ): Promise<number | null> {
-  // Drop the source id so the DB autoincrements; capture the new id.
-  const insertCols = spec.columns.filter((c) => c !== 'id');
+  // Drop the source id so the DB autoincrements; capture the new id. A column
+  // the row does not have is left out, not sent as NULL, so that the database
+  // default applies (several of the columns old bundles lack are NOT NULL).
+  const insertCols = spec.columns.filter((c) => c !== 'id' && c in row);
   const placeholders = insertCols.map((_, i) => `$${i + 1}`).join(', ');
   const colList = insertCols.map((c) => `"${c}"`).join(', ');
 
-  const values = pickColumnValues(row, insertCols);
+  const values = insertCols.map((c) => bindValue(row[c]));
   const insertSql = `INSERT INTO "${spec.table}" (${colList}) VALUES (${placeholders})`;
 
   // One statement per row on both dialects, and no catch-and-retry: a retry
@@ -204,6 +182,7 @@ export async function restoreBundle(
 
     // Step 2: insert in forward order, building the id-remap as we go.
     const idRemap: Record<string, Map<number, number>> = {};
+    const restored: RestoredKeys = { categoryIds: new Map(), contactKeys: new Set() };
     for (const spec of TABLES) {
       idRemap[spec.table] = new Map();
       const rows = payload.tables[spec.table];
@@ -217,34 +196,25 @@ export async function restoreBundle(
         if (!raw || typeof raw !== 'object') continue;
         const row = { ...(raw as Record<string, unknown>) };
         // Rewrite household_id on tables that own a household_id col.
-        if (spec.rewriteHouseholdId && 'household_id' in row) {
-          row.household_id = householdId;
-        }
-        // Remap FK columns referencing earlier tables.
-        const fks = FK_REMAP[spec.table] ?? [];
-        for (const fk of fks) {
-          const oldVal = row[fk.column];
-          if (oldVal == null) continue;
-          const remap = idRemap[fk.refTable];
-          if (!remap) continue;
-          const newVal = remap.get(Number(oldVal));
-          row[fk.column] = newVal ?? null;
-        }
-        // Defer self-references to the second pass below: insert NULL now,
-        // remember the source target id.
+        if (spec.rewriteHouseholdId) row.household_id = householdId;
+        // Remap references to earlier tables, and defer self-references to the
+        // second pass below: insert NULL now, remember the source target id.
         const selfRefs: Array<{ column: string; sourceTarget: number }> = [];
-        for (const col of SELF_REF_REMAP[spec.table] ?? []) {
-          if (!(col in row)) continue;
-          if (row[col] != null) selfRefs.push({ column: col, sourceTarget: Number(row[col]) });
-          row[col] = null;
+        for (const [column, refTable] of Object.entries(spec.references ?? {})) {
+          const oldVal = row[column];
+          if (oldVal == null) continue;
+          if (refTable === spec.table) {
+            selfRefs.push({ column, sourceTarget: Number(oldVal) });
+            row[column] = null;
+          } else {
+            row[column] = idRemap[refTable].get(Number(oldVal)) ?? null;
+          }
         }
         // Never trust bundle-supplied user ids (#837): normalize any non-null
         // value to the restoring user (a known member), or null it when no
         // restoring user is known. A null source value stays null.
-        for (const col of USER_ID_COLUMNS[spec.table] ?? []) {
-          if (col in row && row[col] != null) {
-            row[col] = userId ?? null;
-          }
+        for (const col of spec.userIdColumns ?? []) {
+          if (row[col] != null) row[col] = userId ?? null;
         }
         // entity_id is mandatory (NOT NULL, migration 20260619000001) and the
         // bundle's source entity id is meaningless in the target DB — set the
@@ -252,14 +222,26 @@ export async function restoreBundle(
         // be rejected before any post-insert fix could run. Corp accounts
         // collapse to personal in V1 (the bundle carries no tax_entities); the
         // next import re-links them.
-        if (
-          (spec.table === 'accounts' || spec.table === 'transactions') &&
-          'entity_id' in row
-        ) {
-          row.entity_id = personal.id;
-        }
+        if (spec.columns.includes('entity_id')) row.entity_id = personal.id;
+        if (row.actions != null) row.actions = withoutLabelActions(row.actions);
+        fillMissingColumns(spec.table, row, restored);
+
         const sourceId = Number(row.id ?? 0);
+        if (spec.table === 'categories') {
+          // Bundles from before 2026-09-30 can hold a root and a nested category
+          // with one name, which is now unique per household, and do not say
+          // which was the parent. Fold them into the first one.
+          const sameName = restored.categoryIds.get(String(row.name_key));
+          if (sameName != null) {
+            idRemap.categories.set(sourceId, sameName);
+            continue;
+          }
+        }
         const newId = await insertRow(sequelize, spec, row, t);
+        if (spec.table === 'categories' && newId) {
+          restored.categoryIds.set(String(row.name_key), newId);
+        }
+        if (spec.table === 'contacts') restored.contactKeys.add(String(row.normalized_name));
         if (sourceId && newId) {
           idRemap[spec.table].set(sourceId, newId);
         }

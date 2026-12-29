@@ -331,3 +331,34 @@ test('mapCsvRow keeps WS cash dividend positive under wealthsimple_cash', () => 
   if ('error' in r) return;
   assert.equal(r.value.amount, 12.4);
 });
+
+function amountOf(profileId: string, row: Record<string, string>): number {
+  const r = mapCsvRow(row, Object.keys(row), profileId, 'CAD');
+  assert.ok(!('error' in r), `expected mapped row, got ${JSON.stringify(r)}`);
+  return 'error' in r ? NaN : r.value.amount;
+}
+
+test('mapCsvRow lets the sign beat words in the description when the profile signs its amounts', () => {
+  const amex = (Description: string, Amount: string) =>
+    amountOf('generic_amex', { Date: '03/15/2025', Description, Amount });
+  // Charges whose merchant happens to contain a credit word.
+  assert.equal(amex('DEPOSIT HILTON HOTEL', '250.00'), -250);
+  assert.equal(amex('RETURN TO TIFFANYS', '88.00'), -88);
+  // Credits whose description names the charge they reverse.
+  assert.equal(amex('MEMBERSHIP FEE CREDIT', '-120.00'), 120);
+  assert.equal(amex('CHARGE DISPUTE ADJ', '-55.00'), 55);
+  assert.equal(amex('PAYMENT RECEIVED - THANK YOU', '-500.00'), 500);
+
+  assert.equal(amountOf('scotiabank_credit_card', { Date: '03/15/2025', 'Transaction Details': 'REWARD CAFE', Amount: '9.00' }), -9);
+  assert.equal(
+    amountOf('bmo_credit_card', { 'Transaction Date': '03/15/2025', Description: 'ANNUAL FEE REBATE', 'Transaction Amount': '-99.00' }),
+    99,
+  );
+});
+
+test('mapCsvRow lets a Type column beat the sign of a signed profile', () => {
+  assert.equal(
+    amountOf('generic_amex', { Date: '03/15/2025', Type: 'Credit', Description: 'SOME VENDOR', Amount: '40.00' }),
+    40,
+  );
+});

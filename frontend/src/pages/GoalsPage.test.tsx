@@ -235,4 +235,29 @@ describe('GoalsPage', () => {
       vi.mocked(getJson).mockImplementation(original!)
     }
   })
+
+  it('says the goals could not be loaded, instead of "No goals yet.", and retries', async () => {
+    const original = vi.mocked(getJson).getMockImplementation()!
+    let failing = true
+    vi.mocked(getJson).mockImplementation(((url: string) => {
+      if (url.includes('/api/accounts')) return Promise.resolve([])
+      if (failing) return Promise.reject(new Error('HTTP 500'))
+      return Promise.resolve({ data: [] })
+    }) as typeof getJson)
+    try {
+      const user = userEvent.setup()
+      renderPage()
+      const title = await screen.findByText("Couldn't load goals")
+      expect(title.closest('[role="alert"]')).toHaveTextContent('HTTP 500')
+      expect(screen.queryByText('No goals yet.')).toBeNull()
+      expect(screen.queryByText(/start tracking progress/i)).toBeNull()
+
+      failing = false
+      await user.click(screen.getByRole('button', { name: 'Retry' }))
+      expect(await screen.findByText('No goals yet.')).toBeInTheDocument()
+      expect(screen.queryByText("Couldn't load goals")).toBeNull()
+    } finally {
+      vi.mocked(getJson).mockImplementation(original)
+    }
+  })
 })

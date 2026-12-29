@@ -49,6 +49,7 @@ const baseData: WeeklyDigestData = {
     {
       budgetId: 1,
       name: 'Total',
+      period: 'monthly',
       amount: 500,
       spent: 350,
       remaining: 150,
@@ -84,6 +85,23 @@ test('renderWeeklyDigest: html includes all section headings when data present',
   assert.match(r.html, /Pending/);
   assert.match(r.html, /Budgets/);
   assert.match(r.html, /Big Spend Co/);
+});
+
+test('renderWeeklyDigest: a budget spent to the cent is not reported as over', () => {
+  const [budget] = baseData.budgets;
+  const render = (spent: number) => {
+    const { text, html } = renderWeeklyDigest({
+      ...baseData,
+      budgets: [{ ...budget, spent, remaining: budget.amount - spent }],
+    });
+    return text + html;
+  };
+  // 499.999 prints as 500.00, so it is spent to the cent as well.
+  for (const spent of [500, 499.999, 500.004]) {
+    assert.doesNotMatch(render(spent), /OVER by/, String(spent));
+    assert.match(render(spent), /CAD 0\.00 remaining/, String(spent));
+  }
+  assert.match(render(500.01), /OVER by CAD 0\.01/);
 });
 
 test('renderWeeklyDigest: html escapes user-supplied merchant strings', () => {

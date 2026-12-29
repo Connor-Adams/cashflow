@@ -50,14 +50,44 @@ test('computeTwr — deposit mid-period removed from return', () => {
 });
 
 test('computeTwr — multi-period chain', () => {
-  // Day 1: $1000. Day 2: $1100 (+10%, no flow). Day 3: $2000 (deposit $800, real growth = ($2000 - $800) / $1100 - 1 = +9.09%).
-  // TWR = (1.10)(1.0909) - 1 = 0.2 → 20%
+  // Day 2: +10%, no flow. Day 3: a $100 gain on the $1100 already invested plus
+  // the $800 added that day, i.e. on $1900.
   const points: DailyPoint[] = [
     { date: '2026-01-01', marketValueCad: 1000, cashFlowCad: 0 },
     { date: '2026-01-02', marketValueCad: 1100, cashFlowCad: 0 },
     { date: '2026-01-03', marketValueCad: 2000, cashFlowCad: 800 },
   ];
-  approxEqual(computeTwr(points), 20, 0.1);
+  approxEqual(computeTwr(points), (1.1 * (2000 / 1900) - 1) * 100);
+});
+
+test('computeTwr — a purchase that dwarfs the existing holding does not inflate the return', () => {
+  // $100 invested, then $10,000 more; everything rises 1% that day. Measuring
+  // the $101 gain against the opening $100 alone would report +101%.
+  const points: DailyPoint[] = [
+    { date: '2026-01-01', marketValueCad: 100, cashFlowCad: 0 },
+    { date: '2026-01-02', marketValueCad: 10201, cashFlowCad: 10000 },
+  ];
+  approxEqual(computeTwr(points), 1);
+});
+
+test('computeTwr — days before the first holding are skipped, not a reason to report 0', () => {
+  const points: DailyPoint[] = [
+    { date: '2026-01-01', marketValueCad: 0, cashFlowCad: 0 },
+    { date: '2026-01-02', marketValueCad: 1000, cashFlowCad: 1000 },
+    { date: '2026-01-03', marketValueCad: 1100, cashFlowCad: 0 },
+  ];
+  approxEqual(computeTwr(points), 10);
+});
+
+test('computeTwr — selling everything books the last gain, and rebuying later starts from there', () => {
+  const points: DailyPoint[] = [
+    { date: '2026-01-01', marketValueCad: 1000, cashFlowCad: 0 },
+    { date: '2026-01-02', marketValueCad: 0, cashFlowCad: -1100 }, // sold out 10% up
+    { date: '2026-01-03', marketValueCad: 0, cashFlowCad: -20 }, // late dividend: no capital to earn on
+    { date: '2026-01-04', marketValueCad: 2100, cashFlowCad: 2000 }, // back in, +5% on the day
+  ];
+  approxEqual(computeTwr(points.slice(0, 2)), 10);
+  approxEqual(computeTwr(points), (1.1 * 1.05 - 1) * 100);
 });
 
 test('computeTwr — trailing zero/stale final MV must NOT collapse to -100%', () => {
@@ -72,15 +102,14 @@ test('computeTwr — trailing zero/stale final MV must NOT collapse to -100%', (
 });
 
 test('computeTwr — mid-series cashflow still computes correctly with trailing zero (regression)', () => {
-  // Day1 1000 → Day2 1100 (+10%) → Day3 2000 (deposit 800, +9.09%) → Day4 stale 0.
-  // TWR should remain (1.10)(1.0909) - 1 = 20%, ignoring the trailing zero.
+  // Same series as the multi-period chain, then a stale 0 that must be ignored.
   const points: DailyPoint[] = [
     { date: '2026-01-01', marketValueCad: 1000, cashFlowCad: 0 },
     { date: '2026-01-02', marketValueCad: 1100, cashFlowCad: 0 },
     { date: '2026-01-03', marketValueCad: 2000, cashFlowCad: 800 },
     { date: '2026-01-04', marketValueCad: 0, cashFlowCad: 0 },
   ];
-  approxEqual(computeTwr(points), 20, 0.1);
+  approxEqual(computeTwr(points), (1.1 * (2000 / 1900) - 1) * 100);
 });
 
 test('computeTwr — interior zero (missing-data day) must NOT pin TWR to -100%', () => {

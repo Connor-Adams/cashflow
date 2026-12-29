@@ -3,6 +3,7 @@ import { Button } from '@connor-adams/designsystem'
 import { useToast } from '@/components/ui/toast';
 import { useTaxSlips, type SlipDto } from '../../hooks/useTaxSlips';
 import { useTaxEntities } from '../../hooks/useTaxEntities';
+import { OpeningBalances } from './OpeningBalances';
 import { SLIP_FORMS, slipPreview } from './slips/registry';
 
 const SLIP_TYPES: SlipDto['slipType'][] = ['T4', 'T5', 'T3', 'T4A', 'T5008'];
@@ -69,6 +70,8 @@ export function SlipsTab({ year }: { year: number }) {
 
   return (
     <div>
+      {/* First, because the warnings on the T1 send people here for it. */}
+      <OpeningBalances key={year} year={year} />
       <h2>Tax slips ({year})</h2>
       <ul>
         {slips.map((s) => {

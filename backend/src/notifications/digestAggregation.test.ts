@@ -192,6 +192,7 @@ test('aggregateDigest: budgets passed through', () => {
       {
         budgetId: 1,
         name: 'Groceries',
+        period: 'monthly',
         amount: 500,
         spent: 450,
         remaining: 50,

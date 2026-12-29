@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@connor-adams/designsystem'
+import { useToast } from '@/components/ui/toast'
+import { getFile } from '@/lib/api'
+import { downloadBlob } from '@/lib/csv'
+import { todayDateInputValue } from '@/lib/dateInput'
 import { ItemsBrowse } from './ItemsBrowse'
 import type { ItemsFilters } from '@/hooks/useItems'
 import type { ItemRow } from '@cashflow/shared'
@@ -12,6 +16,8 @@ type Props = {
 
 export function ItemsSearch({ filters, onChangeFilters, onOpenItem }: Props) {
   const [q, setQ] = useState(filters.q ?? '')
+  const [exporting, setExporting] = useState(false)
+  const { showToast } = useToast()
   const debounceRef = useRef<number | null>(null)
 
   useEffect(() => {
@@ -25,7 +31,7 @@ export function ItemsSearch({ filters, onChangeFilters, onOpenItem }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q])
 
-  const exportUrl = () => {
+  const exportCsv = async () => {
     const p = new URLSearchParams()
     for (const [k, v] of Object.entries(filters)) {
       if (v == null || v === '') continue
@@ -33,7 +39,18 @@ export function ItemsSearch({ filters, onChangeFilters, onOpenItem }: Props) {
     }
     if (q) p.set('q', q)
     p.set('format', 'csv')
-    return `/api/items?${p.toString()}`
+    setExporting(true)
+    try {
+      downloadBlob(`items-${todayDateInputValue()}.csv`, await getFile(`/api/items?${p.toString()}`, 'text/csv'))
+    } catch (e) {
+      showToast({
+        title: "Couldn't export. Try again.",
+        description: e instanceof Error ? e.message : undefined,
+        variant: 'destructive',
+      })
+    } finally {
+      setExporting(false)
+    }
   }
 
   return (
@@ -47,8 +64,8 @@ export function ItemsSearch({ filters, onChangeFilters, onOpenItem }: Props) {
           className="flex-1 rounded border px-2 py-1 text-sm"
           aria-label="Search items"
         />
-        <Button size="sm" onClick={() => window.open(exportUrl(), '_blank')}>
-          Export CSV
+        <Button size="sm" disabled={exporting} onClick={() => void exportCsv()}>
+          {exporting ? 'Exporting…' : 'Export CSV'}
         </Button>
       </div>
       <ItemsBrowse

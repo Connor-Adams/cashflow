@@ -109,8 +109,9 @@ export async function resolveCategoryPath(
           // on SQLite, and production is Postgres. With the savepoint, Sequelize
           // issues ROLLBACK TO SAVEPOINT on the failure, the outer transaction
           // survives, and the re-lookup can find the row the winner committed.
-          // That re-lookup depends on READ COMMITTED — Postgres's default, and
-          // nothing in backend/src sets `isolationLevel`. Under REPEATABLE READ
+          // That re-lookup depends on READ COMMITTED — Postgres's default, and no
+          // caller sets `isolationLevel` (only the read-only sync/buildBundle.ts
+          // does). Under REPEATABLE READ
           // the outer snapshot predates the winner's commit, so the re-lookup
           // returns null and the original violation is rethrown: a safe failure,
           // not a wrong answer, but a silent surprise if the isolation level is

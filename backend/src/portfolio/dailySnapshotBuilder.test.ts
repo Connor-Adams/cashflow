@@ -4,6 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import { buildCashFlowSeries, computeTwr, computeXirr, type DailyPoint } from './returns';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const backendRoot = path.join(__dirname, '..', '..');
@@ -190,6 +191,44 @@ async function seedHoldingSnapshot(args: {
   });
 }
 
+function addDays(iso: string, days: number): string {
+  return new Date(Date.parse(iso) + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** One close per calendar day, all at `price`, so any return in the result is spurious. */
+async function seedFlatPrices(securityId: number, from: string, days: number, price: number) {
+  for (let i = 0; i < days; i++) {
+    await seedDailyPrice({ securityId, date: addDays(from, i), adjClose: price });
+  }
+}
+
+async function buildAndLoad(householdId: number, fromDate: string, toDate: string) {
+  await builder.buildDailySnapshotsForHousehold({ householdId, fromDate, toDate });
+  return models.PortfolioDailySnapshot.findAll({
+    where: { householdId }, order: [['date', 'ASC'], ['accountId', 'ASC']],
+  });
+}
+
+/** The household-level aggregation GET /portfolio/performance feeds to computeTwr. */
+function toPoints(rows: Array<{ date: string; marketValueCad: string; cashFlowCad: string }>): DailyPoint[] {
+  const byDate = new Map<string, DailyPoint>();
+  for (const r of rows) {
+    const p = byDate.get(r.date) ?? { date: r.date, marketValueCad: 0, cashFlowCad: 0 };
+    p.marketValueCad += Number(r.marketValueCad);
+    p.cashFlowCad += Number(r.cashFlowCad);
+    byDate.set(r.date, p);
+  }
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function mwr(points: DailyPoint[]): number | null {
+  return computeXirr(buildCashFlowSeries(points, points[points.length - 1].marketValueCad));
+}
+
+function approx(actual: number | null, expected: number, eps = 0.01) {
+  assert.ok(actual != null && Math.abs(actual - expected) < eps, `expected ~${expected}, got ${actual}`);
+}
+
 test('greenfield: builds one snapshot per day for one account holding one security', async () => {
   const hh = await seedHousehold();
   const acct = await seedAccount({ householdId: hh.id });
@@ -270,7 +309,7 @@ test('missing FX → is_partial=true + reason populated', async () => {
   assert.ok((row!.missingDataReasons ?? []).some((r: string) => r.includes('no_fx:USD')));
 });
 
-test('transfer activity sets cash_flow_native + cash_flow_cad', async () => {
+test('a cash deposit alone is not a flow: the snapshots value securities, not cash', async () => {
   const hh = await seedHousehold();
   const acct = await seedAccount({ householdId: hh.id });
   await seedTransfer({ accountId: acct.id, tradeDate: '2026-01-01', amount: '500' });
@@ -282,8 +321,9 @@ test('transfer activity sets cash_flow_native + cash_flow_cad', async () => {
   });
   const row = await models.PortfolioDailySnapshot.findOne({ where: { householdId: hh.id } });
   assert.ok(row);
-  assert.equal(Number(row!.cashFlowNative), 500);
-  assert.equal(Number(row!.cashFlowCad), 500);
+  assert.equal(Number(row!.marketValueCad), 0);
+  assert.equal(Number(row!.cashFlowNative), 0);
+  assert.equal(Number(row!.cashFlowCad), 0);
 });
 
 test('idempotent: re-running same range produces same row count', async () => {
@@ -469,26 +509,24 @@ test('in-kind transfer_in increments qty and transfer_out decrements it', async 
   assert.equal(Number(rows[1].marketValueNative), 600); // 6 × 100 after out-transfer
 });
 
-test('transfer_in / transfer_out are external cash flows for TWR/XIRR', async () => {
+test('in-kind transfers are flows at the market value that moved, not the ticket amount', async () => {
   const hh = await seedHousehold();
   const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({ symbol: 'XFER' });
+  // Tickets carry book cost (900 / 380); the shares were worth 100 each.
   await seedActivity({
-    accountId: acct.id, securityId: null, tradeDate: '2026-01-01',
-    activityType: 'transfer_in', amount: '500',
+    accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01',
+    activityType: 'transfer_in', quantity: '10', amount: '900',
   });
   await seedActivity({
-    accountId: acct.id, securityId: null, tradeDate: '2026-01-02',
-    activityType: 'transfer_out', amount: '-200',
+    accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-02',
+    activityType: 'transfer_out', quantity: '4', amount: '-380',
   });
+  await seedFlatPrices(sec.id, '2026-01-01', 2, 100);
 
-  await builder.buildDailySnapshotsForHousehold({
-    householdId: hh.id, fromDate: '2026-01-01', toDate: '2026-01-02',
-  });
-  const rows = await models.PortfolioDailySnapshot.findAll({
-    where: { householdId: hh.id }, order: [['date', 'ASC']],
-  });
-  assert.equal(Number(rows[0].cashFlowNative), 500);
-  assert.equal(Number(rows[1].cashFlowNative), -200);
+  const rows = await buildAndLoad(hh.id, '2026-01-01', '2026-01-02');
+  assert.deepEqual(rows.map((r) => Number(r.cashFlowCad)), [1000, -400]);
+  approx(computeTwr(toPoints(rows)), 0);
 });
 
 test('weekend FX gap: carries the last published rate forward instead of valuing at parity', async () => {
@@ -546,4 +584,316 @@ test('valuation uses unadjusted close, not dividend-deflated adjClose', async ()
   const row = await models.PortfolioDailySnapshot.findOne({ where: { householdId: hh.id, date: '2026-01-01' } });
   assert.ok(row);
   assert.equal(Number(row!.marketValueNative), 1000); // 10 × close(100)
+});
+
+// ─── Each position is valued in its own currency ─────────────────────────────
+
+test('USD security held in a CAD account is converted to CAD', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id, currency: 'CAD' });
+  const usd = await seedSecurity({ symbol: 'NVDA', currency: 'USD' });
+  const cad = await seedSecurity({ symbol: 'XEQT', currency: 'CAD' });
+  await seedBuyActivity({ accountId: acct.id, securityId: usd.id, tradeDate: '2026-01-01', quantity: '10' });
+  await seedBuyActivity({ accountId: acct.id, securityId: cad.id, tradeDate: '2026-01-01', quantity: '5' });
+  await seedDailyPrice({ securityId: usd.id, date: '2026-01-01', adjClose: 100 });
+  await seedDailyPrice({ securityId: cad.id, date: '2026-01-01', adjClose: 40 });
+  await seedFx({ fromCurrency: 'USD', ratedDate: '2026-01-01', rate: 1.37 });
+
+  const [row] = await buildAndLoad(hh.id, '2026-01-01', '2026-01-01');
+  assert.equal(Number(row.marketValueCad), 1570); // 10 × 100 × 1.37 + 5 × 40
+  assert.equal(Number(row.marketValueNative), 1570); // native = the account's currency
+  assert.equal(row.currency, 'CAD');
+  assert.equal(row.isPartial, false);
+});
+
+test('CAD security held in a USD account is not multiplied by the USD rate', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id, currency: 'USD' });
+  const sec = await seedSecurity({ symbol: 'XEQT', currency: 'CAD' });
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10' });
+  await seedDailyPrice({ securityId: sec.id, date: '2026-01-01', adjClose: 50 });
+  await seedFx({ fromCurrency: 'USD', ratedDate: '2026-01-01', rate: 1.25 });
+
+  const [row] = await buildAndLoad(hh.id, '2026-01-01', '2026-01-01');
+  assert.equal(Number(row.marketValueCad), 500);
+  assert.equal(Number(row.marketValueNative), 400);
+  assert.equal(Number(row.fxRateToCad), 1.25);
+});
+
+test('a USD/CAD move shows up in the return of a USD holding', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id, currency: 'CAD' });
+  const sec = await seedSecurity({ symbol: 'NVDA', currency: 'USD' });
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10' });
+  await seedFlatPrices(sec.id, '2026-01-01', 2, 100);
+  await seedFx({ fromCurrency: 'USD', ratedDate: '2026-01-01', rate: 1.25 });
+  await seedFx({ fromCurrency: 'USD', ratedDate: '2026-01-02', rate: 1.5 });
+
+  const rows = await buildAndLoad(hh.id, '2026-01-01', '2026-01-02');
+  approx(computeTwr(toPoints(rows)), 20);
+});
+
+test('broker fallback is converted from the holding snapshot currency, not the account currency', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id, currency: 'CAD' });
+  const sec = await seedSecurity({ symbol: 'FUND', currency: 'USD' });
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10' });
+  await seedHoldingSnapshot({
+    accountId: acct.id, securityId: sec.id, statementDate: '2026-01-01',
+    quantity: '10', marketValue: '1000', currency: 'USD',
+  });
+  await seedFx({ fromCurrency: 'USD', ratedDate: '2026-01-01', rate: 1.37 });
+
+  const [row] = await buildAndLoad(hh.id, '2026-01-01', '2026-01-01');
+  assert.equal(Number(row.marketValueCad), 1370);
+});
+
+test('a held currency with no rate is left out and flagged, never valued at parity', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id, currency: 'CAD' });
+  const eur = await seedSecurity({ symbol: 'ASML', currency: 'EUR' });
+  const cad = await seedSecurity({ symbol: 'XEQT', currency: 'CAD' });
+  await seedBuyActivity({ accountId: acct.id, securityId: eur.id, tradeDate: '2026-01-01', quantity: '1' });
+  await seedBuyActivity({ accountId: acct.id, securityId: cad.id, tradeDate: '2026-01-01', quantity: '10' });
+  await seedFlatPrices(eur.id, '2026-01-01', 1, 700);
+  await seedFlatPrices(cad.id, '2026-01-01', 1, 30);
+
+  const [row] = await buildAndLoad(hh.id, '2026-01-01', '2026-01-01');
+  assert.equal(Number(row.marketValueCad), 300);
+  assert.equal(row.isPartial, true);
+  assert.deepEqual(row.missingDataReasons, ['no_fx:EUR']);
+});
+
+test('a USD account with no USD rate stores no CAD value rather than a parity one', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id, currency: 'USD' });
+  const sec = await seedSecurity({ currency: 'USD' });
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10' });
+  await seedFlatPrices(sec.id, '2026-01-01', 1, 100);
+
+  const [row] = await buildAndLoad(hh.id, '2026-01-01', '2026-01-01');
+  assert.equal(Number(row.marketValueNative), 1000);
+  assert.equal(Number(row.marketValueCad), 0);
+  assert.equal(Number(row.fxRateToCad), 0);
+  assert.equal(row.isPartial, true);
+});
+
+// ─── Money moving in or out is not return ────────────────────────────────────
+
+test('a deposit followed days later by the buy it funds is not a return', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({});
+  await seedFlatPrices(sec.id, '2026-01-01', 6, 100);
+  await seedTransfer({ accountId: acct.id, tradeDate: '2026-01-01', amount: '1000' });
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-02', quantity: '10', amount: '-1000' });
+  await seedTransfer({ accountId: acct.id, tradeDate: '2026-01-04', amount: '500' });
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-05', quantity: '5', amount: '-500' });
+
+  const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-06'));
+  assert.deepEqual(points.map((p) => p.marketValueCad), [0, 1000, 1000, 1000, 1500, 1500]);
+  assert.deepEqual(points.map((p) => p.cashFlowCad), [0, 1000, 0, 0, 500, 0]);
+  approx(computeTwr(points), 0);
+  approx(mwr(points), 0);
+});
+
+test('a buy funded by cash already in the account is not a return', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({});
+  await seedFlatPrices(sec.id, '2026-01-01', 3, 100);
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10', amount: '-1000' });
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-02', quantity: '5', amount: '-500' });
+
+  approx(computeTwr(toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-03'))), 0);
+});
+
+test('selling and withdrawing the proceeds later is not a loss', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({});
+  await seedFlatPrices(sec.id, '2026-01-01', 5, 100);
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10', amount: '-1000' });
+  await seedActivity({
+    accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-03',
+    activityType: 'sell', quantity: '4', amount: '400',
+  });
+  await seedTransfer({ accountId: acct.id, tradeDate: '2026-01-05', amount: '-400' });
+
+  const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-05'));
+  assert.deepEqual(points.map((p) => p.cashFlowCad), [1000, 0, -400, 0, 0]);
+  approx(computeTwr(points), 0);
+  approx(mwr(points), 0);
+});
+
+test('a real price gain survives a mid-period buy', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({});
+  await seedDailyPrice({ securityId: sec.id, date: '2026-01-01', adjClose: 100 });
+  await seedDailyPrice({ securityId: sec.id, date: '2026-01-02', adjClose: 110 });
+  await seedDailyPrice({ securityId: sec.id, date: '2026-01-03', adjClose: 110 });
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10', amount: '-1000' });
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-03', quantity: '90', amount: '-9900' });
+
+  approx(computeTwr(toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-03'))), 10);
+});
+
+test('cash dividends, interest and return of capital from a holding count as return', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({});
+  await seedFlatPrices(sec.id, '2026-01-01', 4, 100);
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10', amount: '-1000' });
+  for (const [date, activityType] of [
+    ['2026-01-02', 'dividend'], ['2026-01-03', 'interest'], ['2026-01-04', 'return_of_capital'],
+  ] as const) {
+    await seedActivity({ accountId: acct.id, securityId: sec.id, tradeDate: date, activityType, amount: '10' });
+  }
+
+  const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-04'));
+  assert.deepEqual(points.map((p) => p.cashFlowCad), [1000, -10, -10, -10]);
+  approx(computeTwr(points), (1.01 ** 3 - 1) * 100);
+});
+
+test('income from a position the snapshots never valued is not credited to the others', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({});
+  const untracked = await seedSecurity({ symbol: 'VDY' }); // held before the import window: no buy on file
+  await seedFlatPrices(sec.id, '2026-01-01', 2, 100);
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10', amount: '-1000' });
+  await seedActivity({ accountId: acct.id, securityId: untracked.id, tradeDate: '2026-01-02', activityType: 'dividend', amount: '200' });
+
+  approx(computeTwr(toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-02'))), 0);
+});
+
+test('a reinvested dividend counts once, with or without its own dividend row', async () => {
+  const hh = await seedHousehold();
+  const sec = await seedSecurity({});
+  await seedFlatPrices(sec.id, '2026-01-01', 3, 100);
+  for (const [accountId, hasDividendRow] of [[10, false], [20, true]] as const) {
+    await seedAccount({ householdId: hh.id, id: accountId });
+    await seedActivity({ accountId, securityId: sec.id, tradeDate: '2026-01-01', activityType: 'buy', quantity: '10', amount: '-1000' });
+    if (hasDividendRow) {
+      await seedActivity({ accountId, securityId: sec.id, tradeDate: '2026-01-02', activityType: 'dividend', amount: '100' });
+    }
+    await seedActivity({ accountId, securityId: sec.id, tradeDate: '2026-01-03', activityType: 'reinvestment', quantity: '1', amount: '100' });
+  }
+
+  const rows = await buildAndLoad(hh.id, '2026-01-01', '2026-01-03');
+  for (const accountId of [10, 20]) {
+    approx(computeTwr(toPoints(rows.filter((r) => r.accountId === accountId))), 10);
+  }
+});
+
+test('trade amounts convert from the currency of the activity row', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id, currency: 'CAD' });
+  const sec = await seedSecurity({ symbol: 'VTI', currency: 'USD' });
+  await seedFlatPrices(sec.id, '2026-01-01', 2, 100);
+  await seedFx({ fromCurrency: 'USD', ratedDate: '2026-01-01', rate: 1.5 });
+  await seedActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', activityType: 'buy', quantity: '10', amount: '-1000', currency: 'USD' });
+  await seedActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-02', activityType: 'buy', quantity: '2', amount: '-300', currency: 'CAD' });
+
+  const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-02'));
+  assert.deepEqual(points.map((p) => p.cashFlowCad), [1500, 300]);
+  approx(computeTwr(points), 0);
+});
+
+test('buying something with no price is not a loss, and its first price is not a gain', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({});
+  const fund = await seedSecurity({ symbol: 'RBF459' });
+  await seedFlatPrices(sec.id, '2026-01-01', 4, 100);
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10', amount: '-1000' });
+  await seedBuyActivity({ accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-02', quantity: '50', amount: '-5000' });
+  await seedHoldingSnapshot({
+    accountId: acct.id, securityId: fund.id, statementDate: '2026-01-04', quantity: '50', marketValue: '5100',
+  });
+
+  const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-04'));
+  assert.deepEqual(points.map((p) => p.marketValueCad), [1000, 1000, 1000, 6100]);
+  // The fund joins the measured portfolio, at its value, the day it is first valued.
+  assert.deepEqual(points.map((p) => p.cashFlowCad), [1000, 0, 0, 5100]);
+  approx(computeTwr(points), 0);
+});
+
+test('units traded after a statement move the broker value, so the trade is not a return', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const fund = await seedSecurity({ symbol: 'RBF459' });
+  await seedBuyActivity({ accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-01', quantity: '50', amount: '-5000' });
+  await seedHoldingSnapshot({
+    accountId: acct.id, securityId: fund.id, statementDate: '2026-01-01', quantity: '50', marketValue: '5000',
+  });
+  await seedBuyActivity({ accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-02', quantity: '10', amount: '-1000' });
+  await seedActivity({ accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-03', activityType: 'sell', quantity: '30', amount: '3000' });
+
+  const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-03'));
+  assert.deepEqual(points.map((p) => p.marketValueCad), [5000, 6000, 3000]);
+  approx(computeTwr(points), 0);
+});
+
+test('a one-day incremental build stores the same rows as a full rebuild', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({});
+  const fund = await seedSecurity({ symbol: 'RBF459' });
+  await seedFlatPrices(sec.id, '2026-01-01', 4, 100);
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10', amount: '-1000' });
+  await seedBuyActivity({ accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-02', quantity: '50', amount: '-5000' });
+  await seedHoldingSnapshot({
+    accountId: acct.id, securityId: fund.id, statementDate: '2026-01-03', quantity: '50', marketValue: '5100',
+  });
+  await seedBuyActivity({ accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-04', quantity: '10', amount: '-1020' });
+  const pick = (rows: Array<{ date: string; marketValueCad: string; cashFlowCad: string }>) =>
+    rows.map((r) => [r.date, Number(r.marketValueCad), Number(r.cashFlowCad)]);
+
+  const full = pick(await buildAndLoad(hh.id, '2026-01-01', '2026-01-04'));
+  await models.PortfolioDailySnapshot.destroy({ where: {}, truncate: true });
+  for (let d = 1; d <= 4; d++) {
+    await builder.buildDailySnapshotsForHousehold({ householdId: hh.id, fromDate: `2026-01-0${d}`, toDate: `2026-01-0${d}` });
+  }
+  const daily = pick(await models.PortfolioDailySnapshot.findAll({ where: { householdId: hh.id }, order: [['date', 'ASC']] }));
+  assert.deepEqual(daily, full);
+  assert.deepEqual(full[3], ['2026-01-04', 7120, 1020]);
+});
+
+test('a position held before its first recorded row enters at its value, not as a gain', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({});
+  const fund = await seedSecurity({ symbol: 'RBF459' });
+  const drip = await seedSecurity({ symbol: 'VDY' });
+  await seedFlatPrices(sec.id, '2026-01-01', 3, 100);
+  await seedFlatPrices(drip.id, '2026-01-01', 3, 50);
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-01', quantity: '10', amount: '-1000' });
+  // Both were bought before the imported history starts: the only rows are DRIPs.
+  await seedHoldingSnapshot({
+    accountId: acct.id, securityId: fund.id, statementDate: '2026-01-01', quantity: '100', marketValue: '9000',
+  });
+  await seedReinvestment({ accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-02', quantity: '1', amount: '90' });
+  await seedReinvestment({ accountId: acct.id, securityId: drip.id, tradeDate: '2026-01-02', quantity: '2', amount: '100' });
+
+  const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-03'));
+  assert.deepEqual(points.map((p) => p.marketValueCad), [1000, 10190, 10190]);
+  assert.deepEqual(points.map((p) => p.cashFlowCad), [1000, 9190, 0]);
+  approx(computeTwr(points), 0);
+});
+
+test('the first snapshot is the first security trade, not an earlier deposit', async () => {
+  // The benchmark line is scaled from the first snapshot's value, so a run of
+  // $0 days before the first purchase would flatten it to zero.
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const sec = await seedSecurity({});
+  await seedFlatPrices(sec.id, '2026-01-05', 2, 100);
+  await seedTransfer({ accountId: acct.id, tradeDate: '2026-01-01', amount: '1000' });
+  await seedBuyActivity({ accountId: acct.id, securityId: sec.id, tradeDate: '2026-01-05', quantity: '10', amount: '-1000' });
+
+  await builder.buildDailySnapshotsForHousehold({ householdId: hh.id, toDate: '2026-01-06' });
+  const rows = await models.PortfolioDailySnapshot.findAll({ where: { householdId: hh.id }, order: [['date', 'ASC']] });
+  assert.deepEqual(rows.map((r) => r.date), ['2026-01-05', '2026-01-06']);
 });

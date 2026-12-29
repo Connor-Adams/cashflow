@@ -15,7 +15,7 @@ export function formatRatePct(rate: number): string {
 }
 
 /**
- * The payoff-vs-invest result sentence. Mirrors the issue copy exactly,
+ * The payoff-vs-invest result sentence,
  * branching on `recommendation`:
  *  - payoff wins  → lead with interest saved.
  *  - invest wins  → lead with projected growth.
@@ -25,16 +25,17 @@ export function payoffVsInvestSentence(
   pvi: SurplusPayoffVsInvest,
   currency: string,
 ): string {
+  const amount = formatMoney(pvi.amount, currency)
   const interest = formatMoney(pvi.interestSaved, currency)
   const gain = formatMoney(pvi.investGain, currency)
   const ratePct = formatRatePct(pvi.assumedAnnualReturnRate)
   const horizon = pvi.horizonYears
 
   if (pvi.recommendation === 'payoff') {
-    return `Paying down debt saves ~${interest} in interest — more than the ~${gain} this might earn invested at ${ratePct} over ${horizon} years.`
+    return `Paying ${amount} off your debt saves ~${interest} in interest over ${horizon} years — more than the ~${gain} it might earn invested at ${ratePct}.`
   }
   if (pvi.recommendation === 'invest') {
-    return `Invested at ${ratePct}, this surplus could grow ~${gain} over ${horizon} years — vs. ~${interest} saved by paying down debt.`
+    return `Invested at ${ratePct}, ${amount} could grow ~${gain} over ${horizon} years — vs. ~${interest} in interest saved by paying it off your debt.`
   }
-  return `Paying down debt saves ~${interest} in interest, about the same as the ~${gain} this might earn invested at ${ratePct} over ${horizon} years.`
+  return `Paying ${amount} off your debt saves ~${interest} in interest over ${horizon} years, about the same as the ~${gain} it might earn invested at ${ratePct}.`
 }

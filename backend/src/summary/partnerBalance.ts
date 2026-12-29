@@ -1,5 +1,5 @@
 import type { Request } from 'express';
-import { Op } from 'sequelize';
+import { Op, type WhereOptions } from 'sequelize';
 import { sequelize, Contact, PartnerSettlement, Transaction } from '../models';
 import { householdWhere, visibleTransactionWhere } from '../auth/scope';
 import { num } from '../util/numbers';
@@ -36,10 +36,21 @@ export async function loadPartnerBalance(
   req: Request,
   filters: PartnerBalanceFilters = {},
 ): Promise<PartnerSettlementResult> {
-  const txnWhere: Record<string, unknown> = { ...visibleTransactionWhere(req) };
+  return loadPartnerBalanceInScope(
+    { transactions: visibleTransactionWhere(req), household: householdWhere(req) },
+    filters,
+  );
+}
+
+/** {@link loadPartnerBalance} for callers with no request, e.g. scheduled jobs. */
+export async function loadPartnerBalanceInScope(
+  scope: { transactions: WhereOptions; household: WhereOptions },
+  filters: PartnerBalanceFilters = {},
+): Promise<PartnerSettlementResult> {
+  const txnWhere: Record<string, unknown> = { ...scope.transactions };
   // The settledDate window mirrors the transaction date window so closing out
   // an old debt outside the range doesn't leak into a narrow report.
-  const settlementWhere: Record<string, unknown> = { ...householdWhere(req) };
+  const settlementWhere: Record<string, unknown> = { ...scope.household };
   if (filters.dateFrom || filters.dateTo) {
     const dateCond: { [Op.gte]?: string; [Op.lte]?: string } = {};
     if (filters.dateFrom) dateCond[Op.gte] = filters.dateFrom;
@@ -67,7 +78,7 @@ export async function loadPartnerBalance(
       raw: true,
     }),
     Contact.findAll({
-      where: householdWhere(req),
+      where: scope.household,
       attributes: ['id', 'name', 'isPartner'],
       raw: true,
     }),

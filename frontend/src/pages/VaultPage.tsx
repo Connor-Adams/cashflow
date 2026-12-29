@@ -21,6 +21,7 @@ import { SkeletonRow } from '@/lib/ds-extras'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@connor-adams/designsystem'
 import { useToast } from '@/components/ui/toast'
 import { deleteReq, getJson, postFormData } from '../lib/api'
+import { apiBase } from '../lib/runtimeConfig'
 
 const VAULT_LINKED_ENTITY_TYPES = [
   '',
@@ -456,7 +457,7 @@ function VaultRow({
       <TableCell className="text-xs text-muted-foreground">{formatDate(doc.createdAt)}</TableCell>
       <TableCell className="text-right">
         <div className="flex justify-end gap-1">
-          <a href={`/api/vault/documents/${doc.id}/file`} target="_blank" rel="noreferrer">
+          <a href={`${apiBase()}/api/vault/documents/${doc.id}/file`} target="_blank" rel="noreferrer">
             <Button type="button" variant="ghost" size="sm" title="Download">
               <Icon name="download" size={16} aria-hidden="true" />
             </Button>

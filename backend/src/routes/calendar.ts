@@ -31,7 +31,7 @@ import {
   type PlannedEventStatus,
 } from '../models/PlannedEvent';
 import { householdWhere } from '../auth/scope';
-import { expandRecurrence } from '../calendar/expandRecurrence';
+import { expandCalendarRecurrence } from '../calendar/expandRecurrence';
 import { categoryColorForType } from '../calendar/categoryColor';
 
 const router = Router();
@@ -178,7 +178,7 @@ router.get('/events', async (req, res, next) => {
 
     const events: CalendarEventResponse[] = [];
     for (const row of rows) {
-      const occurrences = expandRecurrence(
+      const occurrences = expandCalendarRecurrence(
         row.recurrenceRule,
         row.expectedDate,
         fromRaw,

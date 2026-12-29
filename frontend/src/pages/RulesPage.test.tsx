@@ -333,4 +333,55 @@ describe('RulesPage', () => {
     })
 
   })
+
+  describe('category paths and export', () => {
+    function renderRules() {
+      render(
+        <MemoryRouter initialEntries={['/rules']}>
+          <ToastProvider>
+            <RulesPage />
+          </ToastProvider>
+        </MemoryRouter>,
+      )
+    }
+
+    /** Answer `path` with `response`; everything else keeps its default mock. */
+    function respondTo(path: string, response: () => Response) {
+      const fallback = vi.mocked(fetch).getMockImplementation()!
+      vi.mocked(fetch).mockImplementation((input, init) =>
+        String(input).endsWith(path) ? Promise.resolve(response()) : fallback(input, init),
+      )
+    }
+
+    it('creates a rule with the leaf name of the picked category (#52)', async () => {
+      respondTo('/api/categories/resolve-path', () =>
+        Response.json({ id: 12, name: 'Groceries', path: 'Food / Groceries', createdIds: [] }),
+      )
+      renderRules()
+      await waitFor(() => expect(screen.getByText('amazon')).toBeInTheDocument())
+      fireEvent.change(screen.getByLabelText(/^pattern$/i), { target: { value: 'superstore' } })
+      fireEvent.change(screen.getByPlaceholderText('Groceries'), { target: { value: 'Food / Groceries' } })
+      await userEvent.click(screen.getByRole('button', { name: 'Add rule' }))
+      const created = await waitFor(() => {
+        const call = vi
+          .mocked(fetch)
+          .mock.calls.find(([url, init]) => String(url).endsWith('/api/rules') && init?.method === 'POST')
+        expect(call).toBeDefined()
+        return JSON.parse(String(call![1]!.body))
+      })
+      expect(created.category).toBe('Groceries')
+      expect(created.actions).toContainEqual({ type: 'set_category', payload: { category: 'Groceries' } })
+    })
+
+    it('does not save a web page as the rules export (#56)', async () => {
+      URL.createObjectURL = vi.fn(() => 'blob:x')
+      respondTo('/api/rules/export', () =>
+        new Response('<!doctype html>', { headers: { 'Content-Type': 'text/html' } }),
+      )
+      renderRules()
+      await userEvent.click(await screen.findByRole('button', { name: 'Export rules' }))
+      expect(await screen.findByText('The server did not return the exported file.')).toBeInTheDocument()
+      expect(URL.createObjectURL).not.toHaveBeenCalled()
+    })
+  })
 })

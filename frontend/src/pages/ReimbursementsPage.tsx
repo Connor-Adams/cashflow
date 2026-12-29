@@ -419,7 +419,8 @@ function ReimbursementRow({
       <TableCell>
         <div className="flex flex-wrap justify-end gap-1">
           {row.status !== 'received' && (() => {
-            const alreadyMatched = row.repaymentTransaction != null
+            // By id: the transaction itself is null when it is private to the other member.
+            const alreadyMatched = row.repaymentTransactionId != null
             const matchTitle = alreadyMatched
               ? 'Reimbursement already matched'
               : 'Find and link the repayment transaction'

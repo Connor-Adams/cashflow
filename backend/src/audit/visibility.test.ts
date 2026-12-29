@@ -24,13 +24,36 @@ function ctx(overrides: Partial<AuditVisibilityContext> = {}): AuditVisibilityCo
 }
 
 test('non-visibility-scoped entity types always pass (household-shared)', () => {
-  for (const entityType of ['rule', 'settlement', 'receipt', 'ai_suggestion', 'import']) {
+  for (const entityType of ['rule', 'settlement', 'ai_suggestion']) {
     assert.equal(
       isAuditRowVisible({ entityType, entityId: 1, actorUserId: 99 }, ctx()),
       true,
       `${entityType} should pass household scope`,
     );
   }
+});
+
+test('an import row is for whoever ran the import', () => {
+  const row = (actorUserId: number | null) => ({ entityType: 'import', entityId: null, actorUserId });
+  const c = ctx();
+  assert.equal(isAuditRowVisible(row(c.userId), c), true);
+  assert.equal(isAuditRowVisible(row(c.userId + 1), c), false);
+  assert.equal(isAuditRowVisible(row(null), c), false);
+  assert.equal(isAuditRowVisible(row(null), ctx({ isSuperadmin: true })), true);
+});
+
+test('a receipt row follows the transaction the receipt is attached to', () => {
+  const c = ctx({
+    visibleTransactionIds: new Set([1]),
+    existingTransactionIds: new Set([1, 2]),
+  });
+  const receiptOn = (transactionId?: number, actorUserId = 99) =>
+    isAuditRowVisible({ entityType: 'receipt', entityId: 1, actorUserId, metadata: { transactionId } }, c);
+  assert.equal(receiptOn(1), true);
+  assert.equal(receiptOn(2), false, "on the other member's private transaction");
+  assert.equal(receiptOn(3), false, 'on a deleted transaction');
+  assert.equal(receiptOn(3, 7), true, 'on a deleted transaction, for the actor');
+  assert.equal(receiptOn(undefined), false, 'on an unknown transaction');
 });
 
 test('superadmin sees every row', () => {

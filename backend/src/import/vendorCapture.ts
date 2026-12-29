@@ -1,6 +1,9 @@
 import crypto from 'crypto';
+import type { Transaction } from 'sequelize';
 import { sequelize, ExternalOrder, ExternalOrderItem } from '../models';
 import { findExternalOrderForDedupe } from '../models/externalOrderDedupe';
+import { isFullerTitle, pairSameProducts } from '../amazon/pairOrderItems';
+import { num } from '../util/numbers';
 
 export interface CapturedItemInput {
   title: string;
@@ -57,15 +60,83 @@ function buildDedupeKey(vendor: string, order: CapturedOrderInput): string {
   ])}`;
 }
 
-function itemsAreEquivalent(
-  existing: { title: string }[],
-  next: CapturedItemInput[],
-): boolean {
-  if (existing.length !== next.length) return false;
-  const sortKey = (t: string) => t.trim().toLowerCase();
-  const a = existing.map((it) => sortKey(it.title)).sort();
-  const b = next.map((it) => sortKey(it.title)).sort();
-  return a.every((t, i) => t === b[i]);
+function itemRow(externalOrderId: number, it: CapturedItemInput) {
+  return {
+    externalOrderId,
+    title: it.title,
+    quantity: it.quantity ?? 1,
+    unitPrice: it.unitPrice != null ? String(it.unitPrice) : null,
+    totalPrice: it.totalPrice != null ? String(it.totalPrice) : null,
+    inferredCategory: null,
+    businessUsePercent: null,
+    confidence: null,
+    rawPayload: null,
+  };
+}
+
+/** Whether a captured amount is known and says something new about a stored one. */
+function isNewAmount(captured: number | null | undefined, stored: string | null): captured is number {
+  return captured != null && num(stored) !== captured;
+}
+
+/**
+ * What a captured item changes on the stored item for the same product. Only
+ * what the page shows is ever written, so the user's category and business
+ * overrides and the AI's fields stay, and a price the page lacks is kept.
+ */
+function itemChanges(stored: ExternalOrderItem, captured: CapturedItemInput): Record<string, unknown> {
+  const changes: Record<string, unknown> = {};
+  if (isFullerTitle(captured.title, stored.title)) changes.title = captured.title;
+  if (captured.quantity != null && captured.quantity !== stored.quantity) changes.quantity = captured.quantity;
+  if (isNewAmount(captured.unitPrice, stored.unitPrice)) changes.unitPrice = String(captured.unitPrice);
+  if (isNewAmount(captured.totalPrice, stored.totalPrice)) changes.totalPrice = String(captured.totalPrice);
+  return changes;
+}
+
+/**
+ * Bring an order's stored items in line with a new capture of it, and say
+ * whether anything changed. Items still on the page are updated in place. The
+ * rest are swapped for the page's new items, unless the capture lists fewer
+ * items than are stored: then the stored list is the fuller one and stays.
+ */
+async function refreshItems(
+  externalOrderId: number,
+  capturedItems: CapturedItemInput[],
+  transaction: Transaction,
+): Promise<boolean> {
+  const stored = await ExternalOrderItem.findAll({
+    where: { externalOrderId },
+    order: [['id', 'ASC']],
+    transaction,
+  });
+  const captured = capturedItems.map((input) => ({
+    input,
+    title: input.title,
+    quantity: input.quantity ?? 1,
+    unitPrice: input.unitPrice ?? null,
+    totalPrice: input.totalPrice ?? null,
+  }));
+  const twins = pairSameProducts(stored, captured, { titleIsEnough: true });
+
+  let changed = false;
+  for (const [{ input }, twin] of twins) {
+    const changes = itemChanges(twin, input);
+    if (Object.keys(changes).length === 0) continue;
+    await twin.update(changes as never, { transaction });
+    changed = true;
+  }
+
+  if (captured.length < stored.length) return changed;
+  const matched = new Set(twins.values());
+  const gone = stored.filter((item) => !matched.has(item));
+  const added = captured.filter((item) => !twins.has(item));
+  if (gone.length > 0) {
+    await ExternalOrderItem.destroy({ where: { id: gone.map((item) => item.id) }, transaction });
+  }
+  if (added.length > 0) {
+    await ExternalOrderItem.bulkCreate(added.map(({ input }) => itemRow(externalOrderId, input)), { transaction });
+  }
+  return changed || gone.length > 0 || added.length > 0;
 }
 
 export async function captureOrders(args: CaptureOrdersArgs): Promise<CaptureResult> {
@@ -119,17 +190,7 @@ export async function captureOrders(args: CaptureOrdersArgs): Promise<CaptureRes
         );
         if (order.items.length > 0) {
           await ExternalOrderItem.bulkCreate(
-            order.items.map((it) => ({
-              externalOrderId: row.id,
-              title: it.title,
-              quantity: it.quantity ?? 1,
-              unitPrice: it.unitPrice != null ? String(it.unitPrice) : null,
-              totalPrice: it.totalPrice != null ? String(it.totalPrice) : null,
-              inferredCategory: null,
-              businessUsePercent: null,
-              confidence: null,
-              rawPayload: null,
-            })),
+            order.items.map((it) => itemRow(row.id, it)),
             { transaction: t },
           );
         }
@@ -138,16 +199,17 @@ export async function captureOrders(args: CaptureOrdersArgs): Promise<CaptureRes
         return;
       }
 
-      const existingItems = await ExternalOrderItem.findAll({
-        where: { externalOrderId: existing.id },
-        transaction: t,
-      });
+      // Two captures of one order at once would both add the same new item.
+      await existing.reload({ transaction: t, lock: t.LOCK.UPDATE });
+      // The page does not always show the card. That is no reason to forget it.
+      const paymentLast4 = order.paymentLast4 ?? existing.paymentLast4;
+      const itemsChanged = await refreshItems(existing.id, order.items, t);
 
       if (
+        !itemsChanged &&
         Number(existing.total) === Number(order.total) &&
         existing.orderDate === order.orderDate &&
-        existing.paymentLast4 === order.paymentLast4 &&
-        itemsAreEquivalent(existingItems, order.items)
+        existing.paymentLast4 === paymentLast4
       ) {
         skipped++;
         outcomes.push({ vendorOrderId: order.vendorOrderId, externalOrderId: existing.id, status: 'skipped' });
@@ -158,33 +220,14 @@ export async function captureOrders(args: CaptureOrdersArgs): Promise<CaptureRes
         {
           total: String(order.total),
           orderDate: order.orderDate,
-          paymentLast4: order.paymentLast4,
+          paymentLast4,
           currency: order.currency || existing.currency,
           source: args.source,
-          rawPayload: { items: order.items },
+          // Keep what else is known, such as the Gmail message id a merge left here.
+          rawPayload: { ...(existing.rawPayload as Record<string, unknown> | null), items: order.items },
         },
         { transaction: t },
       );
-
-      if (order.items.length >= existingItems.length) {
-        await ExternalOrderItem.destroy({ where: { externalOrderId: existing.id }, transaction: t });
-        if (order.items.length > 0) {
-          await ExternalOrderItem.bulkCreate(
-            order.items.map((it) => ({
-              externalOrderId: existing.id,
-              title: it.title,
-              quantity: it.quantity ?? 1,
-              unitPrice: it.unitPrice != null ? String(it.unitPrice) : null,
-              totalPrice: it.totalPrice != null ? String(it.totalPrice) : null,
-              inferredCategory: null,
-              businessUsePercent: null,
-              confidence: null,
-              rawPayload: null,
-            })),
-            { transaction: t },
-          );
-        }
-      }
 
       updated++;
       outcomes.push({ vendorOrderId: order.vendorOrderId, externalOrderId: existing.id, status: 'updated' });

@@ -118,17 +118,22 @@ test('monthOverMonth: byCategory captures MoM deltas in sorted order', () => {
   });
   const cad = result.monthOverMonth.find((m) => m.currency === 'CAD');
   assert.ok(cad);
-  // Groceries: -200 vs -100, delta = -100 (decreased by 100 i.e. signed amount went down)
-  // Coffee: -50 vs -150, delta = 100 (signed went up i.e. less spend)
-  // Sorted by abs delta desc — both equal 100, deterministic ordering by insertion.
+  // Categories are net spend, the same sign as the currentSpend headline:
+  // Groceries 100 -> 200 is +100, Coffee 150 -> 50 is -100.
   const groc = cad!.byCategory.find((c) => c.category === 'Groceries');
   assert.ok(groc);
-  assert.equal(groc!.current, -200);
-  assert.equal(groc!.previous, -100);
-  assert.equal(groc!.delta, -100);
+  assert.equal(groc!.current, 200);
+  assert.equal(groc!.previous, 100);
+  assert.equal(groc!.delta, 100);
+  assert.equal(groc!.deltaPct, 100);
   const coffee = cad!.byCategory.find((c) => c.category === 'Coffee');
   assert.ok(coffee);
-  assert.equal(coffee!.delta, 100);
+  assert.equal(coffee!.delta, -100);
+  assert.equal(
+    cad!.byCategory.reduce((sum, c) => sum + c.delta, 0),
+    cad!.spendDelta,
+    'the categories decompose the headline spend change',
+  );
 });
 
 test('explainMonth emits spend_change findings for top movers', () => {
@@ -147,12 +152,44 @@ test('explainMonth emits spend_change findings for top movers', () => {
   assert.equal(spendChanges.length, 1);
   const f = spendChanges[0];
   assert.equal(f.currency, 'CAD');
-  // signed delta on Groceries went from -100 to -300 = -200 (more spend)
-  assert.equal(f.monthlyImpact, -200);
-  assert.equal(f.severity, 'medium');
+  assert.equal(f.title, 'Groceries up 200.00 CAD');
+  assert.equal(f.summary, 'Groceries moved from 100.00 to 300.00 CAD (200% up).');
+  // Positive = spent more, agreeing with the title and the headline spendDelta.
+  assert.equal(f.monthlyImpact, 200);
+  assert.equal(result.monthOverMonth[0].spendDelta, 200);
+  assert.equal(f.severity, 'high'); // spend tripled against last month's 100
   assert.equal(f.transactionFilter.category, 'Groceries');
   assert.equal(f.transactionFilter.dateFrom, '2026-05-01');
   assert.equal(f.transactionFilter.dateTo, '2026-05-31');
+});
+
+test('explainMonth reports a cut in category spend as down', () => {
+  const result = explainMonth({
+    month: '2026-05',
+    currentTxns: [txn({ id: 1, amount: '-100', finalCategory: 'Dining' })],
+    previousTxns: [
+      txn({ id: 11, date: '2026-04-10', amount: '-400', finalCategory: 'Dining' }),
+    ],
+    subscriptions: [],
+    currency: null,
+  });
+  const f = result.findings.find((x) => x.kind === 'spend_change');
+  assert.ok(f);
+  assert.equal(f!.title, 'Dining down 300.00 CAD');
+  assert.equal(f!.summary, 'Dining moved from 400.00 to 100.00 CAD (75% down).');
+  assert.equal(f!.monthlyImpact, -300);
+});
+
+test('a change in uncategorized spend links to the uncategorized rows', () => {
+  const result = explainMonth({
+    month: '2026-05',
+    currentTxns: [txn({ id: 1, amount: '-400', finalCategory: null })],
+    previousTxns: [],
+    subscriptions: [],
+    currency: null,
+  });
+  const f = result.findings.find((x) => x.kind === 'spend_change');
+  assert.equal(f!.transactionFilter.category, '(uncategorized)');
 });
 
 test('explainMonth respects spendChangeLimit', () => {
@@ -225,8 +262,8 @@ test('explainMonth emits subscription_change for new subscription this month', (
   const subs = result.findings.filter((f) => f.kind === 'subscription_change');
   assert.equal(subs.length, 1);
   assert.match(subs[0].title, /Acme SaaS.*new this month/);
-  // New monthly sub at $10/mo costs the user $10 → impact recorded as -10
-  assert.equal(subs[0].monthlyImpact, -10);
+  // Positive = spent more: a new $10/mo subscription adds $10.
+  assert.equal(subs[0].monthlyImpact, 10);
 });
 
 test('explainMonth emits subscription_change for cancellation this month', () => {
@@ -250,8 +287,8 @@ test('explainMonth emits subscription_change for cancellation this month', () =>
   const subs = result.findings.filter((f) => f.kind === 'subscription_change');
   assert.equal(subs.length, 1);
   assert.match(subs[0].title, /Old SaaS.*cancelled this month/);
-  // Cancellation = positive impact (saved money) → +12
-  assert.equal(subs[0].monthlyImpact, 12);
+  // Negative = spent less: cancelling a $12/mo subscription saves $12.
+  assert.equal(subs[0].monthlyImpact, -12);
 });
 
 test('explainMonth emits subscription_change for price increase detected this month', () => {
@@ -360,6 +397,47 @@ test('explainMonth emits business_summary with delta', () => {
   assert.equal(biz!.transactionFilter.businessOnly, true);
 });
 
+test('explainMonth: transfers and card payments are neither business spend nor missing receipts', () => {
+  const result = explainMonth({
+    month: '2026-05',
+    currentTxns: [
+      txn({ id: 1, amount: '-300', finalBusiness: true, txnType: 'purchase', merchantClean: 'Staples' }),
+      txn({ id: 2, amount: '-8000', finalBusiness: true, txnType: 'transfer', merchantClean: 'To savings' }),
+      txn({ id: 3, amount: '-5000', finalBusiness: true, txnType: 'payment', merchantClean: 'Visa payment' }),
+      txn({ id: 4, amount: '-900', finalBusiness: true, txnType: 'purchase', accountType: 'investment', merchantClean: 'Buy XEQT' }),
+    ],
+    previousTxns: [],
+    subscriptions: [],
+    currency: null,
+  });
+  const missing = result.findings.filter((f) => f.kind === 'missing_receipt');
+  assert.deepEqual(missing.map((f) => f.supportingTransactionIds), [[1]]);
+  const biz = result.findings.find((f) => f.kind === 'business_summary');
+  assert.ok(biz);
+  assert.equal(biz!.meta.currentSpend, 300);
+  assert.equal(biz!.meta.currentCount, 1);
+  assert.equal(result.monthOverMonth[0].currentSpend, 300, 'agrees with the headline');
+});
+
+test('explainMonth: a business refund nets against business spend, a deposit does not', () => {
+  const result = explainMonth({
+    month: '2026-05',
+    currentTxns: [
+      txn({ id: 1, amount: '-500', finalBusiness: true, txnType: 'purchase' }),
+      txn({ id: 2, amount: '200', finalBusiness: true, txnType: 'refund' }),
+      txn({ id: 3, amount: '4000', finalBusiness: true, txnType: 'income' }),
+      txn({ id: 4, amount: '1000', finalBusiness: true, txnType: 'transfer' }),
+    ],
+    previousTxns: [],
+    subscriptions: [],
+    currency: null,
+  });
+  const biz = result.findings.find((f) => f.kind === 'business_summary');
+  assert.ok(biz);
+  assert.equal(biz!.meta.currentSpend, 300);
+  assert.equal(biz!.title, 'Business spend up: 300.00 CAD');
+});
+
 test('explainMonth aiSummary defaults to null (the route fills it in)', () => {
   const result = explainMonth({
     month: '2026-05',
@@ -438,7 +516,7 @@ test('tallyByCurrency nets positive refunds/rewards against spend, never as inco
   assert.equal(cad!.netCurrent, -50);
   const dining = cad!.byCategory.find((c) => c.category === 'Dining');
   assert.ok(dining);
-  assert.equal(dining!.current, -60, 'refund nets against the category spend');
+  assert.equal(dining!.current, 60, 'refund nets against the category spend');
 });
 
 test('tallyByCurrency excludes positive money-movement legs from income', () => {
@@ -501,7 +579,7 @@ test('tallyByCurrency: a negative row on an investment account is not spend', ()
   const cad = result.monthOverMonth.find((m) => m.currency === 'CAD');
   assert.ok(cad);
   assert.equal(cad!.currentSpend, 40);
-  assert.equal(cad!.byCategory.find((c) => c.category === 'Shopping')!.current, -40);
+  assert.equal(cad!.byCategory.find((c) => c.category === 'Shopping')!.current, 40);
 });
 
 test('explainMonth: missing_receipt sorts by amount desc', () => {

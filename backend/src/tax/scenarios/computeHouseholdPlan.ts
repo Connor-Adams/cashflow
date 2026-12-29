@@ -26,12 +26,14 @@ import {
   type SpouseRouterOutput,
   type SpouseRouterPersonalInput,
 } from './spouseRouter';
+import { ownerCompPlansFromFacts } from './ownerComp';
+import { assertPlanMembers } from './planMembers';
 import { resolveCorpScenario } from './resolveCorpScenario';
 import { resolveScenario } from './resolveScenario';
 import { buildT1 } from '../engine/t1';
 import { buildT2 } from '../engine/t2';
 import { ratesFor } from '../engine/brackets';
-import type { CorpTaxYearFacts, TaxYearFacts } from '../engine/types';
+import type { CorpDividendPaid, CorpTaxYearFacts, TaxYearFacts } from '../engine/types';
 
 export interface HouseholdPlanComputeResult {
   planId: number;
@@ -51,8 +53,6 @@ export interface HouseholdPlanComputeResult {
 /** Spouse-router shift amounts already applied to a personal scenario's T1. */
 type SpouseShift = SpouseRouterOutput['byEntityId'][number];
 
-const OWNER_COMP_RE =
-  /^ownerComp\.(\d+)\.(salary|bonus|eligibleDividend|nonEligibleDividend|capitalDividend)$/;
 const INTERCORP_RE = /^intercorp\.(\d+)\.(eligible|nonEligible|capital|ownershipPercent)$/;
 
 /**
@@ -65,8 +65,7 @@ type CorpResult = { scenario: Scenario; computed: ScenarioReturnResult };
 type PersonalResult = { scenario: Scenario; computed: ScenarioReturnResult };
 
 // Walk a corp scenario's overrides, parse intercorp.<receiverId>.<field>
-// keys, return one IntercorpDistribution per receiver. Mirrors
-// `ownerCompPlansForCorp` for consistency.
+// keys, return one IntercorpDistribution per receiver.
 function intercorpDistributionsForCorp(
   scenario: Scenario,
   payerCorpEntityId: number,
@@ -98,35 +97,13 @@ function intercorpDistributionsForCorp(
   }));
 }
 
-// Walk a corp scenario's overrides, parse ownerComp.<shareholderId>.<field>
-// keys, return one OwnerCompPlan per shareholder. Caller folds them across
-// every corp in the plan before handing to the integration router.
-function ownerCompPlansForCorp(
-  scenario: Scenario,
-  overrides: Record<string, unknown>,
-): OwnerCompPlan[] {
-  const byShareholder: Record<string, Record<string, number>> = {};
-  for (const [k, v] of Object.entries(overrides)) {
-    const m = k.match(OWNER_COMP_RE);
-    if (!m) continue;
-    const shareholderId = m[1];
-    const field = m[2];
-    const numericValue = typeof v === 'number' ? v : Number(v);
-    if (!Number.isFinite(numericValue)) continue;
-    byShareholder[shareholderId] = {
-      ...(byShareholder[shareholderId] ?? {}),
-      [field]: numericValue,
-    };
-  }
-  return Object.entries(byShareholder).map(([shareholderId, fields]) => ({
-    corpScenarioId: scenario.id,
-    shareholderEntityId: Number(shareholderId),
-    salary: D(String(fields.salary ?? '0')),
-    bonus: D(String(fields.bonus ?? '0')),
-    eligibleDividend: D(String(fields.eligibleDividend ?? '0')),
-    nonEligibleDividend: D(String(fields.nonEligibleDividend ?? '0')),
-    capitalDividend: D(String(fields.capitalDividend ?? '0')),
-  }));
+function amountOnLine(lines: unknown, code: string): Decimal {
+  const line = (lines as Array<{ code: string; amount: string }>).find((l) => l.code === code);
+  return D(line?.amount ?? '0');
+}
+
+function paidOfKind(paid: CorpDividendPaid[], kind: CorpDividendPaid['kind']): Decimal {
+  return sumD(paid.filter((d) => d.kind === kind).map((d) => d.amount));
 }
 
 // Build the router inputs by walking computed corp results: one
@@ -141,44 +118,48 @@ function buildRouterInputs(
   const ownerCompPlans: OwnerCompPlan[] = [];
   const corpReturns: CorpReturnSummary[] = [];
   for (const { scenario, computed } of corp) {
-    const totals = computed.totals as Record<string, unknown>;
+    const facts = corpBaseFactsByScenarioId.get(scenario.id)!;
+    // Levers come from the resolved facts, so a fork inherits its parent's and
+    // the router taxes exactly the levers the corporation's return paid.
+    const plans = ownerCompPlansFromFacts(scenario.id, facts);
+
+    const ownerId = entityById.get(scenario.entityId)?.ownerEntityId ?? null;
+    if (ownerId != null && !plans.some((p) => p.shareholderEntityId === ownerId)) {
+      // Skip what is already on the recipient's T1 (both legs of the transfer
+      // classified) or routed by another shareholder's lever.
+      const unattributed = facts.dividendsPaid.filter((d) => !d.attributed);
+      const eligibleDividend = paidOfKind(unattributed, 'eligible');
+      const nonEligibleDividend = paidOfKind(unattributed, 'non_eligible');
+      if (eligibleDividend.greaterThan(0) || nonEligibleDividend.greaterThan(0)) {
+        plans.push({
+          corpScenarioId: scenario.id,
+          shareholderEntityId: ownerId,
+          salary: D(0),
+          bonus: D(0),
+          eligibleDividend,
+          nonEligibleDividend,
+          capitalDividend: D(0),
+        });
+      }
+    }
+    ownerCompPlans.push(...plans);
+
+    // The caps are what each pool holds BEFORE the dividends the router is about
+    // to check: the ending balances already have this year's dividends taken out,
+    // and comparing against those counted every dividend twice.
+    const routedEligible = sumD(plans.map((p) => p.eligibleDividend));
     corpReturns.push({
       corpScenarioId: scenario.id,
-      gripEnding: D(String(totals.gripEnding ?? '0')),
-      cdaEnding: D(String(totals.cdaEnding ?? '0')),
+      gripAvailable: facts.carryforwards.grip
+        .plus(amountOnLine(computed.lines, 'L500'))
+        .plus(amountOnLine(computed.lines, 'L500B'))
+        .minus(paidOfKind(facts.dividendsPaid, 'eligible').minus(routedEligible)),
+      cdaAvailable: facts.carryforwards.cda.plus(amountOnLine(computed.lines, 'L501')),
       // Engine doesn't expose retained earnings as a totals field; router doesn't
       // enforce against it for v1. Placeholder D('0') is intentional — flagged in
       // the plan's "risks / out of scope" section.
       retainedEarningsAfter: D('0'),
     });
-    const manualPlans = ownerCompPlansForCorp(scenario, scenario.overrides as Record<string, unknown>);
-    ownerCompPlans.push(...manualPlans);
-
-    // Derive a plan from the corp's actual dividend ledger when an owner is
-    // linked and no manual ownerComp plan already covers that shareholder.
-    const ownerId = entityById.get(scenario.entityId)?.ownerEntityId ?? null;
-    if (ownerId != null && !manualPlans.some((p) => p.shareholderEntityId === ownerId)) {
-      const facts = corpBaseFactsByScenarioId.get(scenario.id);
-      if (facts) {
-        const eligibleDividend = sumD(
-          facts.dividendsPaid.filter((d) => d.kind === 'eligible').map((d) => d.amount),
-        );
-        const nonEligibleDividend = sumD(
-          facts.dividendsPaid.filter((d) => d.kind === 'non_eligible').map((d) => d.amount),
-        );
-        if (eligibleDividend.greaterThan(0) || nonEligibleDividend.greaterThan(0)) {
-          ownerCompPlans.push({
-            corpScenarioId: scenario.id,
-            shareholderEntityId: ownerId,
-            salary: D(0),
-            bonus: D(0),
-            eligibleDividend,
-            nonEligibleDividend,
-            capitalDividend: D(0),
-          });
-        }
-      }
-    }
   }
   return { ownerCompPlans, corpReturns };
 }
@@ -333,8 +314,9 @@ function computeIntegratedCorp(
  * Orchestrator for a HouseholdPlan: loads the plan, partitions linked scenarios
  * by entity kind, runs the intercorp router (cross-corp dividend flow), then
  * computes corp scenarios (corps receiving routed divs build T2 directly with
- * the injected received-div facts; others use the cached path), extracts
- * ownerComp plans from corp overrides, runs the integration router to derive
+ * the injected received-div facts; others use the cached path), reads the
+ * ownerComp levers off the resolved corp facts (which already paid them — see
+ * ownerComp.ts), runs the integration router to derive
  * per-shareholder additions, runs the spouseRouter to derive cross-spouse
  * pension-split shifts, then computes each personal scenario with both flows
  * injected into its facts.
@@ -372,7 +354,11 @@ export async function computeHouseholdPlan(
   const plan = await HouseholdPlan.findByPk(planId);
   if (!plan) throw new Error(`household plan id=${planId} not found`);
 
-  const scenarios = await Scenario.findAll({ where: { householdPlanId: planId } });
+  const scenarios = await Scenario.findAll({
+    where: { householdPlanId: planId }, order: [['id', 'ASC']],
+  });
+  // Plans stored before the routes enforced this can still be mixed.
+  assertPlanMembers(scenarios);
   if (scenarios.length === 0) {
     return {
       planId,
@@ -430,11 +416,10 @@ export async function computeHouseholdPlan(
   //     `associatedGroupId` are not in any group and are skipped — they use
   //     their own per-corp AAII for the SBD grind.
   //
-  //     Rates are year-dependent; in a multi-year plan each fiscal year would
-  //     ideally have its own rate table. v1 assumes all corps in a group share
-  //     a fiscal year (the same assumption embedded in the rest of the
-  //     orchestrator); we use the first corp's start-year for rate lookup.
-  //     Multi-year-group support is deferred — flagged in plan risks.
+  //     Every scenario in a plan is for the same tax year (`assertPlanMembers`),
+  //     so the first corp's start-year picks the rate table for the group. A group
+  //     whose corps have different year-ends can still span two tables; v1 does
+  //     not model that.
   const corpFactsByEntityId = new Map<number, CorpTaxYearFacts>();
   for (const s of corpScenarios) {
     const facts = corpBaseFactsByScenarioId.get(s.id);
