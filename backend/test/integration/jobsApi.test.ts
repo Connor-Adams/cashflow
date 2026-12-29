@@ -93,13 +93,19 @@ beforeEach(async () => {
   await models.JobRun.destroy({ where: {}, truncate: true });
 });
 
-test('GET /api/jobs requires owner', async () => {
-  const r = await authedRequest('GET', '/api/jobs', 'member');
-  assert.equal(r.status, 403);
+test('job controls are closed to household owners and members', async () => {
+  for (const role of ['owner', 'member'] as const) {
+    assert.equal((await authedRequest('GET', '/api/jobs', role)).status, 403);
+    assert.equal((await authedRequest('GET', '/api/jobs/api_test_job/runs', role)).status, 403);
+    assert.equal((await authedRequest('POST', '/api/jobs/api_test_job/run', role)).status, 403);
+    const patched = await authedRequest('PATCH', '/api/jobs/api_test_job', role, { enabled: false });
+    assert.equal(patched.status, 403);
+  }
+  assert.equal(await models.Job.count(), 0);
 });
 
 test('GET /api/jobs returns the registered job', async () => {
-  const r = await authedRequest('GET', '/api/jobs', 'owner');
+  const r = await authedRequest('GET', '/api/jobs', 'superadmin');
   assert.equal(r.status, 200);
   assert.ok(Array.isArray(r.json));
   const job = r.json.find((j: any) => j.name === 'api_test_job');
@@ -110,7 +116,7 @@ test('GET /api/jobs returns the registered job', async () => {
 });
 
 test('PATCH /api/jobs/:name persists overrides; null resets', async () => {
-  let r = await authedRequest('PATCH', '/api/jobs/api_test_job', 'owner', {
+  let r = await authedRequest('PATCH', '/api/jobs/api_test_job', 'superadmin', {
     enabled: false,
     cron: '*/30 * * * *',
   });
@@ -120,7 +126,7 @@ test('PATCH /api/jobs/:name persists overrides; null resets', async () => {
   assert.equal(r.json.source.enabled, 'db');
   assert.equal(r.json.source.cron, 'db');
 
-  r = await authedRequest('PATCH', '/api/jobs/api_test_job', 'owner', {
+  r = await authedRequest('PATCH', '/api/jobs/api_test_job', 'superadmin', {
     enabled: null,
     cron: null,
   });
@@ -130,14 +136,14 @@ test('PATCH /api/jobs/:name persists overrides; null resets', async () => {
 });
 
 test('PATCH rejects invalid cron with 400', async () => {
-  const r = await authedRequest('PATCH', '/api/jobs/api_test_job', 'owner', {
+  const r = await authedRequest('PATCH', '/api/jobs/api_test_job', 'superadmin', {
     cron: 'not-a-cron',
   });
   assert.equal(r.status, 400);
 });
 
 test('POST /api/jobs/:name/run triggers handler', async () => {
-  const r = await authedRequest('POST', '/api/jobs/api_test_job/run', 'owner');
+  const r = await authedRequest('POST', '/api/jobs/api_test_job/run', 'superadmin');
   assert.equal(r.status, 200);
   assert.equal(r.json.status, 'ok');
   assert.equal(r.json.jobName, 'api_test_job');
@@ -146,7 +152,7 @@ test('POST /api/jobs/:name/run triggers handler', async () => {
 });
 
 test('POST /api/jobs/:unknown/run returns 404', async () => {
-  const r = await authedRequest('POST', '/api/jobs/nope/run', 'owner');
+  const r = await authedRequest('POST', '/api/jobs/nope/run', 'superadmin');
   assert.equal(r.status, 404);
 });
 
@@ -170,7 +176,7 @@ test('GET /api/jobs/:name/runs returns newest-first recent history', async () =>
     },
   ]);
 
-  const r = await authedRequest('GET', '/api/jobs/api_test_job/runs?limit=1', 'owner');
+  const r = await authedRequest('GET', '/api/jobs/api_test_job/runs?limit=1', 'superadmin');
 
   assert.equal(r.status, 200);
   assert.equal(r.json.length, 1);
@@ -191,10 +197,10 @@ test('POST /api/jobs/:name/run returns 409 while already running', async () => {
       return {};
     },
   });
-  const first = authedRequest('POST', '/api/jobs/api_test_job/run', 'owner');
+  const first = authedRequest('POST', '/api/jobs/api_test_job/run', 'superadmin');
   await new Promise((r) => setImmediate(r));
 
-  const second = await authedRequest('POST', '/api/jobs/api_test_job/run', 'owner');
+  const second = await authedRequest('POST', '/api/jobs/api_test_job/run', 'superadmin');
 
   assert.equal(second.status, 409);
   assert.equal(second.json.error, 'JOB_ALREADY_RUNNING');

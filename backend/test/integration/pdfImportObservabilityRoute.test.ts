@@ -13,6 +13,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import request from 'supertest';
+import { signInToNewHousehold } from './_setup/newHousehold.js';
 import { testAgent } from './_setup/testServer.js';
 import { setupPgTestDb, teardownPgTestDb, type PgTestDb } from './_setup/pgTestDb.js';
 import { skipUnlessPrivateFixtures } from '../helpers/privateFixtures.js';
@@ -295,13 +296,7 @@ test('GET /pdf-batches lists the household batches', async () => {
 
 test('GET /pdf-batches does not return batches from other households', async () => {
   // Create a second user + household
-  const authed2 = testAgent(app);
-  const reg2 = await authed2.post('/api/auth/register').send({
-    email: 'observability2@example.com',
-    displayName: 'Observability User 2',
-    password: 'password123',
-  });
-  assert.equal(reg2.status, 201);
+  const authed2 = await signInToNewHousehold(app, 'observability2@example.com');
 
   // Other household uploads a batch
   const upload2 = await authed2
@@ -426,13 +421,7 @@ test('GET /pdf-batch/:id 404 for cross-household batch', async () => {
   const { PdfImportBatch } = models;
 
   // Create a second user/household
-  const authed2 = testAgent(app);
-  const reg2 = await authed2.post('/api/auth/register').send({
-    email: 'observability-xhh@example.com',
-    displayName: 'Observability XHH User',
-    password: 'password123',
-  });
-  assert.equal(reg2.status, 201);
+  const authed2 = await signInToNewHousehold(app, 'observability-xhh@example.com');
 
   const upload2 = await authed2
     .post('/api/import/upload-pdf-bundle')
@@ -453,13 +442,7 @@ test('POST /pdf-batch/:id/retry 404 for cross-household batch', async () => {
   const { PdfImportBatch } = models;
 
   // Create a second user/household
-  const authed2 = testAgent(app);
-  const reg2 = await authed2.post('/api/auth/register').send({
-    email: 'observability-xhh2@example.com',
-    displayName: 'Observability XHH2 User',
-    password: 'password123',
-  });
-  assert.equal(reg2.status, 201);
+  const authed2 = await signInToNewHousehold(app, 'observability-xhh2@example.com');
 
   const upload2 = await authed2
     .post('/api/import/upload-pdf-bundle')

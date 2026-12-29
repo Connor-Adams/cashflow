@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Span } from '@opentelemetry/api';
-import { HouseholdMember, Job, JobRun } from '../models';
+import { Job, JobRun, User } from '../models';
 import { enqueueNotification } from '../notifications';
 import { logger } from '../observability/logger';
 import { runJobSpan } from '../observability/jobSpan';
@@ -62,23 +62,12 @@ export interface TickOutcome {
   error?: string;
 }
 
-export interface TickOptions {
-  /**
-   * Who gets a `job.failed` notification if this tick throws. A manual run
-   * passes the requesting household's owners. When omitted — cron ticks and
-   * internally chained runs — every household owner is notified, so the
-   * `job.failed` preference toggle covers scheduled failures too. Pass `[]`
-   * to suppress.
-   */
-  failureNotificationUserIds?: number[];
-}
-
-export async function tick(def: JobDefinition, opts: TickOptions = {}): Promise<TickOutcome> {
+export async function tick(def: JobDefinition): Promise<TickOutcome> {
   const tickId = randomUUID();
   return withContext({ jobName: def.name, tickId }, () =>
     runJobSpan(
       { spanName: `job.${def.name}`, jobName: def.name, tickId },
-      (span) => tickInner(def, opts, span),
+      (span) => tickInner(def, span),
     ),
   );
 }
@@ -125,34 +114,30 @@ async function pruneRuns(jobName: string, keep = 100): Promise<void> {
 }
 
 /**
- * Distinct user ids of every household owner. Jobs are process-wide (not
- * household-scoped), so a scheduled failure is reported to all owners.
+ * Who hears about a failed job. One run covers every household, so its error
+ * can name another household's bank: only the people running the app get it.
  */
-async function allHouseholdOwnerIds(): Promise<number[]> {
-  const owners = await HouseholdMember.findAll({
-    where: { role: 'owner' },
-    attributes: ['userId'],
+async function superadminIds(): Promise<number[]> {
+  const admins = await User.findAll({
+    where: { globalRole: 'superadmin' },
+    attributes: ['id'],
   });
-  return [...new Set(owners.map((o) => o.userId))];
+  return admins.map((admin) => admin.id);
 }
 
 async function notifyFailure(
   def: JobDefinition,
   run: JobRun | null,
   message: string,
-  explicitUserIds: number[] | undefined,
 ): Promise<void> {
   if (!run) return;
-  let userIds = explicitUserIds;
-  if (userIds === undefined) {
-    try {
-      userIds = await allHouseholdOwnerIds();
-    } catch (err) {
-      logger.error({ err, name: def.name, runId: run.id }, 'job_failure_recipients_lookup_failed');
-      return;
-    }
+  let userIds: number[];
+  try {
+    userIds = await superadminIds();
+  } catch (err) {
+    logger.error({ err, name: def.name, runId: run.id }, 'job_failure_recipients_lookup_failed');
+    return;
   }
-  if (userIds.length === 0) return;
   await Promise.all(userIds.map(async (userId) => {
     try {
       await enqueueNotification(userId, 'job.failed', {
@@ -167,7 +152,7 @@ async function notifyFailure(
   }));
 }
 
-async function tickInner(def: JobDefinition, opts: TickOptions, span?: Span): Promise<TickOutcome> {
+async function tickInner(def: JobDefinition, span?: Span): Promise<TickOutcome> {
   const startedAt = new Date();
   const cfg = await resolveJobConfig(def);
   if (!cfg.enabled) {
@@ -259,7 +244,7 @@ async function tickInner(def: JobDefinition, opts: TickOptions, span?: Span): Pr
     });
     const truncated = truncate(message, ERROR_MAX);
     await finishRun(run, { status: 'failed', durationMs, errorMessage: truncated });
-    await notifyFailure(def, run, truncated, opts.failureNotificationUserIds);
+    await notifyFailure(def, run, truncated);
     await pruneRuns(def.name);
     span?.setAttribute('cashflow.job.result', 'failure');
     span?.recordException(err as Error);

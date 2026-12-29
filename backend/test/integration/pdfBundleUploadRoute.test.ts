@@ -14,6 +14,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import request from 'supertest';
+import { signInToNewHousehold } from './_setup/newHousehold.js';
 import { testAgent } from './_setup/testServer.js';
 import { setupPgTestDb, teardownPgTestDb, type PgTestDb } from './_setup/pgTestDb.js';
 
@@ -245,13 +246,7 @@ test('GET /api/import/pdf-batch/:id: 404 for a batch belonging to another househ
   const { PdfImportBatch } = models;
 
   // Create a second user + household to own the foreign batch
-  const authed2 = testAgent(app);
-  const reg2 = await authed2.post('/api/auth/register').send({
-    email: 'pdfbundle2@example.com',
-    displayName: 'PDF Bundle User 2',
-    password: 'password123',
-  });
-  assert.equal(reg2.status, 201);
+  const authed2 = await signInToNewHousehold(app, 'pdfbundle2@example.com');
 
   // The second user uploads a batch (so we have a real householdId)
   const upload2 = await authed2

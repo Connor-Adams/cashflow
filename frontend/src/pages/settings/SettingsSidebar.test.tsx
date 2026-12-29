@@ -70,6 +70,16 @@ describe('SettingsSidebar', () => {
     expect(locked.closest('[aria-disabled="true"]')).not.toBeNull()
   })
 
+  it('opens Jobs to the admin only, not to other household owners', () => {
+    mockUseAuth.mockReturnValue({ user: { household: { role: 'owner' }, globalRole: null } })
+    const { unmount } = renderSidebar()
+    expect(screen.queryByRole('link', { name: 'Jobs' })).not.toBeInTheDocument()
+    unmount()
+    mockUseAuth.mockReturnValue({ user: { household: { role: 'owner' }, globalRole: 'superadmin' } })
+    renderSidebar()
+    expect(screen.getByRole('link', { name: 'Jobs' })).toBeInTheDocument()
+  })
+
   it('treats superadmin as owner for Feedback', () => {
     mockUseAuth.mockReturnValue({ user: { household: { role: 'member' }, globalRole: 'superadmin' } })
     renderSidebar()

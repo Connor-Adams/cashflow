@@ -3,7 +3,7 @@ import { Icon } from '@connor-adams/designsystem'
 import { cn } from '@/lib/utils'
 import { useAuth } from '../../lib/useAuth'
 
-type SettingsNavItem = { to: string; label: string; ownerOnly?: boolean }
+type SettingsNavItem = { to: string; label: string; ownerOnly?: boolean; adminOnly?: boolean }
 type SettingsNavGroup = { id: string; label: string; items: SettingsNavItem[] }
 
 const GROUPS: SettingsNavGroup[] = [
@@ -35,7 +35,7 @@ const GROUPS: SettingsNavGroup[] = [
     label: 'Advanced',
     items: [
       { to: '/settings/imports', label: 'Imports' },
-      { to: '/settings/jobs', label: 'Jobs' },
+      { to: '/settings/jobs', label: 'Jobs', adminOnly: true },
       { to: '/settings/api-tokens', label: 'API tokens' },
       { to: '/settings/audit-log', label: 'Audit log' },
       { to: '/settings/backup', label: 'Backup & export' },
@@ -51,8 +51,8 @@ const linkBase = 'flex items-center justify-between rounded-md px-3 py-1.5 text-
 
 export function SettingsSidebar() {
   const auth = useAuth()
-  const isOwner =
-    auth.user?.household?.role === 'owner' || auth.user?.globalRole === 'superadmin'
+  const isAdmin = auth.user?.globalRole === 'superadmin'
+  const isOwner = auth.user?.household?.role === 'owner' || isAdmin
 
   return (
     <nav className="flex w-48 shrink-0 flex-col gap-4" aria-label="Settings sections">
@@ -62,12 +62,12 @@ export function SettingsSidebar() {
             {group.label}
           </span>
           {group.items.map((item) => {
-            if (item.ownerOnly && !isOwner) {
+            if ((item.ownerOnly && !isOwner) || (item.adminOnly && !isAdmin)) {
               return (
                 <span
                   key={item.to}
                   aria-disabled="true"
-                  title="Owner only"
+                  title={item.adminOnly ? 'Admin only' : 'Owner only'}
                   className={cn(linkBase, 'cursor-not-allowed text-muted-foreground/60')}
                 >
                   {item.label}
