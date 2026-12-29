@@ -115,9 +115,5 @@ export async function rollPersonalCarryforwards(
 ): Promise<RollResult> {
   const balances = computePersonalCarryforwards(ret, facts, r);
   const written = await persistCarryforwards(entityId, year, balances);
-  return {
-    written: Object.entries(balances)
-      .filter(([kind]) => written.has(kind))
-      .map(([kind, amount]) => ({ kind, amount })),
-  };
+  return { written: written.map(([kind, amount]) => ({ kind, amount })) };
 }

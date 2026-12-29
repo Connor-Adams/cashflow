@@ -226,6 +226,14 @@ test('PATCH /api/subscriptions/:id accepts cadence and recomputes annual cost (A
   // Annualized cost for an annual cadence equals the per-period amount.
   assert.equal(Number(patched.body.annualizedCost), Number(perPeriod.toFixed(4)));
 
+  // Loading the list runs detection again, which reads this merchant as monthly.
+  const reloaded = await primaryAgent.get('/api/subscriptions');
+  const kept = (
+    reloaded.body.items as Array<{ id: number; cadence: string; annualizedCost: string }>
+  ).find((i) => i.id === netflix!.id);
+  assert.equal(kept!.cadence, 'annual');
+  assert.equal(Number(kept!.annualizedCost), Number(perPeriod.toFixed(4)));
+
   // Restore monthly so later tests see the original cadence; annual cost goes
   // back to amount * 12.
   const restored = await primaryAgent

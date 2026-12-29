@@ -564,6 +564,7 @@ describe('TransactionsPage links from other pages (#58)', () => {
 
   it.each([
     ['merchant=Costco', { merchant: 'Costco' }, 'Merchant: Costco'],
+    ['business=true', { business: 'true' }, 'Business only'],
     ['accountId=4', { accountId: '4' }, 'Account: Joint Visa'],
     ['category=%28uncategorized%29', { category: '(uncategorized)' }, 'Category: (uncategorized)'],
   ])('%s filters the list and shows a chip that removes it', async (query, filter, chipLabel) => {

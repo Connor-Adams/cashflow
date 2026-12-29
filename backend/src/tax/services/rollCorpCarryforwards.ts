@@ -42,9 +42,5 @@ export async function rollCorpCarryforwards(
 ): Promise<CorpRollResult> {
   const balances = computeCorpCarryforwards(ret.totals);
   const written = await persistCarryforwards(entityId, asOfYear, balances);
-  return {
-    written: Object.entries(balances)
-      .filter(([kind]) => written.has(kind))
-      .map(([kind, amount]) => ({ kind, amount: amount.toFixed(4) })),
-  };
+  return { written: written.map(([kind, amount]) => ({ kind, amount: amount.toFixed(4) })) };
 }

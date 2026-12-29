@@ -139,6 +139,7 @@ const LIST_PAGING_KEYS = new Set(['page', 'pageSize', 'limit']);
 const TRANSACTION_FILTER_KEYS = new Set([
   'accountId',
   'reviewFlag',
+  'business',
   'currency',
   'category',
   'importBatch',
@@ -281,6 +282,8 @@ export async function buildTransactionFilterWhere(
   }
   const reviewFlag = read.flag('reviewFlag');
   if (reviewFlag !== null) where.reviewFlag = reviewFlag;
+  const business = read.flag('business');
+  if (business !== null) where.finalBusiness = business;
   const currency = read.text('currency');
   if (currency !== null) where.currency = currency.toUpperCase().slice(0, 3);
   const category = read.text('category');

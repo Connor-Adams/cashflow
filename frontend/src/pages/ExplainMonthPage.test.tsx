@@ -56,6 +56,23 @@ vi.mock('../lib/api', () => ({
           transactionFilter: { reviewFlag: true },
           meta: {},
         },
+        {
+          id: 'f3',
+          kind: 'business_summary',
+          title: 'Business spend up: 310.00 CAD',
+          summary: 'Business spend up 60.00 CAD vs 2026-04.',
+          currency: 'CAD',
+          monthlyImpact: 60,
+          severity: 'low',
+          supportingTransactionIds: [],
+          transactionFilter: {
+            dateFrom: '2026-05-01',
+            dateTo: '2026-05-31',
+            businessOnly: true,
+            currency: 'CAD',
+          },
+          meta: {},
+        },
       ],
       aiSummary: null,
     }),
@@ -88,6 +105,16 @@ describe('ExplainMonthPage', () => {
     // MonthOverMonthSection renders a <dl> with "Spend", "Income", "Net" as <dt> labels
     const spendLabels = await screen.findAllByText('Spend')
     expect(spendLabels.length).toBeGreaterThan(0)
+  })
+
+  it('links business spend to the business transactions of that month', async () => {
+    renderPage()
+    const card = (await screen.findByText('Business spend up: 310.00 CAD')).closest('li, article, div')!
+    const hrefs = screen.getAllByRole('link').map((link) => link.getAttribute('href'))
+    expect(card).toBeInTheDocument()
+    expect(hrefs).toContain(
+      '/transactions?dateFrom=2026-05-01&dateTo=2026-05-31&currency=CAD&business=true',
+    )
   })
 
   it('renders the spend_change finding group heading', async () => {
