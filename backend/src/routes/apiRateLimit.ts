@@ -1,4 +1,4 @@
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 
 /**
  * Shared per-route rate limiters for authenticated JSON endpoints.

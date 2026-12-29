@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import type { ClientLogLevel, ClientLogPayload } from '@cashflow/shared';
 import { logger } from '../observability/logger';
 import { ClientErrorEvent } from '../models';

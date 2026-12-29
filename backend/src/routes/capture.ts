@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import cors from 'cors';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import { currentAuth, requireAuth } from '../auth/middleware';
 import { createScopedTokenRouter } from './scopedTokens';
 import { captureAuth } from '../auth/captureAuth';

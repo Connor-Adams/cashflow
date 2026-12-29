@@ -1,4 +1,4 @@
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 
 /** AI calls are cost-sensitive; keep modest defaults. */
 export const aiSuggestLimiter = rateLimit({
