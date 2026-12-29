@@ -210,3 +210,80 @@ test('fund activity: a row with no label is reported, never guessed at', () => {
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /2026-06-03/);
 });
+
+// ---- Savings deposit rows split into two lines the same way. ----
+
+function savingsDeposit(...rows: string[]) {
+  const texts = [
+    'Your investment activity with Royal Bank of Canada',
+    'Your savings deposit activity',
+    'Amount of',
+    'Transaction                                        transaction ($)   Total value ($)',
+    'RBC Savings Deposit',
+    ...rows,
+    'Page 4 of 8',
+  ];
+  const lines = [
+    ...fundStatement(...OPENING, ...CLOSING).slice(0, 4),
+    ...texts.map((text, i) => mkGlued(text, 4, 690 - i * 12)),
+    ...fundStatement(...OPENING, ...CLOSING).slice(4),
+  ];
+  const out = rbcInvestmentParser.parse(lines, { defaultCurrency: 'CAD' });
+  return {
+    warnings: out.warnings,
+    rows: out.transactions.map((t) => ({
+      date: t.date,
+      text: t.merchantRaw,
+      amount: t.amount,
+      type: t.overrideTxnType ?? null,
+      hint: t.txnTypeHint ?? null,
+    })),
+  };
+}
+
+const INTEREST = { date: '2026-06-03', text: 'Interest Reinvested', amount: 1.25, type: 'interest', hint: null };
+const SWITCH = { date: '2026-06-03', text: 'Investment Switch', amount: -501.25, type: 'investment', hint: null };
+
+test('savings deposit: rows with their numbers on the line above are read', () => {
+  const { rows, warnings } = savingsDeposit(
+    '500.00',
+    'Opening Balance',
+    '1.25   501.25',
+    'Jun 03 2026   Interest Reinvested',
+    '-501.25   0.00',
+    'Jun 03 2026   Investment Switch',
+    '0.00',
+    'Jun 30 2026   Closing Balance',
+  );
+  assert.deepEqual(rows, [INTEREST, SWITCH]);
+  assert.deepEqual(warnings, []);
+});
+
+test('savings deposit: rows with their label on the line below are read the same', () => {
+  const { rows, warnings } = savingsDeposit(
+    '500.00',
+    'Opening Balance',
+    'Jun 03 2026                       1.25   501.25',
+    'Interest Reinvested',
+    'Jun 03 2026                       -501.25   0.00',
+    'Investment Switch',
+    'Jun 30 2026                       0.00',
+    'Closing Balance',
+  );
+  assert.deepEqual(rows, [INTEREST, SWITCH]);
+  assert.deepEqual(warnings, []);
+});
+
+test('savings deposit: money going out is never left to be guessed as spending', () => {
+  const { rows } = savingsDeposit('-40.00   460.00', 'Jun 10 2026   Withdrawal');
+  assert.deepEqual(rows, [
+    { date: '2026-06-10', text: 'Withdrawal', amount: -40, type: null, hint: 'transfer' },
+  ]);
+});
+
+test('a row with a label but no amount is reported, not dropped in silence', () => {
+  const { rows, warnings } = savingsDeposit('Jun 10 2026   Contribution', '500.00', 'Jun 30 2026   Closing Balance');
+  assert.deepEqual(rows, []);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /2026-06-10/);
+});
