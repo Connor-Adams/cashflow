@@ -1,4 +1,4 @@
-import { Op, type Transaction } from 'sequelize';
+import { Op, type CreationAttributes, type Transaction } from 'sequelize';
 import { Account } from '../models/Account';
 import { Household } from '../models/Household';
 import { InvestmentActivity } from '../models/InvestmentActivity';
@@ -20,6 +20,20 @@ const CARRY_FORWARD_MAX_DAYS = 10;
 
 // Float residue left by replaying fractional buys and sells is not a position.
 const UNITS_EPSILON = 1e-9;
+
+/** What a rebuild overwrites on a day that is already stored. */
+const SNAPSHOT_VALUE_COLUMNS: (keyof CreationAttributes<PortfolioDailySnapshot>)[] = [
+  'marketValueNative',
+  'currency',
+  'fxRateToCad',
+  'marketValueCad',
+  'cashFlowNative',
+  'cashFlowCad',
+  'isPartial',
+  'missingDataReasons',
+  'computedAt',
+  'updatedAt',
+];
 
 function toIsoDate(d: Date): string {
   return d.toISOString().slice(0, 10);
@@ -298,6 +312,7 @@ export async function buildDailySnapshotsForHousehold(args: BuildDailySnapshotsA
     }
 
     let dayHasPartial = false;
+    const dayRows: CreationAttributes<PortfolioDailySnapshot>[] = [];
     for (const acct of accounts) {
       const acctCurrency = acct.defaultCurrency ?? 'CAD';
       const acctFx = rateToCad(acctCurrency, d);
@@ -371,31 +386,33 @@ export async function buildDailySnapshotsForHousehold(args: BuildDailySnapshotsA
       if (isPartial) dayHasPartial = true;
       const cashFlowCad = fromUnits(cashFlowCadU);
 
-      try {
-        await PortfolioDailySnapshot.upsert(
-          {
-            householdId,
-            accountId: acct.id,
-            date: d,
-            marketValueNative: fromUnits(mvNativeU).toFixed(4),
-            currency: acctCurrency,
-            // 0 = no rate yet. The CAD columns are then what could be converted.
-            fxRateToCad: (acctFx?.rate ?? 0).toFixed(6),
-            marketValueCad: fromUnits(mvCadU).toFixed(4),
-            cashFlowNative: (acctFx ? cashFlowCad / acctFx.rate : 0).toFixed(4),
-            cashFlowCad: cashFlowCad.toFixed(4),
-            isPartial,
-            missingDataReasons: isPartial ? [...reasons] : null,
-            computedAt: now,
-          },
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          { conflictFields: ['household_id', 'account_id', 'date'] as any },
-        );
-      } catch (err) {
-        errors.push(`upsert failed for ${acct.id}:${d}: ${err instanceof Error ? err.message : String(err)}`);
-      }
+      dayRows.push({
+        householdId,
+        accountId: acct.id,
+        date: d,
+        marketValueNative: fromUnits(mvNativeU).toFixed(4),
+        currency: acctCurrency,
+        // 0 = no rate yet. The CAD columns are then what could be converted.
+        fxRateToCad: (acctFx?.rate ?? 0).toFixed(6),
+        marketValueCad: fromUnits(mvCadU).toFixed(4),
+        cashFlowNative: (acctFx ? cashFlowCad / acctFx.rate : 0).toFixed(4),
+        cashFlowCad: cashFlowCad.toFixed(4),
+        isPartial,
+        missingDataReasons: isPartial ? [...reasons] : null,
+        computedAt: now,
+      });
     }
     if (d < from) continue;
+    // One statement for the whole day. The next run starts after the newest day
+    // stored, so a day an interrupted run left half written would stay that way.
+    try {
+      await PortfolioDailySnapshot.bulkCreate(dayRows, {
+        updateOnDuplicate: SNAPSHOT_VALUE_COLUMNS,
+        conflictAttributes: ['householdId', 'accountId', 'date'],
+      });
+    } catch (err) {
+      errors.push(`snapshots failed for ${d}: ${err instanceof Error ? err.message : String(err)}`);
+    }
     if (dayHasPartial) partialDays++;
     daysBuilt++;
   }
