@@ -9,6 +9,7 @@ import {
 } from '../models';
 import { currentAuth } from '../auth/middleware';
 import { visibleTransactionWhere } from '../auth/scope';
+import { isNonSpend } from '../summary/classifyTransactionFlow';
 import { num } from '../util/numbers';
 import { resolveDeductiblePercent } from '../tax/util/deductiblePercent';
 
@@ -75,6 +76,10 @@ export interface TaxSummaryInputRow {
   hstGstAmount: string | null;
   /** TransactionTaxMetadata.reviewedForTax (false when no metadata). */
   reviewedForTax: boolean;
+  /** What isNonSpend needs to tell an expense from money moving. */
+  txnType?: string | null;
+  accountType?: string | null;
+  counterpartyRole?: string | null;
 }
 
 export interface TaxSummaryRollup {
@@ -94,7 +99,9 @@ export interface TaxSummaryRollup {
 /**
  * Aggregates transaction rows into per-currency rollups. Only counts charges
  * (amount < 0); positive amounts (refunds, transfers, payments) are ignored
- * because they would distort gross outflow against deductible totals.
+ * because they would distort gross outflow against deductible totals. An
+ * outflow that is not spend (transfer, card payment, investment, loan) is
+ * ignored too: moving money is not an expense, whatever account it leaves.
  *
  * Missing tax-metadata rows default to deductible 100% when finalBusiness is
  * true (matches the migration default), 0% otherwise — so unreviewed business
@@ -107,6 +114,7 @@ export function aggregateTaxSummary(
   for (const row of rows) {
     const amount = num(row.amount);
     if (amount == null || amount >= 0) continue;
+    if (isNonSpend(row.txnType, row.accountType, row.counterpartyRole)) continue;
     const gross = -amount;
     const deductiblePct = resolveDeductiblePercent(row.deductiblePercent, row.finalBusiness);
     const deductibleEstimate = gross * deductiblePct;
@@ -132,6 +140,15 @@ export function aggregateTaxSummary(
   return Array.from(out.values()).sort((a, b) =>
     a.currency.localeCompare(b.currency),
   );
+}
+
+/** The export's deductible amount for one row; what the summary leaves out is 0 here too. */
+export function deductibleAmount(
+  row: Pick<TaxSummaryInputRow, 'amount' | 'txnType' | 'accountType' | 'counterpartyRole'>,
+  deductiblePercent: string,
+): string {
+  const spent = isNonSpend(row.txnType, row.accountType, row.counterpartyRole) ? 0 : -(num(row.amount) ?? 0);
+  return (Math.max(0, spent) * Number(deductiblePercent)).toFixed(2);
 }
 
 /**
@@ -441,8 +458,9 @@ router.get('/business/tax-summary', async (req, res, next) => {
     const where = buildHygieneWhere(req);
     const rows = await Transaction.findAll({
       where,
-      attributes: ['id', 'amount', 'currency', 'finalBusiness'],
+      attributes: ['id', 'amount', 'currency', 'finalBusiness', 'txnType', 'counterpartyRole'],
       include: [
+        { model: Account, as: 'account', attributes: ['accountType'], required: false },
         {
           model: TransactionTaxMetadata,
           as: 'taxMetadata',
@@ -461,6 +479,10 @@ router.get('/business/tax-summary', async (req, res, next) => {
         deductiblePercent: meta?.deductiblePercent == null ? null : String(meta.deductiblePercent),
         hstGstAmount: meta?.hstGstAmount == null ? null : String(meta.hstGstAmount),
         reviewedForTax: Boolean(meta?.reviewedForTax),
+        txnType: r.txnType,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        accountType: ((r as any).account as Account | undefined)?.accountType ?? null,
+        counterpartyRole: r.counterpartyRole,
       };
     });
     res.json({
@@ -616,6 +638,8 @@ router.get('/exports/tax', async (req, res, next) => {
         'finalBusiness',
         'finalSplitType',
         'notes',
+        'txnType',
+        'counterpartyRole',
       ],
       include: [
         {
@@ -640,7 +664,7 @@ router.get('/exports/tax', async (req, res, next) => {
         {
           model: Account,
           as: 'account',
-          attributes: ['id', 'name'],
+          attributes: ['id', 'name', 'accountType'],
           required: false,
         },
       ],
@@ -654,13 +678,11 @@ router.get('/exports/tax', async (req, res, next) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const receipts = ((r as any).receipts ?? []) as { id: number }[];
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const acc = (r as any).account as { id: number; name: string } | undefined;
+      const acc = (r as any).account as Account | undefined;
       const declaredDeductible = meta?.deductiblePercent;
       const defaultDeductible = r.finalBusiness ? '1.0000' : '0.0000';
       const deductiblePercent =
         declaredDeductible == null ? defaultDeductible : String(declaredDeductible);
-      const amountNum = num(r.amount) ?? 0;
-      const deductibleAmount = (Math.max(0, -amountNum) * Number(deductiblePercent)).toFixed(2);
       return {
         id: r.id,
         date: r.date,
@@ -673,7 +695,15 @@ router.get('/exports/tax', async (req, res, next) => {
         finalSplitType: String(r.finalSplitType),
         taxTagName: meta?.taxTag?.name ?? null,
         deductiblePercent,
-        deductibleAmount,
+        deductibleAmount: deductibleAmount(
+          {
+            amount: String(r.amount),
+            txnType: r.txnType,
+            accountType: acc?.accountType,
+            counterpartyRole: r.counterpartyRole,
+          },
+          deductiblePercent,
+        ),
         hstGstAmount: meta?.hstGstAmount == null ? null : String(meta.hstGstAmount),
         receiptRequired: meta?.receiptRequired ?? Boolean(r.finalBusiness),
         hasReceipt: receipts.length > 0,

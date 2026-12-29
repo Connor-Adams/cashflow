@@ -8,7 +8,13 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveHoldingMarketValue, QUOTE_DIVERGENCE_RATIO } from './valuation';
+import {
+  inOneCurrency,
+  quoteForHolding,
+  resolveHoldingMarketValue,
+  valueHolding,
+  QUOTE_DIVERGENCE_RATIO,
+} from './valuation';
 
 test('resolveHoldingMarketValue — quote used when no broker value to compare', () => {
   const r = resolveHoldingMarketValue({
@@ -108,4 +114,63 @@ test('resolveHoldingMarketValue — guard inactive when broker per-unit unknown'
 
 test('QUOTE_DIVERGENCE_RATIO is a sane order-of-magnitude band', () => {
   assert.ok(QUOTE_DIVERGENCE_RATIO >= 2 && QUOTE_DIVERGENCE_RATIO <= 10);
+});
+
+test('quoteForHolding: a quote older than the statement gives way to the statement value', () => {
+  const quote = { pricedAt: new Date('2026-06-19T20:00:00Z') };
+  const holding = { statementDate: '2026-07-31', marketValue: '120.00' };
+  assert.equal(quoteForHolding(holding, quote), undefined);
+  assert.equal(quoteForHolding({ ...holding, statementDate: '2026-06-19' }, quote), quote, 'same day');
+  assert.equal(quoteForHolding({ ...holding, statementDate: '2026-05-31' }, quote), quote, 'newer quote');
+  assert.equal(quoteForHolding({ ...holding, marketValue: null }, quote), quote, 'no statement value to use');
+  assert.equal(quoteForHolding(holding, undefined), undefined);
+});
+
+// ─── A statement can print a US stock in CAD while its quote is in USD ───────
+
+const RATES = new Map([['CAD', { rate: 1, ratedDate: '2026-03-02' }], ['USD', { rate: 1.4, ratedDate: '2026-03-02' }]]);
+const NO_RATES = new Map<string, { rate: number; ratedDate: string }>();
+const printedInCad = {
+  statementDate: '2026-02-28', quantity: '10', price: '13', marketValue: '130', costBasis: '120', currency: 'CAD',
+};
+const usdQuote = (price: string) => ({ price, currency: 'USD', pricedAt: new Date('2026-03-02T20:00:00Z') });
+
+test('valueHolding: value and cost in one currency are left alone', () => {
+  const quote = { ...usdQuote('10'), currency: 'CAD' };
+  assert.deepEqual(valueHolding(printedInCad, quote, NO_RATES), { marketValue: 100, costBasis: 120, currency: 'CAD' });
+});
+
+test('valueHolding: a USD quote on a row printed in CAD puts value and cost in CAD', () => {
+  assert.deepEqual(valueHolding(printedInCad, usdQuote('10'), RATES), { marketValue: 140, costBasis: 120, currency: 'CAD' });
+  assert.deepEqual(
+    valueHolding({ ...printedInCad, costBasis: null }, usdQuote('10'), RATES),
+    { marketValue: 140, costBasis: null, currency: 'CAD' },
+  );
+});
+
+test('valueHolding: a CAD quote on a row printed in USD converts the cost', () => {
+  const printedInUsd = { ...printedInCad, currency: 'USD' };
+  const valued = valueHolding(printedInUsd, { ...usdQuote('18'), currency: 'CAD' }, RATES);
+  assert.deepEqual(valued, { marketValue: 180, costBasis: 168, currency: 'CAD' });
+});
+
+test('valueHolding: a value taken from the statement is in the statement currency', () => {
+  const statement = { marketValue: 130, costBasis: 120, currency: 'CAD' };
+  assert.deepEqual(valueHolding(printedInCad, usdQuote('0.5'), RATES), statement, 'quote of another security');
+  assert.deepEqual(valueHolding(printedInCad, usdQuote('10'), NO_RATES), statement, 'no rate to convert the quote');
+  const older = { ...usdQuote('10'), pricedAt: new Date('2026-02-01T20:00:00Z') };
+  assert.deepEqual(valueHolding(printedInCad, older, RATES), statement, 'quote older than the statement');
+});
+
+test('valueHolding: with no rate and no statement value, the cost is left out', () => {
+  const unpriced = { ...printedInCad, price: null, marketValue: null };
+  assert.deepEqual(valueHolding(unpriced, usdQuote('10'), NO_RATES), { marketValue: 100, costBasis: null, currency: 'USD' });
+});
+
+test('inOneCurrency: rows that agree keep their currency, rows that do not become CAD', () => {
+  const usd = { marketValue: 100, costBasis: 80, currency: 'USD' };
+  const cad = { marketValue: 140, costBasis: null, currency: 'CAD' };
+  assert.deepEqual(inOneCurrency([usd, usd], NO_RATES), [usd, usd]);
+  assert.deepEqual(inOneCurrency([usd, cad], RATES), [{ marketValue: 140, costBasis: 112, currency: 'CAD' }, cad]);
+  assert.equal(inOneCurrency([usd, cad], NO_RATES), null, 'they cannot be added up');
 });

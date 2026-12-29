@@ -509,3 +509,41 @@ test('a position missing from its account\'s newest statement was sold and earns
   const vdy = await models.PortfolioForwardProjection.findOne({ where: { householdId: hh.id, securityId: sold.id } });
   assert.equal(Number(vdy!.qtyBasis), 10);
 });
+
+test('builder: a USD stock on a statement printed in CAD still earns USD', async () => {
+  const hh = await makeHousehold();
+  const acct = await makeAccount(hh.id);
+  const sec = await makeSecurity(hh.id, { symbol: 'USX', currency: 'USD' });
+  await makeHolding({
+    accountId: acct.id, householdId: hh.id, securityId: sec.id,
+    statementDate: '2026-02-28', quantity: '10', currency: 'CAD',
+  });
+  for (const exDate of ['2025-04-15', '2025-07-15', '2025-10-15', '2026-01-15']) {
+    await makeDividend({ securityId: sec.id, exDate, amount: '1.00', currency: 'USD' });
+  }
+  await rebuildForwardProjectionsForHousehold(hh.id, new Date('2026-03-02T12:00:00Z'));
+  const row = await models.PortfolioForwardProjection.findOne({ where: { householdId: hh.id } });
+  assert.equal(row?.currency, 'USD');
+  assert.equal(Number(row?.projectedAnnualIncomeNative), 40);
+});
+
+test('builder: a payment in another currency is converted to the security currency', async () => {
+  const hh = await makeHousehold();
+  const acct = await makeAccount(hh.id);
+  const sec = await makeSecurity(hh.id, { symbol: 'USX', currency: 'USD' });
+  await models.FxRate.create({
+    fromCurrency: 'USD', toCurrency: 'CAD', ratedDate: '2026-02-27', rate: '1.4', source: 'test', fetchedAt: new Date(),
+  });
+  await makeHolding({
+    accountId: acct.id, householdId: hh.id, securityId: sec.id, statementDate: '2026-02-28', quantity: '10',
+  });
+  for (const tradeDate of ['2025-04-15', '2025-07-15', '2025-10-15', '2026-01-15']) {
+    await makeInterestActivity({
+      accountId: acct.id, householdId: hh.id, securityId: sec.id, tradeDate, amount: '14.00', currency: 'CAD',
+    });
+  }
+  await rebuildForwardProjectionsForHousehold(hh.id, new Date('2026-03-02T12:00:00Z'));
+  const row = await models.PortfolioForwardProjection.findOne({ where: { householdId: hh.id } });
+  assert.equal(row?.currency, 'USD');
+  assert.equal(Number(row?.projectedAnnualIncomeNative), 40);
+});

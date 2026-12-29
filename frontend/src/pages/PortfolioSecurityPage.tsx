@@ -192,7 +192,7 @@ export function PortfolioSecurityPage() {
       </section>
 
       <div className="mt-4">
-        <MarketDataCard overview={overview} currency={combined.currency} />
+        <MarketDataCard overview={overview} currency={security.currency} />
       </div>
 
       <div className="mt-4">
@@ -204,15 +204,15 @@ export function PortfolioSecurityPage() {
       </div>
 
       <div className="mt-4">
-        <FundFactsCard overview={overview} currency={combined.currency} />
+        <FundFactsCard overview={overview} currency={security.currency} />
       </div>
 
       <div className="mt-4">
-        <PriceChartCard securityId={security.id} currency={combined.currency} />
+        <PriceChartCard securityId={security.id} currency={security.currency} />
       </div>
 
       <div className="mt-4">
-        <DividendHistoryCard securityId={security.id} currency={combined.currency} />
+        <DividendHistoryCard securityId={security.id} currency={security.currency} />
       </div>
 
       <div className="mt-4">
@@ -299,8 +299,8 @@ function PerAccountCard({ row }: { row: PortfolioSecurityDetail['perAccount'][nu
         title={row.accountName}
         description={
           <>
-            Qty {row.currentQuantity} · MV {formatMoney(row.currentMarketValue, acbCurrency)} · Cost{' '}
-            {formatMoney(row.currentCostBasis, acbCurrency)} · Realized{' '}
+            Qty {row.currentQuantity} · MV {formatMoney(row.currentMarketValue, row.currency)} · Cost{' '}
+            {formatMoney(row.currentCostBasis, row.currency)} · Realized{' '}
             {formatMoney(row.acb.realizedTotal, acbCurrency)}
           </>
         }

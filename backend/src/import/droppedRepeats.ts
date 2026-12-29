@@ -11,13 +11,18 @@
  * bring it back.
  */
 import { Op } from 'sequelize';
-import { Transaction } from '../models';
+import { HoldingSnapshot, Transaction } from '../models';
 import { stableIdentityFingerprint } from './fingerprint';
 import type { PlannableCashRow } from './planCashRows';
+import type { NormalizedHoldingSnapshot } from './statementTypes';
 
 /** What an upload says when it added nothing but these. */
 export const DROPPED_REPEATS_NOTE =
   'This file was already imported. Only repeat charges that were left out last time were added.';
+
+/** The same, for holdings. */
+export const NEW_HOLDINGS_NOTE =
+  'This file was already imported. Only holdings that were not stored last time were added.';
 
 /** Said when an import would have to guess which missing rows are new. */
 export const ROWS_REMOVED_NOTE =
@@ -71,4 +76,41 @@ export async function findDroppedRepeats<T extends PlannableCashRow>(
   const missing = incomplete.reduce((sum, entry) => sum + missingFrom(entry), 0);
   if (missing > droppable) return none;
   return { rows: incomplete.flatMap(([, group]) => group), missing };
+}
+
+type StoredHolding = { security: { symbol: string; currency: string } | null };
+
+/**
+ * The statement's holdings that are not stored.
+ *
+ * Unlike the rows above, these are safe to add at any time. A snapshot is what
+ * the account held on one day, and nobody can delete a single one, so a missing
+ * one was never read. Without this, one changed trade in a month would keep that
+ * month's holdings out for good.
+ *
+ * They are matched on day and security, not on the fingerprint: that one keeps
+ * the symbol the row was imported with, and merging two securities changes it.
+ *
+ * `notReadBefore` also counts those stored after the import `priorImportId`, so
+ * the caller can tell how many of a file's other rows that import did not read.
+ */
+export async function findNewHoldings(
+  accountId: number,
+  rows: NormalizedHoldingSnapshot[],
+  priorImportId: number,
+): Promise<{ holdings: NormalizedHoldingSnapshot[]; notReadBefore: number }> {
+  if (rows.length === 0) return { holdings: [], notReadBefore: 0 };
+  const stored = await HoldingSnapshot.findAll({
+    where: { accountId, statementDate: { [Op.in]: rows.map((row) => row.statementDate) } },
+    include: [{ association: 'security', attributes: ['symbol', 'currency'] }],
+  });
+  const key = (date: string, security?: { symbol: string; currency: string } | null) =>
+    [date, security?.symbol.trim().toUpperCase(), security?.currency.trim().toUpperCase()].join('|');
+  const importOf = new Map(
+    stored.map((h) => [key(h.statementDate, (h as unknown as StoredHolding).security), h.importHistoryId]),
+  );
+  const importIds = rows.map((row) => importOf.get(key(row.statementDate, row.security)));
+  const holdings = rows.filter((_, i) => importIds[i] === undefined);
+  const storedSince = importIds.filter((id) => id != null && id > priorImportId).length;
+  return { holdings, notReadBefore: holdings.length + storedSince };
 }

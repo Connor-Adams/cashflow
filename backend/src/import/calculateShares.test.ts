@@ -114,3 +114,71 @@ test('recomputeTransactionAmounts sets finals', () => {
   assert.equal(out.finalBusiness, true);
   assert.equal(out.myShareAmount, -20);
 });
+
+/** A −80 purchase the AI answered "me, 100/0", before any override. */
+function aiSaidMe(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    amount: '-80.0000',
+    splitOverride: null,
+    autoSplitType: 'me',
+    pctMeOverride: null,
+    autoPctMe: '1.0000',
+    pctPartnerOverride: null,
+    autoPctPartner: '0.0000',
+    ...overrides,
+  };
+}
+
+test('recomputeTransactionAmounts: an explicit shared split is 50/50, not the percentages of the AI answer it replaced', () => {
+  const out = recomputeTransactionAmounts(aiSaidMe({ splitOverride: 'shared' }));
+  assert.equal(out.finalSplitType, 'shared');
+  assert.equal(out.finalPctMe, null);
+  assert.equal(out.finalPctPartner, null);
+  assert.equal(out.myShareAmount, -40);
+  assert.equal(out.partnerShareAmount, -40);
+});
+
+test('recomputeTransactionAmounts: percentages stated with the explicit split are kept', () => {
+  const out = recomputeTransactionAmounts(
+    aiSaidMe({ splitOverride: 'shared', pctMeOverride: '0.7500', pctPartnerOverride: '0.2500' }),
+  );
+  assert.equal(out.myShareAmount, -60);
+  assert.equal(out.partnerShareAmount, -20);
+});
+
+test('recomputeTransactionAmounts: one stated percentage leaves the rest to the other side, not to the AI', () => {
+  // Blending the stated 0.75 with the automatic 0 gave 100/0.
+  const explicitSplit = recomputeTransactionAmounts(
+    aiSaidMe({ splitOverride: 'shared', pctMeOverride: '0.7500' }),
+  );
+  assert.equal(explicitSplit.partnerShareAmount, -20);
+
+  const automaticSplit = recomputeTransactionAmounts(
+    aiSaidMe({ autoSplitType: 'shared', autoPctMe: '0.5000', autoPctPartner: '0.5000', pctMeOverride: '0.7500' }),
+  );
+  assert.equal(automaticSplit.finalPctPartner, null);
+  assert.equal(automaticSplit.partnerShareAmount, -20);
+});
+
+test('recomputeTransactionAmounts: an automatic split keeps the percentages that came with it', () => {
+  const out = recomputeTransactionAmounts(
+    aiSaidMe({ autoSplitType: 'shared', autoPctMe: '0.6000', autoPctPartner: '0.4000' }),
+  );
+  assert.equal(out.finalPctMe, 0.6);
+  assert.equal(out.partnerShareAmount, -32);
+});
+
+test('recomputeTransactionAmounts: restating the automatic split type keeps its percentages', () => {
+  // "Shared" clicked on a row a 70/30 rule already shared: the same answer, not a new one.
+  const out = recomputeTransactionAmounts(
+    aiSaidMe({ splitOverride: 'shared', autoSplitType: 'shared', autoPctMe: '0.7000', autoPctPartner: '0.3000' }),
+  );
+  assert.equal(out.finalPctMe, 0.7);
+  assert.equal(out.partnerShareAmount, -24);
+});
+
+test('recomputeTransactionAmounts: a stated "shared" never takes over a 100/0 split', () => {
+  // Rows stored before type and percentages travelled together read "shared, 1/0".
+  const out = recomputeTransactionAmounts(aiSaidMe({ splitOverride: 'shared', autoSplitType: 'shared' }));
+  assert.equal(out.partnerShareAmount, -40);
+});

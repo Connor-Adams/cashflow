@@ -26,6 +26,7 @@ import { Op, type WhereOptions } from 'sequelize';
 import { Receipt, TaxCategory, Transaction } from '../models';
 import { addAnd } from '../util/addAnd';
 import { NON_SPEND_TXN_TYPES } from './classifyTransactionFlow';
+import { NOT_MONEY_OWED } from './moneyOwedWhere';
 
 export type ReceiptCompletenessFilter = 'all' | 'business' | 'tax-relevant';
 
@@ -85,7 +86,7 @@ type MissingInput = AggregateInput & {
 
 /**
  * Build the Transaction WHERE for eligible spend rows. Negative-amount rows
- * with txnType not in NON_SPEND_TXN_TYPES, optionally currency-filtered,
+ * with txnType not in NON_SPEND_TXN_TYPES and no loan tag, optionally currency-filtered,
  * optionally narrowed by the business / tax-relevant filter.
  *
  * For 'tax-relevant', the deductible category labels are loaded from the
@@ -102,6 +103,7 @@ async function buildSpendWhere(
     amount: { [Op.lt]: 0 },
     txnType: { [Op.notIn]: Array.from(NON_SPEND_TXN_TYPES) },
   };
+  addAnd(baseWhere, NOT_MONEY_OWED);
   if (currency) {
     baseWhere.currency = currency;
   }

@@ -111,6 +111,7 @@ async function loadDashboard(period: Record<string, unknown>, ctx: ChatScope): P
         'reviewFlag',
         'txnType',
         'linkedTransactionId',
+        'counterpartyRole',
       ],
       order: [['id', 'ASC']],
       raw: true,

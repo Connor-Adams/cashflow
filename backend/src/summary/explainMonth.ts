@@ -44,6 +44,7 @@ export interface ExplainMonthTxnRow {
   /** The owning account's type. Drives the dashboard's isNonSpend rule (any
    *  outflow on an investment account is money movement). Absent → null. */
   accountType?: string | null;
+  counterpartyRole?: string | null;
 }
 
 /** Subscription row consumed by the aggregator. Same shape as
@@ -211,6 +212,7 @@ function flowOf(row: ExplainMonthTxnRow, amount: number): FlowBucket {
     merchantRaw: row.merchantRaw,
     merchantClean: row.merchantClean,
     category: row.finalCategory,
+    counterpartyRole: row.counterpartyRole,
   });
 }
 

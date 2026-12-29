@@ -84,6 +84,7 @@ export type SankeyTxnRow = {
   txnType: string | null;
   /** Account type — used to gate non-spend classification (investment). */
   accountType: string | null;
+  counterpartyRole?: string | null;
 };
 
 export type SankeyNodeKind =
@@ -341,10 +342,10 @@ export function aggregateSankey(
     if (amount == null) continue;
     // Money movement (transfers/invest/dividends, or any investment-account
     // row) is not income or spend in the Sankey sense.
-    if (isNonCategorical(row.txnType, row.accountType)) continue;
+    if (isNonCategorical(row.txnType, row.accountType, row.counterpartyRole)) continue;
 
     totalTransactionCount += 1;
-    const nonSpend = isNonSpend(row.txnType, row.accountType);
+    const nonSpend = isNonSpend(row.txnType, row.accountType, row.counterpartyRole);
     const amtU = toUnits(amount);
 
     if (amount < 0 && !nonSpend) {

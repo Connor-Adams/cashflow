@@ -1,6 +1,6 @@
 import { Op } from 'sequelize';
 import { latestActivePositions } from '../portfolio/latestHoldings';
-import { resolveHoldingMarketValue } from '../portfolio/valuation';
+import { quoteForHolding, resolveHoldingMarketValue } from '../portfolio/valuation';
 
 export type PortfolioRow = {
   accountId: number;
@@ -31,6 +31,7 @@ function n(raw: unknown): number | null {
 type ValuableHolding = {
   accountId: number;
   securityId: number;
+  statementDate: string;
   quantity: string;
   price: string | null;
   marketValue: string | null;
@@ -38,7 +39,7 @@ type ValuableHolding = {
 };
 
 /** Minimal shape of a SecurityPrice row needed to value a position. */
-type ValuablePrice = { price: string | null; currency: string };
+type ValuablePrice = { price: string | null; currency: string; pricedAt: Date };
 
 /**
  * Pure valuation of a set of current positions at `asOf`, given the resolved
@@ -56,11 +57,11 @@ export function valuePositionsAsOf(
   const rows: PortfolioRow[] = [];
   const gaps: PortfolioGap[] = [];
   for (const h of latest) {
-    const price = priceBySecurity.get(h.securityId);
+    const price = quoteForHolding(h, priceBySecurity.get(h.securityId));
     const quantity = n(h.quantity) ?? 0;
     const quotePrice = n(price?.price);
     const importedValue = n(h.marketValue);
-    const currency = price?.currency || h.currency;
+    let currency = price?.currency || h.currency;
 
     // Quote-vs-broker sanity guard (issue #549): a live quote that diverges
     // implausibly from the broker per-unit price is a symbol→ticker collision
@@ -68,12 +69,15 @@ export function valuePositionsAsOf(
     // quote nor an imported value exists, emit a price_unavailable gap.
     let marketValue: number | null = null;
     if (quotePrice != null || importedValue != null) {
-      marketValue = resolveHoldingMarketValue({
+      const valued = resolveHoldingMarketValue({
         quantity,
         importedValue,
         importedPrice: n(h.price),
         quotePrice,
-      }).marketValue;
+      });
+      marketValue = valued.marketValue;
+      // The statement's value is in the statement's currency, not the quote's.
+      if (importedValue != null && !valued.usedQuote) currency = h.currency;
     }
 
     if (marketValue == null) {
@@ -91,10 +95,11 @@ export function valuePositionsAsOf(
  * market value at `asOf`. Value resolution order, matching the existing
  * `portfolio.ts` logic so net worth agrees with the Portfolio page:
  *
- *   1. quantity × latest SecurityPrice ≤ asOf, if a price row exists
+ *   1. quantity × latest SecurityPrice ≤ asOf, if one exists from the statement
+ *      day or later
  *   2. HoldingSnapshot.marketValue (the import-time value from the bank CSV)
- *      when no price row is available — common for crypto and illiquid
- *      securities that don't have quotes in our SecurityPrice cache
+ *      when there is none — common for crypto and illiquid securities that
+ *      don't have quotes in our SecurityPrice cache
  *   3. otherwise emit a `price_unavailable` gap and exclude
  *
  * Currency falls back from `latestPrice.currency` to `holding.currency` so

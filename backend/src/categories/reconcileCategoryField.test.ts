@@ -75,3 +75,18 @@ test('a path with no usable segment stores neither a name nor an id', async () =
   assert.equal(inst.data.finalCategory, null);
   assert.equal(inst.data.finalCategoryId, null);
 });
+
+// The nightly run writes the category it found again. When that is the name the
+// row already had, nothing is dirty, so a row stored without an id never got one.
+test('a name stored without its id gets the id on the next save', async () => {
+  const inst = fakeInstance({ finalCategory: 'Internet', finalCategoryId: null }, new Set());
+  await reconcileCategoryField({ instance: inst, householdId, strField: 'finalCategory', idField: 'finalCategoryId' });
+  assert.equal(inst.data.finalCategoryId, child);
+  assert.equal(inst.data.finalCategory, 'Internet');
+});
+
+test('an id column that was not loaded is left alone', async () => {
+  const inst = fakeInstance({ finalCategory: 'Internet' }, new Set());
+  await reconcileCategoryField({ instance: inst, householdId, strField: 'finalCategory', idField: 'finalCategoryId' });
+  assert.equal('finalCategoryId' in inst.data, false);
+});

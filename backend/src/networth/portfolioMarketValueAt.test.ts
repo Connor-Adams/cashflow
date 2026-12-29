@@ -287,3 +287,30 @@ test('portfolioMarketValueAt: includes accounts closed after asOf', async () => 
   assert.equal(result.rows.length, 1);
   assert.equal(result.rows[0].marketValue, 1000);
 });
+
+test('portfolioMarketValueAt: a statement value beats a quote from before the statement', async () => {
+  const acc = await seedAccount('TFSA');
+  const sec = await seedSecurity('VFV');
+  await seedHolding(acc.id, sec.id, '2026-07-31', 10);
+  await models.HoldingSnapshot.update({ price: '12', marketValue: '120' } as never, { where: { accountId: acc.id } });
+  await seedPrice(sec.id, '2026-06-19T20:00:00Z', 10);
+
+  const stale = await mod.portfolioMarketValueAt('2026-07-31', [acc.id]);
+  assert.equal(stale.rows[0].marketValue, 120);
+
+  await seedPrice(sec.id, '2026-08-04T20:00:00Z', 13);
+  const fresh = await mod.portfolioMarketValueAt('2026-08-05', [acc.id]);
+  assert.equal(fresh.rows[0].marketValue, 130);
+});
+
+test('portfolioMarketValueAt: a statement value kept over a rejected quote keeps its own currency', async () => {
+  const acc = await seedAccount('TFSA');
+  const sec = await seedSecurity('GOLD', 'USD');
+  await seedHolding(acc.id, sec.id, '2026-07-31', 1);
+  await models.HoldingSnapshot.update({ price: '5000', marketValue: '5000' } as never, { where: { accountId: acc.id } });
+  await seedPrice(sec.id, '2026-08-04T20:00:00Z', 2);
+  await models.SecurityPrice.update({ currency: 'USD' } as never, { where: { securityId: sec.id } });
+
+  const { rows } = await mod.portfolioMarketValueAt('2026-08-05', [acc.id]);
+  assert.deepEqual([rows[0].marketValue, rows[0].currency], [5000, 'CAD']);
+});

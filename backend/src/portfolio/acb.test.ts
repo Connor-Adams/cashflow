@@ -291,60 +291,60 @@ test('DRIP into a closed position (qty 0) starts a fresh ACB', () => {
 
 // ---------------------------------------------------------------------------
 // Fee / commission handling (CRA rules)
+//
+// Every importer stores the cash a trade moved, commission already inside, so
+// `fees` must not be counted a second time. One test per stored shape.
 // ---------------------------------------------------------------------------
 
-test('BUY with fees: fees are added to total cost and affect per-unit ACB', () => {
-  // 10 units, $1000 trade amount, $9.99 commission → total cost $1009.99
-  const r = computeAcb([act('2024-01-15', 'buy', 10, 1000, 'CAD', 9.99)]);
-  APPROX(r.finalState.totalCost, 1009.99);
-  APPROX(r.finalState.acbPerUnit, 1009.99 / 10);
+test('BUY: the commission is already in the amount and is not added again', () => {
+  // 10 units at $100 with a $5 commission: the account paid $1005.
+  const r = computeAcb([act('2024-01-15', 'buy', 10, -1005, 'CAD', 5)]);
+  APPROX(r.finalState.totalCost, 1005);
+  APPROX(r.finalState.acbPerUnit, 100.5);
   assert.equal(r.finalState.quantity, 10);
 });
 
-test('SELL with fees: fees reduce net proceeds and therefore realized gain', () => {
-  // BUY 10 @ $100 each = $1000 total cost, no fees → ACB $100/unit
-  // SELL 10 @ $1300 gross, $9.99 commission → net proceeds $1290.01
-  // Realized gain = $1290.01 - $1000 = $290.01
+test('SELL: the commission is already out of the amount and is not taken off again', () => {
+  // Sold 10 at $130 with a $5 commission: the account received $1295.
   const r = computeAcb([
-    act('2024-01-15', 'buy', 10, 1000, 'CAD', null),
-    act('2024-03-15', 'sell', 10, 1300, 'CAD', 9.99),
+    act('2024-01-15', 'buy', 10, -1005, 'CAD', 5),
+    act('2024-03-15', 'sell', 10, 1295, 'CAD', 5),
   ]);
   assert.equal(r.realizedEvents.length, 1);
-  APPROX(r.realizedEvents[0].proceeds, 1290.01);
-  APPROX(r.realizedEvents[0].costRemoved, 1000);
-  APPROX(r.realizedEvents[0].realizedGain, 290.01);
-  APPROX(r.realizedTotal, 290.01);
+  APPROX(r.realizedEvents[0].proceeds, 1295);
+  APPROX(r.realizedEvents[0].costRemoved, 1005);
+  APPROX(r.realizedTotal, 290);
 });
 
-test('SELL with fees: costRemoved is unchanged by SELL fee (only ACB at sale time matters)', () => {
-  // BUY 20 @ $50 each ($1000 total, no fee) → ACB $50/unit
-  // SELL 10 @ $700 gross, $5 fee → net proceeds $695, cost removed 10*50=$500, gain $195
-  // Remaining 10 units still at ACB $50 each
+test('SELL commission leaves the ACB of the remaining units alone', () => {
+  // Sold half of 20 units at $70 with a $5 commission: received $695.
   const r = computeAcb([
-    act('2024-01-15', 'buy', 20, 1000, 'CAD', null),
-    act('2024-03-15', 'sell', 10, 700, 'CAD', 5),
+    act('2024-01-15', 'buy', 20, -1000, 'CAD', null),
+    act('2024-03-15', 'sell', 10, 695, 'CAD', 5),
   ]);
-  assert.equal(r.realizedEvents.length, 1);
-  APPROX(r.realizedEvents[0].proceeds, 695);
-  APPROX(r.realizedEvents[0].costRemoved, 500);
   APPROX(r.realizedEvents[0].realizedGain, 195);
-  assert.equal(r.finalState.quantity, 10);
-  // Remaining position ACB per unit must not be contaminated by the sell fee
   APPROX(r.finalState.acbPerUnit, 50);
   APPROX(r.finalState.totalCost, 500);
 });
 
-test('multiple BUYs with varying fees: weighted-average ACB includes all fees', () => {
-  // BUY 10 @ $100 + $10 fee = $1010 cost
-  // BUY  5 @ $120/unit = $600 + $5 fee = $605 cost
-  // Total cost = $1615 for 15 units → ACB $1615/15 ≈ $107.6667/unit
+test('option contracts: quantity is contracts, amount is the net cash of 100 units each', () => {
+  // 4 contracts at $0.50: 4 x 100 x 0.50 + $11 commission. Sold at $1.25.
   const r = computeAcb([
-    act('2024-01-15', 'buy', 10, 1000, 'CAD', 10),
-    act('2024-02-15', 'buy', 5, 600, 'CAD', 5),
+    act('2024-01-15', 'buy', 4, -211, 'CAD', 11),
+    act('2024-03-15', 'sell', 4, 489, 'CAD', 11),
   ]);
-  assert.equal(r.finalState.quantity, 15);
-  APPROX(r.finalState.totalCost, 1615);
-  APPROX(r.finalState.acbPerUnit, 1615 / 15);
+  APPROX(r.realizedTotal, 278);
+  assert.equal(r.finalState.quantity, 0);
+});
+
+test('a sale whose fee is its own row: only the sale row is a trade', () => {
+  // The other stored shape: no `fees` on the trade, the fee in a `fee` row.
+  const r = computeAcb([
+    act('2024-01-15', 'buy', 2, -100, 'CAD', null),
+    act('2024-03-15', 'sell', 2, 120, 'CAD', null),
+    act('2024-03-15', 'fee', null, -1, 'CAD', null),
+  ]);
+  APPROX(r.realizedTotal, 20);
 });
 
 test('fees: null and fees: 0 are both treated as zero (no effect)', () => {
@@ -365,8 +365,8 @@ test('fees are ignored on no-op activity types (dividend, fee-type, etc.)', () =
   ]);
   // Only one timeline entry (the BUY)
   assert.equal(r.timeline.length, 1);
-  APPROX(r.finalState.totalCost, 1009);
-  APPROX(r.finalState.acbPerUnit, 1009 / 10);
+  APPROX(r.finalState.totalCost, 1000);
+  APPROX(r.finalState.acbPerUnit, 100);
   assert.equal(r.finalState.quantity, 10);
 });
 

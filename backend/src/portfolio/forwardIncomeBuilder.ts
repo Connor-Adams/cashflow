@@ -8,10 +8,13 @@ import { SecurityDividend } from '../models/SecurityDividend';
 import { Security } from '../models/Security';
 import { computeForwardProjection, type PaymentEvent } from './forwardIncome';
 import { latestActivePositions } from './latestHoldings';
+import { exchange, loadRatesToCad } from './ratesToCad';
+import { logger } from '../observability/logger';
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
-async function latestHoldingsByHousehold(householdId: number, asOf: Date): Promise<Map<number, { qty: number; currency: string }>> {
+/** Units held per security. The statement's currency says nothing about what the security pays in. */
+async function latestUnitsByHousehold(householdId: number, asOf: Date): Promise<Map<number, number>> {
   const asOfDate = asOf.toISOString().slice(0, 10);
   const invAccounts = await Account.findAll({
     where: {
@@ -38,16 +41,11 @@ async function latestHoldingsByHousehold(householdId: number, asOf: Date): Promi
     ],
   });
 
-  const bySecurity = new Map<number, { qty: number; currency: string }>();
+  const bySecurity = new Map<number, number>();
   for (const s of latestActivePositions(snapshots)) {
     const qty = Number(s.quantity);
     if (qty === 0) continue;
-    const existing = bySecurity.get(s.securityId);
-    if (existing) {
-      existing.qty += qty;
-    } else {
-      bySecurity.set(s.securityId, { qty, currency: s.currency });
-    }
+    bySecurity.set(s.securityId, (bySecurity.get(s.securityId) ?? 0) + qty);
   }
   return bySecurity;
 }
@@ -61,7 +59,7 @@ export async function rebuildForwardProjectionsForHousehold(
   householdId: number,
   asOf: Date = new Date(),
 ): Promise<RebuildResult> {
-  const holdings = await latestHoldingsByHousehold(householdId, asOf);
+  const holdings = await latestUnitsByHousehold(householdId, asOf);
   const securityIds = [...holdings.keys()];
 
   let divEvents: SecurityDividend[] = [];
@@ -95,29 +93,40 @@ export async function rebuildForwardProjectionsForHousehold(
   const securities = await Security.findAll({ where: { id: { [Op.in]: securityIds } } });
   const secById = new Map(securities.map((s) => [s.id, s]));
 
+  // Payments are projected in the security's currency. One made in another
+  // currency (interest a broker credits in CAD on a USD security) is converted.
+  const paidInAnother = [...divEvents, ...intEvents].flatMap((e) => {
+    const own = secById.get(e.securityId as number)?.currency;
+    return own && own !== e.currency ? [own, e.currency] : [];
+  });
+  const rates = await loadRatesToCad(paidInAnother, asOf.toISOString().slice(0, 10));
+
   let rebuilt = 0;
-  for (const [securityId, holding] of holdings.entries()) {
+  for (const [securityId, qty] of holdings.entries()) {
     const sec = secById.get(securityId);
     if (!sec) continue;
 
-    const divPayments: PaymentEvent[] = divEvents
-      .filter((d) => d.securityId === securityId)
-      .map((d) => ({ date: new Date(d.exDividendDate), perShareAmount: Number(d.amount) }));
+    const payment = (date: string, amount: number, currency: string): PaymentEvent[] => {
+      const perShareAmount = exchange(amount, currency, sec.currency, rates);
+      if (perShareAmount == null) {
+        logger.warn({ securityId, currency, module: 'portfolio' }, 'portfolio_forward_income_missing_fx_rate');
+        return [];
+      }
+      return Number.isFinite(perShareAmount) ? [{ date: new Date(date), perShareAmount }] : [];
+    };
 
-    const intPayments: PaymentEvent[] = intEvents
+    const divPayments = divEvents
+      .filter((d) => d.securityId === securityId)
+      .flatMap((d) => payment(d.exDividendDate, Number(d.amount), d.currency));
+
+    const intPayments = intEvents
       .filter((a) => a.securityId === securityId && a.amount != null)
-      .map((a) => {
-        const perShareAmount = Number(a.amount) / holding.qty;
-        return Number.isFinite(perShareAmount)
-          ? { date: new Date(a.tradeDate), perShareAmount }
-          : null;
-      })
-      .filter((e): e is PaymentEvent => e !== null);
+      .flatMap((a) => payment(a.tradeDate, Number(a.amount) / qty, a.currency));
 
     const proj = computeForwardProjection({
       securityId,
-      qtyToday: holding.qty,
-      currency: holding.currency,
+      qtyToday: qty,
+      currency: sec.currency,
       dividendEvents: divPayments,
       interestEvents: intPayments,
       asOf,

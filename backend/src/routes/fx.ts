@@ -14,8 +14,9 @@
  *     from same-date opposite-sign pairs or explicit linked transactions.
  *
  *   GET /api/fx/reporting
- *     Per-metric totals (totalSpend, totalCredits, netSpend) summed across
- *     all visible transactions and normalized to a reporting currency.
+ *     Per-metric totals (totalSpend, totalCredits, netSpend) over the visible
+ *     transactions, counting what the dashboard headline counts, normalized to
+ *     a reporting currency.
  *     Companion to /api/summary/dashboard which returns per-currency
  *     breakdowns; this gives a single normalized number per metric.
  */
@@ -23,6 +24,7 @@
 import { Router, type Request } from 'express';
 import { Op } from 'sequelize';
 import { Account, Transaction } from '../models';
+import { FLOW_TOTALS_QUERY, flowTotalsByCurrency, type FlowTotalsRow } from '../summary/flowTotals';
 import { visibleAccountWhere, visibleTransactionWhere } from '../auth/scope';
 import { num } from '../util/numbers';
 import { computeCurrencyExposure } from '../fx/currencyExposure';
@@ -375,31 +377,21 @@ router.get('/reporting', async (req, res, next) => {
 
     const rows = (await Transaction.findAll({
       where: buildTxnWhere(req, { dateFrom, dateTo }),
-      attributes: ['currency', 'amount'],
-      raw: true,
-    })) as Array<{ currency: string; amount: string }>;
+      ...FLOW_TOTALS_QUERY,
+    })) as unknown as FlowTotalsRow[];
 
-    const totalSpend: Record<string, number> = {};
-    const totalCredits: Record<string, number> = {};
     const transactionCounts: Record<string, number> = {};
     for (const row of rows) {
       const cur = (row.currency ?? '').toUpperCase().trim();
-      if (!cur) continue;
-      const amount = num(row.amount) ?? 0;
-      transactionCounts[cur] = (transactionCounts[cur] ?? 0) + 1;
-      if (amount < 0) {
-        totalSpend[cur] = (totalSpend[cur] ?? 0) + Math.abs(amount);
-      } else {
-        totalCredits[cur] = (totalCredits[cur] ?? 0) + amount;
-      }
+      if (cur) transactionCounts[cur] = (transactionCounts[cur] ?? 0) + 1;
     }
+    const totalSpend: Record<string, number> = {};
+    const totalCredits: Record<string, number> = {};
     const netSpend: Record<string, number> = {};
-    const allCurrencies = new Set([
-      ...Object.keys(totalSpend),
-      ...Object.keys(totalCredits),
-    ]);
-    for (const cur of allCurrencies) {
-      netSpend[cur] = (totalSpend[cur] ?? 0) - (totalCredits[cur] ?? 0);
+    for (const [cur, { spend, credits }] of flowTotalsByCurrency(rows)) {
+      totalSpend[cur] = spend;
+      totalCredits[cur] = credits;
+      netSpend[cur] = spend - credits;
     }
 
     const aggs: ReportingAggregate[] = [

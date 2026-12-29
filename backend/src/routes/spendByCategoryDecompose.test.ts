@@ -61,3 +61,42 @@ test('total stays invariant when the order holds more in items than was charged'
   assert.equal(r.amountById.get(10) ?? 0, 0);
   assert.equal(r.countById.get(10), undefined);
 });
+
+// A warehouse receipt lists its instant savings as lines of their own with a
+// negative price. Counted as an absolute amount, each one was added to spend.
+test('a discount line reduces spend, so the categories still add up to the charge', () => {
+  const rows = [
+    { id: 4, amount: '-80.00', finalCategory: 'Coffee', finalCategoryId: 10, txnType: 'purchase', accountType: 'credit_card' },
+  ];
+  const item = { unitPrice: null, quantity: 1, categoryOverride: null, categoryOverrideId: null, businessUsePercent: null, businessUseOverride: null };
+  const ctx: ItemAllocationContext = {
+    linksByTxn: new Map([[4, [{ externalOrderId: 97, linkedAmount: null }]]]),
+    ordersById: new Map([[97, { id: 97, subtotal: null, tax: null, shipping: null, total: '80.00', currency: 'CAD' }]]),
+    itemsByOrder: new Map([[97, [
+      { id: 1, totalPrice: '100.00', inferredCategory: 'Coffee', inferredCategoryId: 10, ...item },
+      { id: 2, totalPrice: '-20.00', inferredCategory: 'Books', inferredCategoryId: 20, ...item },
+    ]]]),
+  };
+  const r = aggregateSpendByCategoryDecomposed(rows, tree, ctx, 'CAD');
+  assert.equal(r.amountById.get(10), 100);
+  assert.equal(r.amountById.get(20), -20);
+  assert.equal([...r.amountById.values()].reduce((s, v) => s + v, 0) + r.uncat, 80);
+});
+
+test('money lent to a person is not spend in any category', () => {
+  const loan = {
+    id: 5, amount: '-500.00', finalCategory: 'Coffee', finalCategoryId: 10, txnType: 'purchase', accountType: 'checking', counterpartyRole: 'loan',
+  };
+  const r = aggregateSpendByCategoryDecomposed([loan], tree, emptyCtx, 'CAD');
+  assert.equal(r.amountById.size, 0);
+  assert.equal(r.uncat, 0);
+});
+
+test('a row with a category name but no id counts under that category', () => {
+  const rows = [
+    { id: 6, amount: '-12.00', finalCategory: 'Books', finalCategoryId: null, txnType: 'purchase', accountType: 'checking' },
+  ];
+  const r = aggregateSpendByCategoryDecomposed(rows, tree, emptyCtx, 'CAD');
+  assert.equal(r.amountById.get(20), 12);
+  assert.equal(r.uncat, 0);
+});

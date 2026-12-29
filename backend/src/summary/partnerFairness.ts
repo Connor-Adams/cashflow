@@ -20,6 +20,8 @@
  * one-cent debt).
  */
 
+import { findCancelledTransferIds } from '../contacts/cancelPairing';
+import { resolveLedgerRole } from '../contacts/counterpartyRole';
 import { attributeSplitContact, resolveSolePartnerId } from './partnerMath';
 
 /** Raw aggregated row keyed by (currency, month, category). */
@@ -48,6 +50,10 @@ export type SharedTxnRow = {
    * any row where the import pipeline did not surface a counterparty.
    */
   counterpartyContactId: number | null;
+  /** What the transfer was, when the user said (transactions.counterparty_role). */
+  counterpartyRole?: string | null;
+  /** Bank text as printed; pairs a cancelled e-transfer with its original. */
+  merchantRaw?: string | null;
   /** transactions.created_by_user_id — the payer in the single-payer model. Drives viewer-relative projection. NULL on legacy rows. */
   payerUserId: number | null;
   /**
@@ -210,6 +216,65 @@ export function contactForSharedRow(
   solePartnerId: number | null,
 ): number | null {
   return attributeSplitContact(row, solePartnerId);
+}
+
+type TransferContact = { isPartner: boolean; loanDefault?: boolean };
+
+type BalanceRow = Pick<
+  SharedTxnRow,
+  'txnId' | 'amount' | 'partnerShare' | 'counterpartyContactId' | 'counterpartyRole' | 'merchantRaw'
+>;
+
+/** Whether a transfer (a row nobody's split share sits on) changes what its contact owes. */
+function transferCounts(row: BalanceRow, contact: TransferContact | undefined): boolean {
+  if (contact == null) return false;
+  // Rent sent between partners settles the rent they split; from anybody else
+  // it is just rent.
+  const role =
+    contact.isPartner && row.counterpartyRole === 'rent' ? null : (row.counterpartyRole ?? null);
+  const { effect } = resolveLedgerRole({
+    role,
+    amount: row.amount,
+    loanDefault: contact.isPartner || (contact.loanDefault ?? false),
+  });
+  return effect !== 'none';
+}
+
+/**
+ * The rows that make up what each contact owes: every split, plus the direct
+ * transfers that are debt or repayment. The one rule for that question, shared
+ * by Partner Fairness and the Reports/AI/insight balance (`partnerBalance.ts`).
+ *
+ * A partner's transfers settle the split spend, so they count unless their role
+ * says otherwise. Anybody else's follow the People ledger: the row's role, then
+ * the contact's loan default, and never both legs of a cancelled e-transfer.
+ * Without that, a client's invoice payments and moves between the user's own
+ * accounts read as debts.
+ */
+export function selectBalanceRows<T extends BalanceRow>(
+  rows: readonly T[],
+  contacts: ReadonlyMap<number, TransferContact>,
+): T[] {
+  const transfersByContact = new Map<number, T[]>();
+  for (const r of rows) {
+    if (r.partnerShare !== 0 || r.counterpartyContactId == null) continue;
+    const list = transfersByContact.get(r.counterpartyContactId) ?? [];
+    list.push(r);
+    transfersByContact.set(r.counterpartyContactId, list);
+  }
+  const counted = new Set<number>();
+  for (const [contactId, transfers] of transfersByContact) {
+    // Paired within one contact, as the People ledger does.
+    const cancelled = findCancelledTransferIds(
+      transfers.map((r) => ({ id: r.txnId, merchantText: r.merchantRaw ?? null })),
+    );
+    for (const r of transfers) {
+      if (!cancelled.has(r.txnId) && transferCounts(r, contacts.get(contactId))) {
+        counted.add(r.txnId);
+      }
+    }
+  }
+  return rows.filter((r) => r.partnerShare !== 0 || counted.has(r.txnId));
 }
 
 const TOP_CATEGORY_LIMIT = 8;
@@ -594,12 +659,11 @@ export function buildFairnessMonthly(
     byKey.set(key, acc);
   }
 
-  // Partner direct transfers behave like settlements (same (out − in) fold as
-  // the headline balance): one `+= -n` handles both directions.
+  // Direct transfers behave like settlements (same (out − in) fold as the
+  // headline balance): one `+= -n` handles both directions. The caller passes
+  // only those that count (see `selectBalanceRows`).
   for (const r of rows) {
-    const cid = r.counterpartyContactId;
-    if (cid == null || !partnerContactIds.has(cid)) continue;
-    if (r.partnerShare !== 0) continue;
+    if (r.counterpartyContactId == null || r.partnerShare !== 0) continue;
     const n = r.amount;
     if (!Number.isFinite(n) || n === 0) continue;
     const month = r.date.slice(0, 7);
@@ -664,7 +728,10 @@ export type RawSettlementForPayback = {
   note: string | null;
 };
 
-/** Pure partner-to-partner transfers bucketed by counterparty contact, then currency. */
+/**
+ * Direct transfers bucketed by counterparty contact, then currency. Takes rows
+ * already reduced to those that count (see `selectBalanceRows`).
+ */
 export function computeTransfersByContact(
   rows: SharedTxnRow[],
 ): Map<number, Map<string, PartnerTransferTotals>> {
@@ -732,10 +799,21 @@ export type FairnessContact = {
   paybacks: PaybackEntry[];
 };
 
-type ContactMeta = Map<number, { name: string; isPartner: boolean }>;
+export type ContactMeta = Map<number, TransferContact & { name: string }>;
+
+/** Reduce the rows to those that count, knowing each contact by its metadata and the partner ids. */
+function countedRows(
+  rows: SharedTxnRow[],
+  partnerContactIds: ReadonlySet<number>,
+  contactsMeta: ContactMeta,
+): SharedTxnRow[] {
+  const contacts = new Map<number, TransferContact>(contactsMeta);
+  for (const id of partnerContactIds) contacts.set(id, { ...contacts.get(id), isPartner: true });
+  return selectBalanceRows(rows, contacts);
+}
 
 /**
- * Partition contributing rows by contact: split rows (partnerShare ≠ 0) by
+ * Partition counted rows by contact: split rows (partnerShare ≠ 0) by
  * `contactForSharedRow`, pure-transfer rows by counterparty. Pure-`me` rows
  * (partnerShare 0, no counterparty) contribute to nobody and are dropped. A
  * `null` key is the "Unassigned" bucket (unlabeled split with no sole partner).
@@ -782,11 +860,11 @@ function comparePartnerThenName(
  * Partition every contributing row/settlement/transfer by contact, then run the
  * existing per-currency builder on each contact's subset. A row contributes to a
  * contact when it is that contact's split (contactForSharedRow) OR a transfer
- * whose counterparty is that contact. Pure-`me` rows (partnerShare 0, no
- * counterparty) contribute to nobody and are dropped.
+ * with that contact that counts as debt (`selectBalanceRows`). Every other row
+ * contributes to nobody and is dropped.
  */
 export function buildFairnessByContact(
-  rows: SharedTxnRow[],
+  allRows: SharedTxnRow[],
   settlementTotals: SettlementTotals[],
   rawSettlements: RawSettlementForPayback[],
   currentMonthStart: string,
@@ -794,7 +872,9 @@ export function buildFairnessByContact(
   options: FairnessOptions = {},
   contactsMeta: ContactMeta = new Map(),
 ): FairnessContact[] {
-  const solePartnerId = resolveSolePartnerId(options.partnerContactIds ?? new Set<number>());
+  const partnerContactIds = options.partnerContactIds ?? new Set<number>();
+  const solePartnerId = resolveSolePartnerId(partnerContactIds);
+  const rows = countedRows(allRows, partnerContactIds, contactsMeta);
   const transfersByContact = computeTransfersByContact(rows);
   const rowsByContact = partitionRowsByContact(rows, solePartnerId);
 
@@ -844,13 +924,17 @@ export function buildFairnessByContact(
  * monthly builder on each contact's subset. Partners sort first, then by name.
  */
 export function buildFairnessMonthlyByContact(
-  rows: SharedTxnRow[],
+  allRows: SharedTxnRow[],
   monthlySettlements: Array<SettlementTotals & { month: string }>,
   options: FairnessOptions = {},
   contactsMeta: ContactMeta = new Map(),
 ): Array<{ contactId: number | null; contactName: string; isPartner: boolean; points: FairnessMonthlyPoint[] }> {
-  const solePartnerId = resolveSolePartnerId(options.partnerContactIds ?? new Set<number>());
-  const rowsByContact = partitionRowsByContact(rows, solePartnerId);
+  const partnerContactIds = options.partnerContactIds ?? new Set<number>();
+  const solePartnerId = resolveSolePartnerId(partnerContactIds);
+  const rowsByContact = partitionRowsByContact(
+    countedRows(allRows, partnerContactIds, contactsMeta),
+    solePartnerId,
+  );
 
   const allContactIds = new Set<number | null>(rowsByContact.keys());
   for (const s of monthlySettlements) allContactIds.add(s.contactId);

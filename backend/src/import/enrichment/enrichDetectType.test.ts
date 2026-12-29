@@ -1085,3 +1085,63 @@ test('GUARD: the Find & Save rule still decides its narrative on a personal or c
     }
   }
 });
+
+// Money drawn from a line of credit into the owner's chequing. Typed `purchase`
+// by the sign, every draw was counted as spend, and again when it was spent.
+test('transfer: a "WWW TFR" draw or repayment on a credit line is a transfer', () => {
+  for (const [raw, amount] of [['WWW TFR TIN0-00000', -900], ['WWW TFR TIN0-00000', 900], ['www tfr tin0-1', -20]] as const) {
+    const s = typeOf(raw, amount, PERSONAL);
+    assert.equal(s.fields.txnType, 'transfer', raw);
+    assert.equal(s.confidence, 'high', raw);
+  }
+});
+
+test('GUARD: a bare "Withdrawal" from a credit line stays a purchase (cash that never lands anywhere)', () => {
+  assert.equal(typeOf('Withdrawal', -300, PERSONAL).fields.txnType, 'purchase');
+});
+
+test('payment: a bare "Credit Payment" going out pays the card bill', () => {
+  const s = typeOf('Credit Payment', -750, PERSONAL);
+  assert.equal(s.fields.txnType, 'payment');
+  assert.equal(s.confidence, 'high');
+});
+
+test('GUARD: "Credit Payment" only counts bare and going out', () => {
+  assert.notEqual(typeOf('Credit Payment', 750, PERSONAL).fields.txnType, 'payment');
+  assert.equal(typeOf('CREDIT PAYMENT PLAN GYM', -45, PERSONAL).fields.txnType, 'purchase');
+});
+
+test('income: a payroll provider paying in is pay on any account', () => {
+  for (const raw of [
+    'Received money from GUSTO PAYMENTS INC. with reference 000',
+    'Direct deposit from WAGEPOINT',
+    'MISC PAYMENT CERIDIAN',
+    // Providers put the employee's name in the reference.
+    `Direct deposit from DEEL INC ${OWNERS[0]}`,
+  ]) {
+    for (const entity of [PERSONAL, CORP, null]) {
+      const s = typeOf(raw, 3100, entity);
+      assert.equal(s.fields.txnType, 'income', raw);
+      assert.equal(s.confidence, 'high', raw);
+    }
+  }
+});
+
+test('GUARD: only the payer named by the narrative makes it pay', () => {
+  assert.equal(typeOf('Received money from Jane Doe for the gusto poster', 50, PERSONAL).fields.txnType, 'transfer');
+  assert.equal(typeOf('GUSTO PAYMENTS INC', -35, PERSONAL).fields.txnType, 'purchase', 'paying the provider is spend');
+});
+
+// Without a category of its own the row went to the AI fallback, which filed pay
+// under "Transfer" or "Payment".
+test('income carries the Income category', () => {
+  for (const [raw, entity] of [
+    ['PAYROLL DEPOSIT ACME', PERSONAL],
+    ['Direct deposit from ACME WIDGETS', PERSONAL],
+    ['Received money from GUSTO PAYMENTS INC.', PERSONAL],
+    ['Received money from WANDERCOM', CORP],
+  ] as const) {
+    assert.equal(typeOf(raw, 2000, entity).fields.autoCategory, 'Income', raw);
+  }
+  assert.equal(typeOf('Received money from Jane Doe', 50, PERSONAL).fields.autoCategory, undefined);
+});

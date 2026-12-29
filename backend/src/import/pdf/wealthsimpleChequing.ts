@@ -1,8 +1,11 @@
 import type { PdfLine, PdfParseResult, PdfParser, PdfStatementHeader, StatementParseError } from './types';
 import { rbcBankingResult } from './rbcBankingResult';
+import { joinSplitDigits } from './splitDigits';
 
 /**
- * Wealthsimple chequing monthly statement (personal and Business).
+ * Wealthsimple chequing monthly statement (personal, Business and USD). The
+ * title has changed with the product name — "Cash", then "Chequing", then
+ * "Business chequing"; "USD savings", then "USD chequing" — over one layout.
  *
  * Layout — one line per transaction, five columns:
  *
@@ -21,11 +24,8 @@ import { rbcBankingResult } from './rbcBankingResult';
  *    already loaded from CSV would otherwise duplicate every row whose posting
  *    lagged a day. Consistency with the other ingest path wins.
  *
- * 3. pdfjs sometimes splits a pair of 1s with a kerning gap — "$11,305.92"
- *    arrives as "$1 1,305.92", "2026-09-11" as "2026-09-1 1". `joinSplitDigits`
- *    closes those gaps inside dates and money before matching. Columns are
- *    separated by 2+ spaces, so a single space between digits is never a
- *    column boundary.
+ * 3. pdfjs sometimes splits a pair of 1s with a kerning gap; `joinSplitDigits`
+ *    closes those gaps inside dates and money before matching.
  *
  * The statement's summary prints the period's opening and closing balance;
  * the result runs the shared reconciliation gate on them, so a row the
@@ -38,13 +38,15 @@ import { rbcBankingResult } from './rbcBankingResult';
  * of the same-named personal one.
  */
 
-const TITLE_RE = /^chequing monthly statement$/i;
+const TITLE_RE = /^(?:(?:business |usd )?chequing|cash|usd savings) monthly statement$/i;
 const BRAND_RE = /wealthsimple/i;
 // " Wealthsimple    Aug 1 - Aug 31, 2026"
 const PERIOD_RE =
   /Wealthsimple\s+([A-Z][a-z]{2})\s+(\d{1,2})\s*[-–—]\s*([A-Z][a-z]{2})\s+(\d{1,2}),\s*(\d{4})/;
-const ACCOUNT_NUMBER_RE = /Account number:\s*(\d+)/i;
-const CURRENCY_RE = /AMOUNT\s*\(([A-Z]{3})\)/;
+// Digits may be split by single kerning spaces; 2+ spaces end the number.
+const ACCOUNT_NUMBER_RE = /Account number:\s*(\d+(?: \d+)*)/i;
+// "AMOUNT (CAD)", or "AMOUNT ($CAD)" on 2024 statements.
+const CURRENCY_RE = /AMOUNT\s*\(\$?([A-Z]{3})\)/;
 // date, posted date, description, amount, balance. The dash class covers the
 // EN/EM dashes Wealthsimple uses for negatives as well as a plain hyphen.
 const ROW_RE =
@@ -56,20 +58,6 @@ const DATED_LINE_RE = /^\d{4}-\d{2}-\d{2}\s/;
 // The summary's balance pair: " $1,303.65      $2,802.94" under "SEP 1 BALANCE   SEP 30 BALANCE".
 const BALANCE_HEADER_RE = /^\s*[A-Z]{3}\s+\d{1,2}\s+BALANCE\s{2,}[A-Z]{3}\s+\d{1,2}\s+BALANCE\s*$/;
 const BALANCE_PAIR_RE = /^\s*([–—-]?)\$([\d,]+\.\d{2})\s{2,}([–—-]?)\$([\d,]+\.\d{2})\s*$/;
-
-/** Close single-space kerning gaps inside dates ("2026-09-1 1") and money ("$1 1,305.92"). */
-function joinSplitDigits(text: string): string {
-  let prev: string;
-  let out = text;
-  do {
-    prev = out;
-    out = out
-      .replace(/(\d{4}-\d{2}-\d) (\d)/g, '$1$2')
-      .replace(/(\$[\d,]*\d) ([\d,]*\d\.\d{2})/g, '$1$2')
-      .replace(/(\$[\d,]*\.\d) (\d)/g, '$1$2');
-  } while (out !== prev);
-  return out;
-}
 
 function signedMoney(dash: string, digits: string): number {
   const magnitude = Number(digits.replace(/,/g, ''));
@@ -113,8 +101,10 @@ export function parseWsChequingHeader(lines: PdfLine[]): PdfStatementHeader {
 
   const accountLine = lines.find((l) => ACCOUNT_NUMBER_RE.test(l.text));
   const accountNumber = accountLine
-    ? (ACCOUNT_NUMBER_RE.exec(accountLine.text)?.[1] ?? '')
+    ? (ACCOUNT_NUMBER_RE.exec(accountLine.text)?.[1] ?? '').replace(/ /g, '')
     : '';
+  // An empty suffix would be written to the matched account as its key.
+  if (accountNumber === '') throw new Error('WS chequing header: could not find the account number');
 
   const currencyLine = lines.find((l) => CURRENCY_RE.test(l.text));
   const currency = currencyLine ? CURRENCY_RE.exec(currencyLine.text)?.[1] : undefined;
@@ -128,7 +118,9 @@ export function parseWsChequingHeader(lines: PdfLine[]): PdfStatementHeader {
 
   return {
     accountSuffix: accountNumber.slice(-4),
-    productLabel: 'Wealthsimple Chequing',
+    // The label is the fallback account name, so a USD statement must not share
+    // the CAD account's.
+    productLabel: currency === 'USD' ? 'Wealthsimple USD' : 'Wealthsimple Chequing',
     accountType: 'checking',
     periodStart: iso(startYear, startMonth, Number(m[2])),
     periodEnd: iso(endYear, endMonth, Number(m[4])),

@@ -1,4 +1,5 @@
 import type { InvestmentActivity } from '../models/InvestmentActivity';
+import { tradeCash } from './acb';
 
 /**
  * What counts as money moving in or out of the portfolio that daily snapshots
@@ -11,7 +12,8 @@ import type { InvestmentActivity } from '../models/InvestmentActivity';
  *
  *  - buy: inflow of what was paid, commission included. Where the money came
  *    from (a deposit that day, a deposit last month, a sale) does not matter.
- *  - sell: outflow of what was received, net of commission.
+ *  - sell: outflow of what was received, net of commission. Both are the
+ *    activity's amount, which already has the commission in it (`tradeCash`).
  *  - cash income from a holding (dividend, interest, return of capital):
  *    outflow. The holding earned it, so it stays in the return after it is paid.
  *  - fee or withholding tax charged against a holding: inflow that buys nothing,
@@ -38,7 +40,6 @@ export interface SecurityFlowContext {
 /** Signed CAD flow of one activity: positive when money goes into securities. */
 export function securityFlowCad(activity: InvestmentActivity, ctx: SecurityFlowContext): number {
   const amount = Number(activity.amount ?? 0);
-  const fees = Math.abs(Number(activity.fees ?? 0));
   const cad = (value: number): number => ctx.toCad(value, activity.currency) ?? 0;
   // A trade with no usable amount falls back to what the units are worth, so a
   // gap in the import does not turn the whole trade into a gain or a loss.
@@ -49,9 +50,9 @@ export function securityFlowCad(activity: InvestmentActivity, ctx: SecurityFlowC
 
   switch (activity.activityType) {
     case 'buy':
-      return traded(Math.abs(amount) + fees);
+      return traded(tradeCash(amount));
     case 'sell':
-      return traded(fees - Math.abs(amount));
+      return traded(-tradeCash(amount));
     case 'reinvestment':
       return ctx.dividendRecorded ? traded(Math.abs(amount)) : 0;
     case 'transfer':

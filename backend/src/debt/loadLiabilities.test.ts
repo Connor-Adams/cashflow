@@ -144,6 +144,14 @@ test('loadLiabilities: a statement newer than the last import is used', async ()
   assert.equal(row.balanceSource, 'statement');
 });
 
+test('loadLiabilities: a statement that leaves the card in credit is no debt', async () => {
+  const card = await seedAccount({ name: 'Visa', accountType: 'credit_card', defaultCurrency: 'CAD' });
+  await seedTxn(card.id, 50, 'CAD', '2026-01-10');
+  await seedStatementProfile(card.id, -50, '2026-01-15');
+  const [row] = await mod.loadLiabilities(household.id, AS_OF, stubFx);
+  assert.deepEqual([row.balance, row.balanceSource], [0, 'statement']);
+});
+
 test('loadLiabilities: a statement older than the last import falls back to the live balance', async () => {
   const card = await seedAccount({ name: 'Visa', accountType: 'credit_card', defaultCurrency: 'CAD' });
   await seedTxn(card.id, -300, 'CAD', '2026-01-10');

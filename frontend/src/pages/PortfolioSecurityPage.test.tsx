@@ -4,6 +4,7 @@ import { render } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { PortfolioSecurityPage } from './PortfolioSecurityPage'
 import * as api from '../lib/api'
+import { formatMoney } from '../lib/formatMoney'
 import { _resetAppConfigForTest } from '../lib/appConfig'
 
 const baseDetail = {
@@ -91,5 +92,36 @@ describe('PortfolioSecurityPage', () => {
       </MemoryRouter>,
     )
     expect(await findByText(/No company info/i)).not.toBeNull()
+  })
+
+  it('labels a US stock printed in CAD: prices in USD, value and cost in CAD, ACB in its own currency', async () => {
+    mockApi({
+      '/api/portfolio/security/1/overview': { ...baseOverview, marketCap: 1000, fiftyDayAverage: 9.5 },
+      '/api/portfolio/security/1/prices': basePrices,
+      '/api/portfolio/security/1/dividends': baseDivs,
+      '/api/portfolio/security/1/news': baseNews,
+      '/api/portfolio/security/1': {
+        ...baseDetail,
+        security: { ...baseDetail.security, symbol: 'USX', currency: 'USD' },
+        combined: { ...baseDetail.combined, currentMarketValue: 140, currentCostBasis: 120, currency: 'CAD' },
+        perAccount: [{
+          accountId: 1, accountName: 'Brokerage', currentQuantity: 10,
+          currentMarketValue: 140, currentCostBasis: 120, currentUnrealizedGainLoss: 20, currency: 'CAD',
+          acb: { timeline: [], realized: [], realizedTotal: 7, currency: 'USD', warnings: [] },
+        }],
+      },
+    })
+    const { findByText } = render(
+      <MemoryRouter initialEntries={['/portfolio/security/1']}>
+        <Routes>
+          <Route path="/portfolio/security/:id" element={<PortfolioSecurityPage />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    const account = await findByText(/^Qty 10/)
+    expect(account.textContent).toBe(
+      `Qty 10 · MV ${formatMoney(140, 'CAD')} · Cost ${formatMoney(120, 'CAD')} · Realized ${formatMoney(7, 'USD')}`,
+    )
+    expect(await findByText(formatMoney(9.5, 'USD'))).not.toBeNull()
   })
 })

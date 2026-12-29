@@ -97,19 +97,19 @@ test('401 when unauthenticated', async () => {
   assert.equal(res.status, 401);
 });
 
-// ─── Test 2: Empty household returns all-zero structure ───────────────────────
+// ─── Test 2: Empty household returns an empty structure ───────────────────────
 
-test('empty household returns all-zero structure', async () => {
+test('empty household returns an empty structure with no return', async () => {
   const { agent } = await makeHousehold('empty');
   const res = await agent.get('/api/portfolio/performance');
   assert.equal(res.status, 200);
   const body = res.body;
-  assert.equal(body.stats.twrPct, 0, 'twrPct should be 0');
+  assert.equal(body.stats.twrPct, null, 'twrPct should be null: nothing to measure');
   assert.deepEqual(body.series, [], 'series should be empty');
   assert.deepEqual(body.byAccount, [], 'byAccount should be empty');
   assert.equal(body.caveats.benchmarkSymbol, 'SPY', 'benchmarkSymbol should default to SPY');
   assert.equal(typeof body.presetStats['1M'], 'object', 'presetStats.1M should exist');
-  assert.equal(body.presetStats['1M'].twrPct, 0, 'preset 1M twrPct should be 0');
+  assert.equal(body.presetStats['1M'].twrPct, null, 'preset 1M twrPct should be null');
 });
 
 // ─── Test 3: Single-account 1Y TWR ───────────────────────────────────────────

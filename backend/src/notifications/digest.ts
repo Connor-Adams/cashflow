@@ -30,7 +30,7 @@ import {
   Transaction,
 } from '../models';
 import { num } from '../util/numbers';
-import { NON_SPEND_TXN_TYPES } from '../summary/classifyTransactionFlow';
+import { MONEY_OWED_ROLES, isNonSpend } from '../summary/classifyTransactionFlow';
 import { gatherPlannedOccurrences } from '../forecast/gatherOccurrences';
 import { filterInsightsVisibleToUser } from '../insights/visibility';
 import { loadBudgetStatuses, toBudgetSpendInput } from '../budgets/budgetSpend';
@@ -46,6 +46,8 @@ export interface DigestTxnRow {
   finalCategory: string | null;
   txnType: string | null;
   accountType: string | null;
+  /** The person tag: a loan or its repayment is neither spend nor income. */
+  counterpartyRole?: string | null;
   reviewFlag: boolean;
 }
 
@@ -168,15 +170,9 @@ export function computeReportingWeek(asOf: Date): {
   };
 }
 
-/**
- * True when a row should NOT count toward "spend" totals. Mirrors
- * `isNonSpend` from the summary classifier with one tweak: we keep the
- * accountType check distinct because the digest aggregator receives the
- * accountType already joined onto each row.
- */
+/** True when a row counts toward "spend" totals, by the summary's own rule. */
 function isSpendRow(row: DigestTxnRow): boolean {
-  if (row.accountType === 'investment') return false;
-  if (row.txnType && NON_SPEND_TXN_TYPES.has(row.txnType)) return false;
+  if (isNonSpend(row.txnType, row.accountType, row.counterpartyRole)) return false;
   const a = num(row.amount) ?? 0;
   return a < 0;
 }
@@ -185,10 +181,12 @@ function isSpendRow(row: DigestTxnRow): boolean {
  * True when a row should count toward "income" totals.
  * Positive amounts on rows tagged as `income` / `refund` / `reward`, plus
  * rows that fall back to positive-amount-with-no-special-type (these are
- * typically deposits the user hasn't categorized yet).
+ * typically deposits the user hasn't categorized yet). Money a person owes or
+ * paid back is neither.
  */
 function isIncomeRow(row: DigestTxnRow): boolean {
   if (row.accountType === 'investment') return false;
+  if (row.counterpartyRole != null && MONEY_OWED_ROLES.has(row.counterpartyRole)) return false;
   const a = num(row.amount) ?? 0;
   if (a <= 0) return false;
   const t = row.txnType ?? '';
@@ -407,6 +405,7 @@ export async function buildDigestForUser(
         'merchantRaw',
         'finalCategory',
         'txnType',
+        'counterpartyRole',
         'accountId',
         'reviewFlag',
       ],
@@ -437,6 +436,7 @@ export async function buildDigestForUser(
       merchantRaw: string | null;
       finalCategory: string | null;
       txnType: string | null;
+      counterpartyRole: string | null;
       accountId: number;
       reviewFlag: boolean;
     }>).map((r) => ({
@@ -448,6 +448,7 @@ export async function buildDigestForUser(
       merchantRaw: r.merchantRaw,
       finalCategory: r.finalCategory,
       txnType: r.txnType,
+      counterpartyRole: r.counterpartyRole,
       accountType: typeById.get(r.accountId) ?? null,
       reviewFlag: !!r.reviewFlag,
     }));

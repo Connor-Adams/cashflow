@@ -370,3 +370,101 @@ test('the same reference on a DIFFERENT amount is not a duplicate', async () => 
 
   assert.equal(outcome.kind, 'no-match');
 });
+
+/**
+ * Amex prints a foreign purchase's original amount on its own line. The PDF
+ * reader keeps it as a note after the merchant (pdf/amexCommon.ts); the CSV
+ * export of the same statement has no such note, so the two texts differed and
+ * a period imported from both was stored twice.
+ */
+const FOREIGN_SHOP = 'SAMPLE DINER 0042 SPRINGFIELD';
+const FOREIGN_SHOP_NOTED = `${FOREIGN_SHOP} [UNITED STATES DOLLAR 10.00 @ 1.4]`;
+
+/** Plan a file of same-day -14.00 charges against what the account already holds. */
+async function planCharges(accountId: number, merchants: string[]) {
+  const { planCashRows } = await import('./planCashRows.js');
+  const { rowFingerprint } = await import('./fingerprint.js');
+  const plan = await models.sequelize.transaction((t) =>
+    planCashRows({
+      accountId,
+      rows: merchants.map((merchantRaw) => {
+        const row = {
+          date: '2026-01-15',
+          merchantRaw,
+          merchantClean: merchantRaw,
+          amount: -14,
+          currency: 'CAD',
+          sourceReference: null,
+        };
+        return { ...row, sourceRowFingerprint: rowFingerprint({ accountId, ...row }) };
+      }),
+      sourceTier: 'authoritative',
+      importHistoryId: 1,
+      t,
+    }),
+  );
+  return plan.rows.map((row) => row.action);
+}
+
+async function storeCharges(merchants: string[], overrides = {}): Promise<number> {
+  const accountId = await makeAccount();
+  for (const merchantRaw of merchants) {
+    await seedPosted({
+      accountId, date: '2026-01-15', amount: -14, merchantRaw, sourceReference: null, ...overrides,
+    });
+  }
+  return accountId;
+}
+
+for (const [order, stored, incoming] of [
+  ['CSV after PDF', FOREIGN_SHOP_NOTED, FOREIGN_SHOP],
+  ['PDF after CSV', FOREIGN_SHOP, FOREIGN_SHOP_NOTED],
+]) {
+  test(`${order}: an Amex foreign purchase is recognised without its currency note`, async () => {
+    const accountId = await storeCharges([stored]);
+    assert.deepEqual(await planCharges(accountId, [incoming]), ['skip']);
+  });
+
+  test(`${order}: two identical foreign purchases and one stored row leave one new row`, async () => {
+    const accountId = await storeCharges([stored]);
+    assert.deepEqual(await planCharges(accountId, [incoming, incoming]), ['skip', 'insert']);
+  });
+
+  test(`${order}: two identical foreign purchases both stored leave nothing new`, async () => {
+    const accountId = await storeCharges([stored, stored]);
+    assert.deepEqual(await planCharges(accountId, [incoming, incoming]), ['skip', 'skip']);
+  });
+
+  test(`${order}: date and amount still have to match`, async () => {
+    const otherDay = await storeCharges([stored], { date: '2026-01-16' });
+    assert.deepEqual(await planCharges(otherDay, [incoming]), ['insert']);
+    const otherAmount = await storeCharges([stored], { amount: -14.01 });
+    assert.deepEqual(await planCharges(otherAmount, [incoming]), ['insert']);
+  });
+}
+
+test('two foreign purchases with different currency notes are two purchases', async () => {
+  const accountId = await storeCharges([FOREIGN_SHOP_NOTED]);
+  const otherNote = `${FOREIGN_SHOP} [UNITED STATES DOLLAR 10.01 @ 1.3986]`;
+  assert.deepEqual(await planCharges(accountId, [otherNote]), ['insert']);
+});
+
+test('brackets that belong to the merchant name are not a currency note', async () => {
+  for (const name of [
+    'SAMPLE DINER [NORTH]',
+    'SAMPLE DINER [UNIT 10.00 @ MALL]',
+    'SAMPLE DINER [UNITED STATES DOLLAR 10.00]',
+    'SAMPLE DINER [UNITED STATES DOLLAR 10.00 @ 1.4] NORTH',
+  ]) {
+    const stored = await storeCharges([name]);
+    assert.deepEqual(await planCharges(stored, ['SAMPLE DINER']), ['insert'], `${name} stored`);
+    const plain = await storeCharges(['SAMPLE DINER']);
+    assert.deepEqual(await planCharges(plain, [name]), ['insert'], `${name} incoming`);
+  }
+});
+
+test('a merchant with brackets in its name matches once its currency note is set aside', async () => {
+  const accountId = await storeCharges(['SAMPLE DINER [NORTH] [EUROPEAN UNION EURO 9.00 @ 1.55555]']);
+  assert.deepEqual(await planCharges(accountId, ['SAMPLE DINER [SOUTH]']), ['insert']);
+  assert.deepEqual(await planCharges(accountId, ['SAMPLE DINER [NORTH]']), ['skip']);
+});

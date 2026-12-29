@@ -521,6 +521,29 @@ test('/business: only finalBusiness=true rows are included', async () => {
   assert.equal(cad.sumBusiness, -200, 'personal row must not contribute to business total');
 });
 
+test('/business: money moved out of a business account is not business spend', async () => {
+  for (const [amount, txnType] of [[-900, 'transfer'], [-800, 'investment'], [4000, 'income']] as const) {
+    await createTxn({
+      householdId: householdAId,
+      accountId: accountAId,
+      date: '2026-08-03',
+      amount,
+      finalBusiness: true,
+      businessAmount: amount,
+      merchantRaw: 'Owner Transfer',
+      txnType,
+    });
+  }
+  const res = await agentA
+    .get('/api/summary/business')
+    .query({ currency: 'CAD', dateFrom: '2026-08-01', dateTo: '2026-08-31' });
+  assert.equal(res.status, 200);
+  const cad = (res.body.byCurrency as Array<{ currency: string; sumBusiness: number | null }>).find(
+    (r) => r.currency === 'CAD',
+  );
+  assert.equal(cad?.sumBusiness, -200, 'only the purchase counts');
+});
+
 test('/business: multi-currency business rows produce separate per-currency entries', async () => {
   await createTxn({
     householdId: householdAId,

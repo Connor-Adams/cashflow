@@ -218,3 +218,39 @@ test('the recorded statement type does not stop the ai fallback from seeing the 
   const kept = await TransactionSignal.findAll({ where: { transactionId: row.id, source: 'statement' } });
   assert.deepEqual(kept.map((s) => s.id), stated.map((s) => s.id), 'the observation is kept, not re-derived');
 });
+
+// The bank words money lent, money paid for goods and money moved the same way,
+// so a tag on the row is the only thing that knows. It is a correction, and the
+// nightly run used to undo it.
+test('a person\'s tag on a row outlasts what the words say', async () => {
+  const say = (merchantRaw: string, amount: string, counterpartyRole: string, txnType: TxnType) =>
+    legacyRow(txnType, { accountId: savings, merchantRaw, merchantClean: merchantRaw, amount, counterpartyRole });
+  const bought = await say('Sent money to Pat Sample', '-80.00', 'purchase', 'purchase');
+  const lentRow = await say('E-TRANSFER SENT PAT', '-400.00', 'loan', 'transfer');
+  const backRow = await say('Direct deposit from PAT SAMPLE', '150.00', 'repayment', 'transfer');
+  for (const over of [{}, { reviewOnly: false }]) {
+    await runBackfill(nightly(over));
+    assert.equal((await bought.reload()).txnType, 'purchase');
+    assert.equal((await lentRow.reload()).txnType, 'transfer');
+    assert.equal((await backRow.reload()).txnType, 'transfer');
+  }
+});
+
+test('untagging a row lets the words decide again', async () => {
+  const row = await legacyRow('purchase', {
+    merchantRaw: 'Sent money to Pat Sample', merchantClean: 'Sent money to Pat Sample', amount: '-80.00', counterpartyRole: 'purchase',
+  });
+  await row.update({ counterpartyRole: null });
+  await runBackfill(nightly());
+  assert.equal((await row.reload()).txnType, 'transfer');
+});
+
+test('a loan is not paired with the household\'s own movement of the same amount', async () => {
+  const lentRow = await legacyRow('purchase', {
+    accountId: savings, merchantRaw: 'E-TRANSFER SENT PAT', merchantClean: 'E-TRANSFER SENT PAT', amount: '-400.00', counterpartyRole: 'loan',
+  });
+  const own = await legacyRow('unknown', { merchantRaw: 'ZZQ CREDIT', merchantClean: 'ZZQ CREDIT', amount: '400.00' });
+  await runBackfill(nightly());
+  assert.equal((await lentRow.reload()).linkedTransactionId, null);
+  assert.equal((await own.reload()).linkedTransactionId, null);
+});

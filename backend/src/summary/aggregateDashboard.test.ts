@@ -329,3 +329,35 @@ test('refund credits still net against category breakdowns and reconcile with he
   assert.equal(t.categoryReportsNet, 150);
   assert.equal(t.businessNet, 150);
 });
+
+test('a loan to a person and its repayment move no headline or breakdown', () => {
+  const out = aggregateDashboard(
+    [
+      row({ id: 1, amount: '-40.00' }),
+      row({ id: 2, amount: '-900.00', businessAmount: '-900.00', counterpartyRole: 'loan' }),
+      row({ id: 3, amount: '600.00', txnType: 'income', counterpartyRole: 'repayment' }),
+    ],
+    accounts,
+    emptyCtx,
+  );
+  const m = metricsOf(out);
+  assert.equal(m?.totalSpend, 40);
+  assert.equal(m?.netSpend, 40);
+  assert.equal(m?.totalIncome, 0);
+  assert.equal(m?.totalCredits, 0);
+  assert.equal(biz(out, true), null);
+  assert.equal([...out.byCategory.values()].reduce((s, c) => s + c.sumAmount, 0), -40);
+  assert.equal(acctOf(out)?.netSpend, 40);
+});
+
+test('a category bucket takes the id from any of its rows, not only the first', () => {
+  const out = aggregateDashboard(
+    [
+      row({ id: 1, amount: '-10.00', finalCategory: 'Shopping', finalCategoryId: null }),
+      row({ id: 2, amount: '-20.00', finalCategory: 'Shopping', finalCategoryId: 6 }),
+    ],
+    accounts,
+    emptyCtx,
+  );
+  assert.deepEqual([...out.byCategory.values()].map((c) => [c.categoryId, c.sumAmount]), [[6, -30]]);
+});

@@ -178,3 +178,57 @@ test('a deterministic high-confidence category supersedes a stale ai guess', asy
   const ai = await TransactionSignal.findAll({ where: { transactionId: txn.id, source: 'ai' } });
   assert.equal(ai.length, 1, 'the ai observation is kept as history, just no longer merged');
 });
+
+// The AI answered a batch of rows "me, 100/0". Its percentages used to be put
+// under a "shared" that came from somewhere else, so the row still read shared
+// while the partner was charged nothing, and every nightly run wrote it back.
+const AI_SAYS_ME = {
+  autoCategory: 'Groceries',
+  autoBusiness: false,
+  autoSplitType: 'me',
+  autoPctMe: '1',
+  autoPctPartner: '0',
+};
+
+test('a stored ai "me, 100/0" does not empty a split the user set to shared', async () => {
+  const txn = await mkFlaggedTxn('ZZQ SHARED BY HAND CO');
+  await Transaction.update(
+    { splitOverride: 'shared', autoSplitType: 'me', autoPctMe: '1', autoPctPartner: '0' },
+    { where: { id: txn.id } },
+  );
+  await TransactionSignal.create({
+    transactionId: txn.id, source: 'ai', confidence: 'medium', fields: AI_SAYS_ME, rationale: null,
+  });
+
+  await runBackfill(flags({ reviewOnly: true }));
+
+  await txn.reload();
+  assert.equal(txn.finalSplitType, 'shared');
+  assert.equal(Number(txn.partnerShareAmount), -7.745);
+  assert.equal(Number(txn.myShareAmount), -7.745);
+});
+
+test('a stored ai "me, 100/0" does not empty a split merchant memory calls shared', async () => {
+  const merchant = 'ZZQ SHARED BY MEMORY CO';
+  // One reviewed prior, split 50/50 the usual way: shared with no percentages.
+  const prior = await mkFlaggedTxn(merchant);
+  await Transaction.update(
+    {
+      reviewFlag: false, reviewedAt: new Date('2026-05-01T00:00:00Z'),
+      categoryOverride: 'Groceries', finalCategory: 'Groceries',
+      splitOverride: 'shared', finalSplitType: 'shared',
+    },
+    { where: { id: prior.id } },
+  );
+  const txn = await mkFlaggedTxn(merchant);
+  await TransactionSignal.create({
+    transactionId: txn.id, source: 'ai', confidence: 'low', fields: AI_SAYS_ME, rationale: null,
+  });
+
+  await runBackfill(flags({ reviewOnly: true }));
+
+  await txn.reload();
+  assert.equal(txn.finalSplitType, 'shared');
+  assert.equal(txn.autoPctMe, null);
+  assert.equal(Number(txn.partnerShareAmount), -7.745);
+});

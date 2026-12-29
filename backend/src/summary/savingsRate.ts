@@ -88,6 +88,7 @@ export interface SavingsRateTxnRow {
   txnType: string | null;
   transferPurpose: string | null;
   accountType: string | null;
+  counterpartyRole?: string | null;
 }
 
 /** One month of aggregated components + savings rate for a single currency. */
@@ -176,7 +177,8 @@ function classifyInflow(row: SavingsRateTxnRow): Bucket {
   if (byAccount) return byAccount;
   // Otherwise it's a cash-account inflow — income only if it reads as a
   // genuine credit (statement payments / transfers / dividends are skipped).
-  return classifyPositiveAmount({ txnType: row.txnType, accountType: row.accountType }) === 'credit'
+  const { txnType, accountType, counterpartyRole } = row;
+  return classifyPositiveAmount({ txnType, accountType, counterpartyRole }) === 'credit'
     ? 'income'
     : 'skip';
 }
@@ -203,7 +205,7 @@ export function classifySavingsRow(row: SavingsRateTxnRow): Bucket {
   // matching positive leg is debtPrincipal on a loan, or skipped on a card,
   // whose purchases are already counted as spending). Same rule
   // as the dashboard's isNonSpend so the two reconcile.
-  if (isNonSpend(row.txnType, row.accountType)) return 'skip';
+  if (isNonSpend(row.txnType, row.accountType, row.counterpartyRole)) return 'skip';
   // Everything else negative is real consumption.
   return 'spending';
 }

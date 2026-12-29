@@ -302,3 +302,16 @@ test('aggregateDigest: cross-currency top categories filtered to chosen currency
   assert.equal(d.topCategories.length, 1);
   assert.equal(d.topCategories[0].category, 'C');
 });
+
+test('aggregateDigest: a loan is not spend and its repayment is not income', () => {
+  const current = [
+    row({ id: 1, amount: '-25.00' }),
+    row({ id: 2, amount: '-600.00', counterpartyRole: 'loan' }),
+    row({ id: 3, amount: '200.00', txnType: 'income' }),
+    row({ id: 4, amount: '300.00', txnType: 'income', counterpartyRole: 'repayment' }),
+  ];
+  const d = aggregateDigest(current, [], {
+    weekStart: '2026-05-18', weekEnd: '2026-05-24', hasAnyHistory: true, pendingCount: 0,
+  });
+  assert.deepEqual([d.totalSpend, d.netChange], [25, 175]);
+});

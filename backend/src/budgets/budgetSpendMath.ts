@@ -69,6 +69,8 @@ export type SpendRow = {
    */
   txnType?: string | null;
   accountType?: string | null;
+  /** The person tag, also for `isNonSpend`: a loan is not spend. */
+  counterpartyRole?: string | null;
 };
 
 export type SpendByCategory = Map<
@@ -150,9 +152,10 @@ export function aggregateSpendByCategory(
   for (const row of rows) {
     const amount = num(row.amount);
     if (amount == null || amount >= 0) continue;
-    if (isNonSpend(row.txnType, row.accountType)) continue;
+    if (isNonSpend(row.txnType, row.accountType, row.counterpartyRole)) continue;
     for (const alloc of allocationsForRow(row, amount, itemContext)) {
-      if (alloc.amount >= 0) continue;
+      // Signed on purpose: a discount line is positive and lowers the charge it
+      // sits on. Skipping it counted more spend than was charged.
       const spend = -alloc.amount;
       const key = `${alloc.currency}\0${alloc.category ?? ''}`;
       const existing = out.get(key) ?? {

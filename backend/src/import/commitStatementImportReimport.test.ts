@@ -65,7 +65,7 @@ function row(date: string, merchant: string, amount: number): NormalizedCashTran
 
 const KNOWN = [
   row('2026-09-01', 'Interest earned', 2.27),
-  row('2026-09-06', 'Transfer out to Credit Card', -4738.22),
+  row('2026-09-06', 'Transfer out to Credit Card', -1234.56),
 ];
 const MISSED = [
   row('2026-09-06', 'Transfer in from CDG Labs Inc.', 10000),
@@ -119,7 +119,7 @@ test('re-importing a file the parser now reads more of inserts only the rows it 
   const amounts = (await models.Transaction.findAll({ where: { accountId } }))
     .map((t) => Number(t.amount))
     .sort((a, b) => a - b);
-  assert.deepEqual(amounts, [-4738.22, 2.27, 4500, 10000]);
+  assert.deepEqual(amounts, [-1234.56, 2.27, 4500, 10000]);
 });
 
 test('re-importing the same file with the same rows still short-circuits', async () => {
@@ -176,7 +176,7 @@ test('re-importing a statement adds the repeat charge its first import dropped',
   assert.equal(again.insertedTransactions, 1, JSON.stringify(again.warnings));
   assert.equal(again.skippedDuplicates, 3);
   assert.ok(again.warnings.some((w) => /only repeat charges/i.test(w)));
-  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45, 2.27]);
+  assert.deepEqual(await amountsIn(accountId), [-1234.56, -45, -45, 2.27]);
 
   const third = await commitStatementImport(
     preview(accountId, householdId, hash, WITH_REPEAT),
@@ -196,7 +196,7 @@ test('re-importing for a dropped repeat does not bring back a deleted row', asyn
 
   await commitStatementImport(preview(accountId, householdId, hash, WITH_REPEAT), null, householdId);
 
-  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45]);
+  assert.deepEqual(await amountsIn(accountId), [-1234.56, -45, -45]);
 });
 
 test('a repeat charge deleted after an import that kept both stays deleted', async () => {
@@ -214,7 +214,7 @@ test('a repeat charge deleted after an import that kept both stays deleted', asy
   );
 
   assert.equal(again.inserted, 0);
-  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, 2.27]);
+  assert.deepEqual(await amountsIn(accountId), [-1234.56, -45, 2.27]);
 });
 
 test('uploading a card CSV again adds a dropped repeat, then reports it as already imported', async () => {
@@ -268,7 +268,7 @@ test('a repeat deleted after a re-import added it stays deleted', async () => {
   await copies[1].destroy();
 
   assert.equal((await upload()).inserted, 0);
-  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, 2.27]);
+  assert.deepEqual(await amountsIn(accountId), [-1234.56, -45, 2.27]);
 });
 
 test('a repeat stays deleted when the import that kept it skipped another file\'s row', async () => {
@@ -301,7 +301,7 @@ test('adding dropped repeats does not stop the file being imported after a rollb
   assert.deepEqual(await amountsIn(accountId), [-45]);
 
   await upload();
-  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45, 2.27]);
+  assert.deepEqual(await amountsIn(accountId), [-1234.56, -45, -45, 2.27]);
 });
 
 test('a plain upload adds dropped repeats only, even if the file now reads as longer', async () => {
@@ -316,7 +316,7 @@ test('a plain upload adds dropped repeats only, even if the file now reads as lo
   );
 
   assert.equal(out.insertedTransactions, 1);
-  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45]);
+  assert.deepEqual(await amountsIn(accountId), [-1234.56, -45, -45]);
 });
 
 const reimport = (accountId: number, householdId: number, hash: string, rows: NormalizedCashTransaction[]) =>
@@ -332,7 +332,7 @@ test('a removed row does not come back when the file now reads as longer', async
 
   assert.equal(again.inserted, 0);
   assert.ok(again.warnings.some((w) => /have since been removed/.test(w)), JSON.stringify(again.warnings));
-  assert.deepEqual(await amountsIn(accountId), [-4738.22]);
+  assert.deepEqual(await amountsIn(accountId), [-1234.56]);
   assert.equal(await models.ImportHistory.count({ where: { accountId } }), 1, 'the refused run leaves no record');
 });
 
@@ -344,7 +344,7 @@ test('a longer file with a dropped repeat gets both its new rows and the repeat'
   const again = await reimport(accountId, householdId, hash, [...WITH_REPEAT, ...MISSED]);
 
   assert.equal(again.insertedTransactions, 3, JSON.stringify(again.warnings));
-  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45, 2.27, 4500, 10000]);
+  assert.deepEqual(await amountsIn(accountId), [-1234.56, -45, -45, 2.27, 4500, 10000]);
 });
 
 test('a removed row still lets a dropped repeat in, and nothing else', async () => {
@@ -357,7 +357,7 @@ test('a removed row still lets a dropped repeat in, and nothing else', async () 
 
   assert.equal(again.insertedTransactions, 1);
   assert.ok(again.warnings.some((w) => /have since been removed/.test(w)));
-  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45]);
+  assert.deepEqual(await amountsIn(accountId), [-1234.56, -45, -45]);
 });
 
 test('a removed investment row does not come back either', async () => {
@@ -392,4 +392,89 @@ test('a removed investment row does not come back either', async () => {
 
   assert.equal(again.inserted, 0);
   assert.equal(await models.InvestmentActivity.count({ where: { accountId } }), 0);
+});
+
+const holding = (accountId: number, symbol: string, marketValue: number) => ({
+  statementDate: '2026-03-31',
+  security: { symbol, name: symbol, assetType: 'etf', currency: 'CAD' },
+  quantity: 10,
+  price: marketValue / 10,
+  marketValue,
+  costBasis: null,
+  unrealizedGainLoss: null,
+  currency: 'CAD',
+  sourceReference: null,
+  sourceRowFingerprint: `${accountId}-2026-03-31-${symbol}`,
+});
+const commitWithHoldings = (accountId: number, householdId: number, hash: string, holdings: unknown[]) =>
+  commitStatementImport(
+    { ...preview(accountId, householdId, hash, KNOWN), holdings } as StatementPreview, null, householdId,
+  );
+
+test('holdings the parser only now reads are added even if another row was removed', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  const known = holding(accountId, 'AAA', 100);
+  const both = [known, holding(accountId, 'BBB', 200)];
+  await commitWithHoldings(accountId, householdId, hash, [known]);
+  await models.Transaction.destroy({ where: { accountId } });
+
+  const again = await commitWithHoldings(accountId, householdId, hash, both);
+  assert.equal(again.insertedHoldings, 1, JSON.stringify(again.warnings));
+  assert.equal(again.insertedTransactions, 0, 'the removed rows stay removed');
+  assert.equal(again.skippedDuplicates, 3);
+  assert.ok(again.warnings.some((w) => /only holdings/i.test(w)), JSON.stringify(again.warnings));
+  assert.ok(!again.warnings.some((w) => /only repeat charges/i.test(w)));
+
+  const third = await commitWithHoldings(accountId, householdId, hash, both);
+  assert.equal(third.inserted, 0);
+  assert.equal(await models.HoldingSnapshot.count({ where: { accountId } }), 2);
+});
+
+test('a holding whose security was merged into another is not added again', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  await commitWithHoldings(accountId, householdId, hash, [holding(accountId, 'AAA.X', 100)]);
+  // What merging AAA.X into AAA leaves: the new symbol, the old fingerprint.
+  await models.Security.update({ symbol: 'AAA' }, { where: { symbol: 'AAA.X' } });
+  await models.Transaction.destroy({ where: { accountId } });
+
+  const again = await commitWithHoldings(accountId, householdId, hash, [
+    holding(accountId, 'AAA', 100), holding(accountId, 'CAD', 5),
+  ]);
+
+  assert.equal(again.insertedHoldings, 1, 'only the cash is new');
+  assert.equal(await models.HoldingSnapshot.count({ where: { accountId } }), 2);
+});
+
+test('added holdings do not make room for a removed row on the next upload', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  await commitWithHoldings(accountId, householdId, hash, []);
+  await models.Transaction.destroy({ where: { accountId, amount: 2.27 } });
+  const upload = () => commitWithHoldings(accountId, householdId, hash, [holding(accountId, 'AAA', 100)]);
+
+  assert.equal((await upload()).insertedHoldings, 1);
+  assert.equal((await upload()).inserted, 0);
+  assert.deepEqual(await amountsIn(accountId), [-1234.56]);
+});
+
+test('a longer file gets its new rows and new holdings, but no second copy of a merged one', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  await commitWithHoldings(accountId, householdId, hash, [holding(accountId, 'AAA.X', 100)]);
+  await models.Security.update({ symbol: 'AAA' }, { where: { symbol: 'AAA.X' } });
+
+  const again = await commitStatementImport(
+    {
+      ...preview(accountId, householdId, hash, [...KNOWN, ...MISSED]),
+      holdings: [holding(accountId, 'AAA', 100), holding(accountId, 'CAD', 5)],
+    } as unknown as StatementPreview,
+    null,
+    householdId,
+  );
+
+  assert.equal(again.insertedTransactions, 2, JSON.stringify(again.warnings));
+  assert.equal(again.insertedHoldings, 1);
+  assert.equal(again.skippedDuplicates, 3);
 });

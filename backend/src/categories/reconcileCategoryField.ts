@@ -18,6 +18,8 @@ interface FieldInstance {
  *    "Food / Groceries" is replaced by the resolved node's own name: budgets and
  *    category totals join on this string, so a stored path drops the row out of
  *    both. Every model save passes through here, so no client can store one.
+ *  - else if a string is stored with a null id → fill in the id. Rows written
+ *    before ids existed are saved again with the same name, which is no change.
  *  - else → no-op.
  */
 export async function reconcileCategoryField(opts: {
@@ -38,7 +40,9 @@ export async function reconcileCategoryField(opts: {
     instance.set(strField, node ? node.name : null);
     return;
   }
-  if (instance.changed(strField)) {
+  // `=== null`: a column the query did not load reads as undefined.
+  const missingId = instance.get(idField) === null && Boolean(instance.get(strField));
+  if (instance.changed(strField) || missingId) {
     const str = instance.get(strField) as string | null;
     const id = await resolveCategoryIdByName(householdId, str, { transaction });
     instance.set(idField, id);

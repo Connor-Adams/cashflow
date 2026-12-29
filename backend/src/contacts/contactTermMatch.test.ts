@@ -56,3 +56,11 @@ test('matchContactsByTerms does NOT match "evan" inside "relevant" or "evangelin
   assert.deepEqual(matchContactsByTerms('EVANGELINE STREET PAYMENT', [evan]), []);
   assert.deepEqual(matchContactsByTerms('EVAN SMITH TRANSFER', [evan]), [5]);
 });
+
+test('matchContactsByTerms: a short name matches the bank\'s full name only through an alias', () => {
+  // Matching "evan" to "EVANGELINE" by prefix would claim strangers' transfers,
+  // so the full name has to be written down on the contact.
+  const line = 'E-TRANSFER - AUTODEPOSIT EVANGELINE STONE';
+  assert.deepEqual(matchContactsByTerms(line, [evan]), []);
+  assert.deepEqual(matchContactsByTerms(line, [{ ...evan, aliases: 'Evangeline Stone' }]), [5]);
+});

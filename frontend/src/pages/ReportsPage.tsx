@@ -793,7 +793,7 @@ export function ReportsPage() {
                         <>
                           <br />
                           <span className="text-xs text-muted-foreground mb-0">
-                            (after {r.settlementCount} settlement
+                            (after {r.settlementCount} payment
                             {r.settlementCount === 1 ? '' : 's'})
                           </span>
                         </>
@@ -888,7 +888,7 @@ export function ReportsPage() {
               {recentSettlements.length === 0 && (
                 <EmptyTableRow
                   colSpan={6}
-                  title='No settlements yet. Click "Record settlement" above when money changes hands.'
+                  title='No settlements yet. Imported transfers already count. Use "Record settlement" for cash or anything else not imported.'
                 />
               )}
               {recentSettlements.map((row) => (
