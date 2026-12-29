@@ -31,7 +31,7 @@ test('emailScanLimiter enforces a per-window cap when not skipped', async () => 
   // Temporarily un-skip + tighten the cap by exercising the underlying limiter
   // logic directly through a fresh limiter built with the same config but no
   // skip, proving the 429 path works.
-  const rateLimit = (await import('express-rate-limit')).default;
+  const { rateLimit } = await import('express-rate-limit');
   const limiter = rateLimit({
     windowMs: 60_000,
     max: 2,

@@ -44,9 +44,9 @@ describe('KpiStack', () => {
       />,
     )
     const rows = container.querySelectorAll('[data-slot="stat-card"]')
-    // jsdom serializes `border-top: none` to an empty string; the separator row
-    // keeps a real tokenized top border.
-    expect((rows[0] as HTMLElement).style.borderTop).toBe('')
+    // How jsdom serializes `border-top: none` depends on its version, so only the
+    // separator itself is checked.
+    expect((rows[0] as HTMLElement).style.borderTop).not.toContain('var(--border)')
     expect((rows[1] as HTMLElement).style.borderTop).toContain('var(--border)')
   })
 })

@@ -1,4 +1,4 @@
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 
 /**
  * Rate limit for the cost-sensitive email scan/discover triggers (issue #870).

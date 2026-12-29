@@ -1,4 +1,4 @@
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 
 /** 30 uploads per minute per IP; skipped in test so integration tests are stable. */
 export const importUploadLimiter = rateLimit({
