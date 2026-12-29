@@ -27,6 +27,7 @@ import {
 import { logger } from '../observability/logger';
 import { emailIntegrationEnabled, corsOrigin } from '../config/env';
 import { emailScanLimiter } from './emailRateLimit';
+import { isEmailAddress } from '../util/emailAddress';
 
 const router = Router();
 
@@ -394,7 +395,7 @@ router.post('/allowlist', async (req, res, next) => {
     const { household } = currentAuth(req);
     const body = (req.body ?? {}) as Record<string, unknown>;
     const emailAddress = String(body.emailAddress ?? '').trim().toLowerCase();
-    if (!emailAddress || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailAddress)) {
+    if (!isEmailAddress(emailAddress)) {
       res.status(400).json({ error: 'emailAddress must be a valid email' });
       return;
     }

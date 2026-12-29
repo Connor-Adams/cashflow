@@ -4,14 +4,13 @@ import { currentAuth } from '../auth/middleware';
 import { isHouseholdOwner } from '../auth/scope';
 import { HouseholdInvite } from '../models/HouseholdInvite';
 import { hashToken, randomToken } from '../auth/password';
+import { isEmailAddress } from '../util/emailAddress';
 
 const router = Router();
 
 // Days a freshly-minted invite stays valid. Mirrors the legacy
 // `POST /api/auth/invites` handler in auth.ts so both surfaces behave the same.
 const INVITE_TTL_DAYS = 14;
-
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
  * Shape returned for a pending invite row. The raw token is intentionally
@@ -67,7 +66,7 @@ router.post('/', async (req, res, next) => {
     let optionalEmail: string | null = null;
     if (body.optionalEmail != null && String(body.optionalEmail).trim() !== '') {
       const candidate = String(body.optionalEmail).trim();
-      if (!EMAIL_RE.test(candidate)) {
+      if (!isEmailAddress(candidate)) {
         res.status(400).json({ error: 'optionalEmail must be a valid email address' });
         return;
       }

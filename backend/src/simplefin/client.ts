@@ -88,6 +88,13 @@ export function decodeSetupToken(setupToken: string): string {
       `Claim URL must be https, got ${url.protocol}`,
     );
   }
+  // The server calls this address itself, so it must not be one the user chose.
+  if (!url.hostname.endsWith('.simplefin.org')) {
+    throw new SimplefinError(
+      'invalid_setup_token',
+      `Claim URL must be on simplefin.org, got ${url.hostname}`,
+    );
+  }
   return decoded;
 }
 
@@ -144,6 +151,7 @@ export async function claimAccessUrl(claimUrl: string): Promise<string> {
     res = await fetch(claimUrl, {
       method: 'POST',
       headers: { 'Content-Length': '0' },
+      redirect: 'error',
     });
   } catch (e) {
     throw new SimplefinError(

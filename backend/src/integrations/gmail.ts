@@ -305,17 +305,18 @@ export function extractMessageBody(payload: GmailPayload): string {
   const html = candidates.find((c) => c.mime === 'text/html');
   if (html) {
     return html.text
-      .replace(/<style[\s\S]*?<\/style>/gi, '')
-      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<style[\s\S]*?<\/style[^>]*>/gi, '')
+      .replace(/<script[\s\S]*?<\/script[^>]*>/gi, '')
       .replace(/<br\s*\/?>/gi, '\n')
       .replace(/<\/(p|div|tr|li)>/gi, '\n')
       .replace(/<[^>]+>/g, '')
       .replace(/&nbsp;/g, ' ')
-      .replace(/&amp;/g, '&')
       .replace(/&lt;/g, '<')
       .replace(/&gt;/g, '>')
       .replace(/&quot;/g, '"')
       .replace(/&#39;/g, "'")
+      // Last, so that an escaped entity such as &amp;lt; is decoded only once.
+      .replace(/&amp;/g, '&')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
   }

@@ -1,7 +1,7 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Response } from 'express';
-import { setSessionCookie, clearSessionCookie } from './middleware';
+import type { Request, Response } from 'express';
+import { attachAuth, setSessionCookie, clearSessionCookie } from './middleware';
 
 // Capture the Set-Cookie value written by the cookie helpers without a real
 // Express response.
@@ -76,4 +76,12 @@ test('expired cookie WITHOUT a cookie domain also uses SameSite=Lax', () => {
   const header = captureSetCookie((res) => clearSessionCookie(res));
   assert.match(header, /SameSite=Lax/);
   assert.doesNotMatch(header, /SameSite=None/);
+});
+
+test('a cookie from elsewhere that is not valid percent-encoding does not fail the request', async () => {
+  const req = { headers: { cookie: 'theme=100%; other=%E0%A4%A' } } as unknown as Request;
+  const passedOn = await new Promise((resolve) => {
+    void attachAuth(req, {} as Response, resolve);
+  });
+  assert.equal(passedOn, undefined);
 });

@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { GoogleOAuthError, parseOauthErrorCode, isReauthRequiredError } from './gmail';
+import {
+  GoogleOAuthError,
+  extractMessageBody,
+  isReauthRequiredError,
+  parseOauthErrorCode,
+} from './gmail';
 
 test('parseOauthErrorCode extracts the oauth error code from a Google error body', () => {
   assert.equal(
@@ -25,4 +30,14 @@ test('isReauthRequiredError is true only for invalid_grant OAuth failures', () =
     false,
   );
   assert.equal(isReauthRequiredError(new Error('network down')), false);
+});
+
+test('extractMessageBody drops scripts and styles and decodes each entity once', () => {
+  const html =
+    '<style>p{}</style ><p>Tom &amp; Jo&#39;s</p><script>track()</script\t\n x><p>use &amp;lt;b&amp;gt;</p>';
+  const body = extractMessageBody({
+    mimeType: 'text/html',
+    body: { data: Buffer.from(html, 'utf8').toString('base64url') },
+  });
+  assert.equal(body, "Tom & Jo's\nuse &lt;b&gt;");
 });
