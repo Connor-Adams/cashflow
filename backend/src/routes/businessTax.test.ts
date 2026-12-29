@@ -11,6 +11,7 @@ import {
   scopeWhere,
   dateRangeWhere,
   aggregateTaxSummary,
+  deductibleAmount,
   csvEscape,
   rowsToTaxCsv,
   type TaxSummaryInputRow,
@@ -251,4 +252,26 @@ test('rowsToTaxCsv: commas in merchant/notes are escaped', () => {
   // the raw CSV string includes both escaped forms.
   assert.match(csv, /"Acme, Inc\."/);
   assert.match(csv, /"first\nsecond"/);
+});
+
+test('aggregateTaxSummary: moving money, investing and lending are not deductible', () => {
+  const rollup = aggregateTaxSummary([
+    row({ amount: '-100', txnType: 'purchase' }),
+    row({ amount: '-9000', txnType: 'transfer', reviewedForTax: true }),
+    row({ amount: '-800', txnType: 'payment' }),
+    row({ amount: '-700', txnType: 'purchase', accountType: 'investment' }),
+    row({ amount: '-600', txnType: 'purchase', counterpartyRole: 'loan' }),
+  ]);
+  assert.equal(rollup.length, 1);
+  assert.equal(rollup[0].gross, '100.00');
+  assert.equal(rollup[0].deductibleEstimate, '100.00');
+  assert.equal(rollup[0].transactionCount, 1);
+  assert.equal(rollup[0].reviewedCount, 0);
+});
+
+test('deductibleAmount: the export deducts what the summary does', () => {
+  assert.equal(deductibleAmount({ amount: '-80', txnType: 'purchase' }, '0.5000'), '40.00');
+  assert.equal(deductibleAmount({ amount: '80', txnType: 'refund' }, '1.0000'), '0.00');
+  assert.equal(deductibleAmount({ amount: '-9000', txnType: 'transfer' }, '1.0000'), '0.00');
+  assert.equal(deductibleAmount({ amount: '-700', txnType: 'purchase', accountType: 'investment' }, '1.0000'), '0.00');
 });

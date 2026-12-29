@@ -16,6 +16,13 @@ const PAYMENT_PATTERNS = [
   /\bpayment\b/,
 ];
 
+/**
+ * Other wordings of a payment received. Only for money in: on money out these
+ * are bills ("MORTGAGE PYMT"), and `classifyPositiveFlow` is also asked about
+ * those, by the recurring-charge detection.
+ */
+const RECEIVED_PAYMENT_PATTERNS = [...PAYMENT_PATTERNS, /\bpaiement\b/, /\bpymt\b/];
+
 const CREDIT_PATTERNS = [
   /\brefund\b/,
   /\breturn(?:ed)?\b/,
@@ -60,24 +67,39 @@ export const NON_CATEGORICAL_TXN_TYPES: ReadonlySet<string> = new Set([
   'dividend',
 ]);
 
-/** True when a row's amount must not contribute to spend totals. */
+/**
+ * People tags (Transaction.counterpartyRole) that make a row money owed: cash
+ * lent to someone, or cash they paid back. It changes a balance and is neither
+ * spend nor income (2026-06-18 peer-lending design, decision 5). The bank words
+ * these rows like any e-transfer, so txnType alone cannot tell.
+ */
+export const MONEY_OWED_ROLES: ReadonlySet<string> = new Set(['loan', 'repayment']);
+
+function isMoneyOwed(counterpartyRole: string | null | undefined): boolean {
+  return counterpartyRole != null && MONEY_OWED_ROLES.has(counterpartyRole);
+}
+
+/**
+ * True when a row's amount must not contribute to spend totals. Pass the row's
+ * `counterpartyRole` too: without it a loan to a person counts as spend.
+ */
 export function isNonSpend(
   txnType: string | null | undefined,
   accountType: string | null | undefined,
+  counterpartyRole?: string | null,
 ): boolean {
   if (txnType && NON_SPEND_TXN_TYPES.has(txnType)) return true;
-  if (accountType === 'investment') return true;
-  return false;
+  return accountType === 'investment' || isMoneyOwed(counterpartyRole);
 }
 
 /** True when a row is purely money-movement / brokerage flow with no category. */
 export function isNonCategorical(
   txnType: string | null | undefined,
   accountType: string | null | undefined,
+  counterpartyRole?: string | null,
 ): boolean {
   if (txnType && NON_CATEGORICAL_TXN_TYPES.has(txnType)) return true;
-  if (accountType === 'investment') return true;
-  return false;
+  return accountType === 'investment' || isMoneyOwed(counterpartyRole);
 }
 
 function normalizeText(parts: Array<string | null | undefined>): string {
@@ -100,7 +122,7 @@ function matchPositiveText(input: {
   merchantRaw?: string | null;
   merchantClean?: string | null;
   category?: string | null;
-}): PositiveFlowKind | null {
+}, paymentPatterns: readonly RegExp[] = PAYMENT_PATTERNS): PositiveFlowKind | null {
   const text = normalizeText([
     input.merchantRaw,
     input.merchantClean,
@@ -111,7 +133,7 @@ function matchPositiveText(input: {
   // override payment-substring matches like /\bpayment\b/. A row "PAYMENT
   // REVERSAL" matches both pattern sets — the reversal must win.
   if (CREDIT_PATTERNS.some((re) => re.test(text))) return 'credit';
-  if (PAYMENT_PATTERNS.some((re) => re.test(text))) return 'payment';
+  if (paymentPatterns.some((re) => re.test(text))) return 'payment';
   return null;
 }
 
@@ -128,6 +150,30 @@ export function classifyPositiveFlow(input: {
   return matchPositiveText(input) ?? 'skip';
 }
 
+/** The template a bank feed sends in place of a description it does not have. */
+const BLANK_DESCRIPTION_RE = /^enter transaction description\b/;
+/** A bill payment that names the account it came from: "From chequing account". */
+const FROM_OWN_ACCOUNT_RE = /\btfr\b|\bfrom (?:\w+ )?(?:chequing|checking|savings|account)\b/;
+
+/**
+ * An untyped credit on a card that names a merchant. Only two things put money
+ * on a card: paying the bill and a merchant giving money back. A bill payment
+ * is worded as one (matched before this is asked) or names the account it came
+ * from, so a named merchant is a refund. The description must exist: a feed that
+ * sends its blank template sends it for bill payments too.
+ */
+function isCardMerchantCredit(input: {
+  txnType?: string | null;
+  accountType?: string | null;
+  merchantRaw?: string | null;
+  merchantClean?: string | null;
+}): boolean {
+  if (input.accountType !== 'credit_card') return false;
+  if (input.txnType && input.txnType !== 'unknown') return false;
+  const description = normalizeText([input.merchantRaw, input.merchantClean]);
+  return description !== '' && !BLANK_DESCRIPTION_RE.test(description) && !FROM_OWN_ACCOUNT_RE.test(description);
+}
+
 /**
  * Authoritative router for a positive-amount row's contribution to the
  * dashboard's three positive buckets: totalPayments, totalCredits, or
@@ -135,12 +181,13 @@ export function classifyPositiveFlow(input: {
  * aren't consumption, refund, or income in any meaningful sense).
  *
  * Resolution order:
- *   1. Investment account or non-categorical txnType → 'skip'
+ *   1. Investment account, non-categorical txnType or a loan/repayment → 'skip'
  *      (matches the negative-side `isNonCategorical` filter so the headline
  *       reconciles with the per-category breakdowns).
  *   2. txnType='payment' → 'payment' (statement payment landing positive).
  *   3. txnType ∈ {refund, reward, income} → 'credit' (intent is explicit).
  *   4. Else → merchant-text fallback via classifyPositiveFlow.
+ *   5. Else an untyped merchant credit on a card → 'credit'.
  */
 export function classifyPositiveAmount(input: {
   txnType?: string | null;
@@ -148,8 +195,9 @@ export function classifyPositiveAmount(input: {
   merchantRaw?: string | null;
   merchantClean?: string | null;
   category?: string | null;
+  counterpartyRole?: string | null;
 }): PositiveBucket {
-  if (isNonCategorical(input.txnType, input.accountType)) return 'skip';
+  if (isNonCategorical(input.txnType, input.accountType, input.counterpartyRole)) return 'skip';
   if (input.txnType === 'payment') return 'payment';
   if (
     input.txnType === 'refund' ||
@@ -164,7 +212,10 @@ export function classifyPositiveAmount(input: {
   // against spend — default to 'skip' so it contributes to nothing rather than
   // deflating net spend (= totalSpend - totalCredits). This is the fix for the
   // ~$108k Net understatement from txnType='unknown' deposits.
-  return matchPositiveText(input) ?? 'skip';
+  return (
+    matchPositiveText(input, RECEIVED_PAYMENT_PATTERNS) ??
+    (isCardMerchantCredit(input) ? 'credit' : 'skip')
+  );
 }
 
 /**
@@ -173,7 +224,8 @@ export function classifyPositiveAmount(input: {
  *   - 'credit'  → totalCredits (positive refund/reward/credit keyword)
  *   - 'income'  → totalIncome (positive txnType='income')
  *   - 'payment' → totalPayments (positive statement payment)
- *   - 'skip'    → nothing (negative non-spend, unsignaled positive, zero)
+ *   - 'skip'    → nothing (negative non-spend, a loan or its repayment,
+ *                 unsignaled positive, zero)
  *
  * netSpend = Σspend − Σcredit, so only 'spend' and 'credit' rows count toward
  * it. Every breakdown that claims to decompose the headline (by category,
@@ -189,9 +241,10 @@ export function classifyFlow(input: {
   merchantRaw?: string | null;
   merchantClean?: string | null;
   category?: string | null;
+  counterpartyRole?: string | null;
 }): FlowBucket {
   if (input.amount < 0) {
-    return isNonSpend(input.txnType, input.accountType) ? 'skip' : 'spend';
+    return isNonSpend(input.txnType, input.accountType, input.counterpartyRole) ? 'skip' : 'spend';
   }
   if (input.amount > 0) {
     const bucket = classifyPositiveAmount(input);

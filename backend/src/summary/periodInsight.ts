@@ -1,4 +1,6 @@
 // backend/src/summary/periodInsight.ts
+import { findCancelledTransferIds } from '../contacts/cancelPairing';
+import { resolveLedgerRole } from '../contacts/counterpartyRole';
 import { num } from '../util/numbers';
 import { classifyFlow, countsTowardNetSpend } from './classifyTransactionFlow';
 
@@ -15,6 +17,7 @@ export type OwedBackRow = {
   merchantRaw?: string | null;
   merchantClean?: string | null;
   finalCategory?: string | null;
+  counterpartyRole?: string | null;
 };
 
 export type OwedBackTotals = {
@@ -54,6 +57,7 @@ export function computeOwedBack(
           merchantRaw: r.merchantRaw,
           merchantClean: r.merchantClean,
           category: r.finalCategory,
+          counterpartyRole: r.counterpartyRole,
         });
         if (countsTowardNetSpend(flow)) {
           acc.partnerShare -= ps;
@@ -71,60 +75,49 @@ export function realCostOf(netSpend: number, owedBack: number): number {
 }
 
 export type PeerLendingRow = {
+  id: number;
   currency: string;
   amount: string | number;
   counterpartyContactId?: number | null;
-  finalCategory?: string | null;
+  counterpartyRole?: string | null;
+  merchantRaw?: string | null;
 };
+
+export type PeerLendingContact = { isPartner: boolean; loanDefault: boolean };
 
 export type PeerLendingTotals = { lent: number; received: number };
 
 /**
- * Final-category values whose contact-linked transfers are NOT peer lending.
- * Rent and shared-household payments to a counterparty are recurring
- * obligations, not money owed back. Compared case-insensitively. Extend as new
- * non-loan categories surface.
- *
- * Lived in contacts/transferLedger.ts until the per-person loan ledger stopped
- * using it — that surface now decides loan vs not from
- * `transactions.counterparty_role` (see contacts/counterpartyRole.ts), which is
- * an explicit per-row tag rather than a guess from a spend category. This
- * category guess survives only here, for the dashboard's peer-lending split.
- */
-export const NON_LOAN_LEDGER_CATEGORIES: ReadonlySet<string> = new Set([
-  'rent',
-  'household',
-]);
-
-/** True when a transfer's final category marks it as a non-loan flow (e.g.
- *  Rent). Null/empty categories are treated as lending. */
-export function isNonLoanCategory(finalCategory: string | null | undefined): boolean {
-  if (!finalCategory) return false;
-  return NON_LOAN_LEDGER_CATEGORIES.has(finalCategory.trim().toLowerCase());
-}
-
-/**
- * Per-currency peer-lending split for one window: money LENT (amount<0) vs
- * RECEIVED back (amount>0) on contact-linked transfers. Skips rows with no
- * counterparty, transfers to/from partner contacts (shared-life money, not
- * loans), and non-loan categories (rent/household). Period-scoped: caller
- * passes only the window's rows.
+ * Per-currency peer-lending split for one window: money LENT to people vs
+ * RECEIVED back. What counts is what the People ledger counts, by the same
+ * functions: a row tagged loan/repayment, or an untagged row of a contact whose
+ * transfers are lending by default, less cancelled e-transfers. Being linked to
+ * a contact is not enough, since clients and the owner's own company are
+ * contacts too. Partner contacts are shared-life money, not loans.
+ * Period-scoped: caller passes only the window's rows.
  */
 export function computePeerLending(
   rows: PeerLendingRow[],
-  partnerContactIds: ReadonlySet<number>,
+  contacts: ReadonlyMap<number, PeerLendingContact>,
 ): Map<string, PeerLendingTotals> {
+  const linked = rows.flatMap((r) => {
+    const contact = r.counterpartyContactId == null ? undefined : contacts.get(r.counterpartyContactId);
+    return contact == null || contact.isPartner ? [] : [{ ...r, loanDefault: contact.loanDefault }];
+  });
+  const cancelled = findCancelledTransferIds(
+    linked.map((r) => ({ id: r.id, merchantText: r.merchantRaw ?? null })),
+  );
   const out = new Map<string, PeerLendingTotals>();
-  for (const r of rows) {
-    const cid = r.counterpartyContactId;
-    if (cid == null) continue;
-    if (partnerContactIds.has(cid)) continue;
-    if (isNonLoanCategory(r.finalCategory)) continue;
-    const n = Number(r.amount);
-    if (!Number.isFinite(n) || n === 0) continue;
+  for (const r of linked) {
+    if (cancelled.has(r.id)) continue;
+    const amount = Number(r.amount);
+    const { effect } = resolveLedgerRole({
+      role: r.counterpartyRole ?? null, amount, loanDefault: r.loanDefault,
+    });
+    if (effect === 'none') continue;
     const acc = out.get(r.currency) ?? { lent: 0, received: 0 };
-    if (n < 0) acc.lent += -n;
-    else acc.received += n;
+    if (effect === 'loan') acc.lent += -amount;
+    else acc.received += amount;
     out.set(r.currency, acc);
   }
   return out;

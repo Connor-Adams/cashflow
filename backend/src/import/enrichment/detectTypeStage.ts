@@ -117,6 +117,11 @@ const PATTERNS: Pattern[] = [
   // 'purchase'. "Online transfer sent|received" is unambiguous — RBC uses it
   // exclusively for account-to-account funds movement.
   { type: 'transfer', re: /\bonline transfer (?:sent|received)\b/i },
+  // RBC credit line: a draw moved to the owner's chequing by online banking reads
+  // "WWW TFR TIN0-...". Cash taken from the line reads "Withdrawal" instead and
+  // stays a purchase: it never lands in another account, so the draw is the only
+  // record of it being spent.
+  { type: 'transfer', re: /\bwww tfr\b/i },
   // Additional internal-money-movement narratives (2026-06-03). These bank
   // descriptions for account-to-account moves and credit-card / loan bill
   // payments did NOT match any pattern above and fell through to the
@@ -206,10 +211,14 @@ const PATTERNS: Pattern[] = [
 // `unknown`, and the corp T2 counted them as active business revenue — the
 // dividend a second time, since the InvestmentActivity ledger already has it.
 // Inflows only: a bare "Interest" debit could be a loan charge.
-const EXACT_RAW_MATCHES: Array<{ value: string; type: TxnType; requireSign?: 'positive' }> = [
+// "Credit Payment" going out is how the Wealthsimple feed words paying the
+// Wealthsimple card from chequing. Bare only: "credit payment" inside a longer
+// text can be a merchant's instalment plan.
+const EXACT_RAW_MATCHES: Array<{ value: string; type: TxnType; requireSign?: Pattern['requireSign'] }> = [
   { value: 'deposit', type: 'transfer' },
   { value: 'interest', type: 'interest', requireSign: 'positive' },
   { value: 'dividend', type: 'dividend', requireSign: 'positive' },
+  { value: 'credit payment', type: 'payment', requireSign: 'negative' },
 ];
 
 // Income: external payroll / direct-deposit inflows. Distinguished from the
@@ -235,6 +244,16 @@ const OWN_ACCOUNT_RE =
 // share a prefix — "CANADA GOOSE", "CANADA COMPUTERS" — do not match.
 const GOV_BENEFIT_RE =
   /\b(ei canada|employment insurance|canada (?:pro|fed|rit|workers benefit|child benefit|recovery benefit|emergency (?:response|student) benefit)|fed(?:eral)?\s*\/?\s*prov(?:incial)?\s+pymt|canada (?:gst|hst)|gst\/hst credit|old age security|canada pension plan|universal child care benefit)\b/i;
+
+/**
+ * A payroll company named as the payer. Wise words it "Received money from
+ * <provider>", which on a personal account is otherwise a transfer (as likely a
+ * friend repaying), so pay went missing from income. Tied to the payer's
+ * position: the provider's name elsewhere in the text proves nothing. It needs
+ * no owner-name check, because providers print the employee's name as reference.
+ */
+const PAYROLL_PROVIDER_INFLOW_RE =
+  /\b(?:direct deposit from|received money from|misc payment)\s+(?:rippling|deel|gusto|adp|ceridian|dayforce|payworks|wagepoint|paychex|justworks|trinet|nethris)\b/i;
 
 function tokenizeName(s: string): string[] {
   return s
@@ -394,6 +413,11 @@ function typed(txnType: TxnType, confidence: Signal['confidence'], rationale: st
   return [{ source: 'type-detect', confidence, fields: { txnType }, rationale }];
 }
 
+/** Income settles the category too; left open, the AI fallback filed pay as "Transfer" or "Payment". */
+function income(rationale: string): Signal[] {
+  return [{ source: 'type-detect', confidence: 'high', fields: { txnType: 'income', autoCategory: 'Income' }, rationale }];
+}
+
 /** First narrative pattern that matches, honouring its sign requirement. */
 function matchPattern(haystack: string, amount: number): Pattern | null {
   return PATTERNS.find((p) => p.re.test(haystack) && signAllows(p.requireSign, amount)) ?? null;
@@ -418,7 +442,7 @@ export function runDetectTypeStage(input: DetectTypeInput): Signal[] {
 
   const trimmedRaw = input.merchantRaw.trim().toLowerCase();
   const exact = EXACT_RAW_MATCHES.find(
-    (m) => m.value === trimmedRaw && (m.requireSign !== 'positive' || input.amount > 0),
+    (m) => m.value === trimmedRaw && signAllows(m.requireSign, input.amount),
   );
   if (exact) return typed(exact.type, 'high', `narrative matched ${exact.type} (bare ${exact.value})`);
 
@@ -427,11 +451,14 @@ export function runDetectTypeStage(input: DetectTypeInput): Signal[] {
   if (isSameEntityInflow(haystack, input.amount, entity)) {
     return typed('transfer', 'high', 'inflow from the entity that owns this account (internal move)');
   }
+  if (input.amount > 0 && PAYROLL_PROVIDER_INFLOW_RE.test(haystack)) {
+    return income('paid by a payroll provider');
+  }
   if (detectsIncome(haystack, input.amount, ownerNames)) {
-    return typed('income', 'high', 'narrative matched income (payroll / government benefit / external direct deposit)');
+    return income('narrative matched income (payroll / government benefit / external direct deposit)');
   }
   if (isCorpExternalReceipt(haystack, input.amount, entity, ownerNames)) {
-    return typed('income', 'high', 'receipt from an external payer into a corporate account');
+    return income('receipt from an external payer into a corporate account');
   }
 
   const pattern = matchPattern(haystack, input.amount);

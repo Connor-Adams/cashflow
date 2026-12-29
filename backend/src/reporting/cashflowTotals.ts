@@ -1,5 +1,5 @@
 import { num } from '../util/numbers';
-import { isNonSpend } from '../summary/classifyTransactionFlow';
+import { classifyFlow } from '../summary/classifyTransactionFlow';
 
 /**
  * Minimal transaction shape the reporting cashflow summary needs. Mirrors the
@@ -11,6 +11,8 @@ export type ReportingTxnRow = {
   txnType: string | null;
   finalCategory?: string | null;
   accountType?: string | null;
+  /** The person tag: a loan or its repayment is neither spend nor income. */
+  counterpartyRole?: string | null;
 };
 
 export type ReportingCashflowTotals = {
@@ -27,7 +29,7 @@ export type ReportingCashflowTotals = {
  * spend, using the SAME rules as the dashboard aggregator so the reporting API
  * (/summary, /forecast, /runway) reconciles with the dashboard:
  *
- *  - A NEGATIVE amount counts as spend only when `isNonSpend` is false — i.e.
+ *  - A NEGATIVE amount counts as spend only when `classifyFlow` says so — i.e.
  *    transfers, investment buys, statement payments, refunds-reversals, etc. are
  *    excluded from burn (previously every negative inflated burn).
  *  - A POSITIVE amount counts as income only when `txnType === 'income'` — the
@@ -50,15 +52,15 @@ export function summarizeReportingCashflow(
     const amount = num(row.amount);
     if (amount == null) continue;
 
-    if (amount < 0) {
-      if (isNonSpend(row.txnType, row.accountType ?? null)) continue;
+    const flow = classifyFlow({ ...row, amount });
+    if (flow === 'spend') {
       const abs = Math.abs(amount);
       totalSpend += abs;
       if (essentialCategories) {
         const cat = (row.finalCategory ?? '').toLowerCase();
         if (essentialCategories.has(cat)) essentialSpend += abs;
       }
-    } else if (row.txnType === 'income') {
+    } else if (flow === 'income') {
       totalIncome += amount;
     }
     // Other positives (refund / reward / payment / transfer / unknown deposits)

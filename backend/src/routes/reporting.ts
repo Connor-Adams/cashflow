@@ -20,6 +20,7 @@ import { portfolioMarketValueAt } from '../networth/portfolioMarketValueAt';
 import { detectRecurring } from './recurring';
 import { num } from '../util/numbers';
 import { isNonSpend } from '../summary/classifyTransactionFlow';
+import { NOT_MONEY_OWED } from '../summary/moneyOwedWhere';
 import { summarizeReportingCashflow } from '../reporting/cashflowTotals';
 import {
   coveredMonths,
@@ -126,7 +127,7 @@ router.get('/summary', async (req, res, next) => {
         currency,
         date: { [Op.gte]: fromDate, [Op.lte]: today },
       },
-      attributes: ['amount', 'txnType'],
+      attributes: ['amount', 'txnType', 'counterpartyRole'],
       include: [{ association: 'account', attributes: ['accountType'] }],
       raw: true,
     });
@@ -134,6 +135,7 @@ router.get('/summary', async (req, res, next) => {
     const summaryTxns = (rawTxnRows as unknown as Array<Record<string, unknown>>).map((t) => ({
       amount: t.amount,
       txnType: t.txnType as string | null,
+      counterpartyRole: t.counterpartyRole as string | null,
       accountType: (t['account.accountType'] ?? null) as string | null,
     }));
     const { totalSpend, totalIncome } = summarizeReportingCashflow(summaryTxns);
@@ -292,7 +294,7 @@ router.get('/cashflow/monthly', async (req, res, next) => {
         currency: currencyFilter,
         date: { [Op.gte]: start, [Op.lte]: end },
       },
-      attributes: ['date', 'amount', 'txnType', 'isRecurring'],
+      attributes: ['date', 'amount', 'txnType', 'counterpartyRole', 'isRecurring'],
       include: [{ association: 'account', attributes: ['accountType'] }],
       raw: true,
     });
@@ -304,7 +306,7 @@ router.get('/cashflow/monthly', async (req, res, next) => {
     };
     const byMonth = new Map<string, MonthBucket>();
 
-    for (const t of txns as unknown as { date: string; amount: unknown; txnType: string | null; isRecurring: boolean; 'account.accountType': string | null }[]) {
+    for (const t of txns as unknown as { date: string; amount: unknown; txnType: string | null; counterpartyRole: string | null; isRecurring: boolean; 'account.accountType': string | null }[]) {
       const amount = num(t.amount);
       if (amount == null) continue;
       const month = t.date.slice(0, 7);
@@ -315,11 +317,11 @@ router.get('/cashflow/monthly', async (req, res, next) => {
         // payments, refunds-reversals, anything on an investment account)
         // from expenses — same rule as the dashboard's isNonSpend, so
         // monthly burn reconciles.
-        if (isNonSpend(t.txnType, t['account.accountType'] ?? null)) continue;
+        if (isNonSpend(t.txnType, t['account.accountType'] ?? null, t.counterpartyRole)) continue;
         const abs = Math.abs(amount);
         bucket.expenses += abs;
         if (t.isRecurring) bucket.recurringExpenses += abs;
-      } else if (t.txnType === 'income') {
+      } else if (t.txnType === 'income' && !isNonSpend(null, null, t.counterpartyRole)) {
         // Income peel: only real income inflates the income line. Refunds,
         // rewards, and untyped deposits are NOT income (previously every
         // positive non-payment/transfer bled in, inflating savings rate).
@@ -436,7 +438,7 @@ router.get('/projections', async (req, res, next) => {
         currency,
         date: { [Op.gte]: fromDate, [Op.lte]: today },
       },
-      attributes: ['amount', 'txnType'],
+      attributes: ['amount', 'txnType', 'counterpartyRole'],
       include: [{ association: 'account', attributes: ['accountType'] }],
       raw: true,
     });
@@ -444,6 +446,7 @@ router.get('/projections', async (req, res, next) => {
     const projTxns = (rawProjRows as unknown as Array<Record<string, unknown>>).map((t) => ({
       amount: t.amount,
       txnType: t.txnType as string | null,
+      counterpartyRole: t.counterpartyRole as string | null,
       accountType: (t['account.accountType'] ?? null) as string | null,
     }));
     const { totalSpend, totalIncome } = summarizeReportingCashflow(projTxns);
@@ -536,7 +539,7 @@ router.get('/runway', async (req, res, next) => {
         currency,
         date: { [Op.gte]: fromDate, [Op.lte]: today },
       },
-      attributes: ['amount', 'txnType', 'finalCategory', 'finalCategoryId'], // B2: finalCategoryId selected for future rollup
+      attributes: ['amount', 'txnType', 'counterpartyRole', 'finalCategory', 'finalCategoryId'], // B2: finalCategoryId selected for future rollup
       include: [{ association: 'account', attributes: ['accountType'] }],
       raw: true,
     });
@@ -544,6 +547,7 @@ router.get('/runway', async (req, res, next) => {
     const runwayTxns = (rawRunwayRows as unknown as Array<Record<string, unknown>>).map((t) => ({
       amount: t.amount,
       txnType: t.txnType as string | null,
+      counterpartyRole: t.counterpartyRole as string | null,
       finalCategory: (t.finalCategory ?? null) as string | null,
       accountType: (t['account.accountType'] ?? null) as string | null,
     }));
@@ -628,7 +632,7 @@ router.get('/spending/by-category', async (req, res, next) => {
           date: { [Op.gte]: start, [Op.lte]: end },
           amount: { [Op.lt]: 0 },
         },
-        attributes: ['id', 'amount', 'finalCategory', 'finalCategoryId', 'txnType'],
+        attributes: ['id', 'amount', 'finalCategory', 'finalCategoryId', 'txnType', 'counterpartyRole'],
         include: [{ association: 'account', attributes: ['accountType'] }],
         raw: true,
       }),
@@ -639,7 +643,7 @@ router.get('/spending/by-category', async (req, res, next) => {
           date: { [Op.gte]: prevStart, [Op.lte]: prevEnd },
           amount: { [Op.lt]: 0 },
         },
-        attributes: ['id', 'amount', 'finalCategory', 'finalCategoryId', 'txnType'],
+        attributes: ['id', 'amount', 'finalCategory', 'finalCategoryId', 'txnType', 'counterpartyRole'],
         include: [{ association: 'account', attributes: ['accountType'] }],
         raw: true,
       }),
@@ -659,6 +663,7 @@ router.get('/spending/by-category', async (req, res, next) => {
         finalCategoryId: (r.finalCategoryId as number | null) ?? null,
         txnType: (r.txnType as string | null) ?? null,
         accountType: (r['account.accountType'] as string | null) ?? null,
+        counterpartyRole: (r.counterpartyRole as string | null) ?? null,
       }));
 
     // Direct spend + transaction counts keyed by category id. Rows with no
@@ -862,7 +867,7 @@ router.get('/tax', async (req, res, next) => {
         currency,
         date: { [Op.gte]: yearStart, [Op.lte]: yearEnd },
       },
-      attributes: ['amount', 'txnType'],
+      attributes: ['amount', 'txnType', 'counterpartyRole'],
       raw: true,
     });
 
@@ -872,6 +877,7 @@ router.get('/tax', async (req, res, next) => {
     const taxTxns = (txns as unknown as Array<Record<string, unknown>>).map((t) => ({
       amount: t.amount,
       txnType: t.txnType as string | null,
+      counterpartyRole: t.counterpartyRole as string | null,
     }));
     const grossIncome = round2(summarizeReportingCashflow(taxTxns).totalIncome);
 
@@ -921,6 +927,7 @@ router.get('/events', async (req, res, next) => {
           date: { [Op.gte]: start, [Op.lte]: end },
           amount: { [Op.lt]: -LARGE_PURCHASE_THRESHOLD },
           txnType: { [Op.notIn]: ['payment', 'transfer', 'refund'] },
+          [Op.and]: [NOT_MONEY_OWED],
         },
         attributes: ['id', 'date', 'merchantClean', 'merchantRaw', 'amount', 'currency'],
         order: [['date', 'DESC']],
@@ -933,6 +940,7 @@ router.get('/events', async (req, res, next) => {
           date: { [Op.gte]: start, [Op.lte]: end },
           amount: { [Op.gt]: 0 },
           txnType: { [Op.notIn]: ['payment', 'transfer', 'refund'] },
+          [Op.and]: [NOT_MONEY_OWED],
         },
         attributes: ['id', 'date', 'merchantClean', 'merchantRaw', 'amount', 'currency'],
         order: [['date', 'DESC']],

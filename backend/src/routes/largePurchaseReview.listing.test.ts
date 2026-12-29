@@ -61,6 +61,7 @@ before(async () => {
   await purchase('Visa payment', -5000, { txnType: 'payment' });
   await purchase('To savings', -8000, { txnType: 'transfer' });
   await purchase('Buy XEQT', -7000, {}, brokerage);
+  await purchase('Lent to Sam', -4000, { counterpartyRole: 'loan' });
 
   // Another member's private purchase must stay out whatever the filters are.
   await seedMemberTxn({
@@ -95,10 +96,10 @@ test('/all?status= filters before the cap, so small reviewed groups are not cut 
   assert.equal(reviewed.total, 100);
 });
 
-test('/all lists purchases only, never transfers, card payments or investment buys', async () => {
+test('/all lists purchases only, never transfers, card payments, loans or investment buys', async () => {
   const all = await list('all?limit=500');
   assert.equal(all.total, 103);
-  for (const name of ['Visa payment', 'To savings', 'Buy XEQT', 'Secret Jeweller']) {
+  for (const name of ['Visa payment', 'To savings', 'Buy XEQT', 'Lent to Sam', 'Secret Jeweller']) {
     assert.ok(!merchants(all).includes(name), `${name} must not be listed`);
   }
 });

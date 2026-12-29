@@ -34,6 +34,7 @@ import {
 import { currentAuth } from '../auth/middleware';
 import { visibleTransactionWhere } from '../auth/scope';
 import { NON_SPEND_TXN_TYPES } from '../summary/classifyTransactionFlow';
+import { NOT_MONEY_OWED } from '../summary/moneyOwedWhere';
 import {
   LARGE_PURCHASE_REVIEW_STATUSES,
   type LargePurchaseReviewStatus,
@@ -313,6 +314,7 @@ router.patch('/transactions/:id/large-purchase-review', async (req, res, next) =
 /** SQL form of `isNonSpend`, negated: the rows that count as purchases. */
 const PURCHASE_ONLY: WhereOptions[] = [
   { txnType: { [Op.notIn]: Array.from(NON_SPEND_TXN_TYPES) } },
+  NOT_MONEY_OWED,
   {
     [Op.or]: [
       { '$account.account_type$': null },

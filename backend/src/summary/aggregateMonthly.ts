@@ -22,6 +22,7 @@ export type MonthlyTxnRow = {
   finalSplitType: string;
   amount: unknown;
   txnType: string | null;
+  counterpartyRole?: string | null;
   businessAmount?: string;
 };
 
@@ -96,6 +97,7 @@ export function aggregateMonthly(
       merchantRaw: row.merchantRaw,
       merchantClean: row.merchantClean,
       category: row.finalCategory,
+      counterpartyRole: row.counterpartyRole,
     });
     if (!countsTowardNetSpend(flow)) continue;
     const month = String(row.date).slice(0, 7);

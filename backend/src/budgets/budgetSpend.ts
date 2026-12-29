@@ -174,6 +174,7 @@ const SPEND_ATTRIBUTES = [
   // txnType + accountId feed the headline's isNonSpend rule (see
   // aggregateSpendByCategory); accountId resolves to an account type below.
   'txnType',
+  'counterpartyRole',
   'accountId',
 ] as const;
 

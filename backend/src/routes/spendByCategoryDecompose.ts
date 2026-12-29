@@ -2,6 +2,7 @@ import { splitTxnByItems, type AllocatorTxn } from '../import/splitTxnByItems';
 import type { ItemAllocationContext } from '../summary/loadItemAllocations';
 import type { CategoryTree } from '../categories/rollup';
 import { isNonSpend } from '../summary/classifyTransactionFlow';
+import { categoryIdResolver } from '../summary/spendTree';
 
 export type DecomposeRow = {
   id: number;
@@ -10,7 +11,10 @@ export type DecomposeRow = {
   finalCategoryId: number | null;
   txnType: string | null;
   accountType: string | null;
+  counterpartyRole?: string | null;
 };
+
+type ResolveCategoryId = ReturnType<typeof categoryIdResolver>;
 
 function num(v: unknown): number | null {
   if (v == null || v === '') return null;
@@ -25,15 +29,20 @@ type Accumulators = {
   uncatCount: number;
 };
 
-/** Credit one category (or uncat) and mark it as touched by this transaction. */
+/**
+ * Add one signed allocation (spend is negative) to its category, or to uncat,
+ * and mark it as touched by this transaction. The sign is kept because an
+ * item can be a discount: as an absolute amount it was added to spend.
+ */
 function bumpCategory(
-  id: number | null,
-  amount: number,
+  alloc: { category: string | null; categoryId: number | null; amount: number },
   touched: Set<number | null>,
   acc: Accumulators,
-  tree: CategoryTree,
+  resolve: ResolveCategoryId,
 ): void {
-  if (id != null && tree.parentById.has(id)) {
+  const id = resolve(alloc.categoryId, alloc.category);
+  const amount = -alloc.amount;
+  if (id != null) {
     acc.amountById.set(id, (acc.amountById.get(id) ?? 0) + amount);
     touched.add(id);
   } else {
@@ -58,7 +67,7 @@ function decomposeLinkedRow(
   ctx: ItemAllocationContext,
   currency: string,
   acc: Accumulators,
-  tree: CategoryTree,
+  resolve: ResolveCategoryId,
 ): void {
   const allocatorTxn: AllocatorTxn = {
     id: t.id,
@@ -78,7 +87,7 @@ function decomposeLinkedRow(
   });
   const touched = new Set<number | null>();
   for (const alloc of allocations) {
-    bumpCategory(alloc.categoryId, Math.abs(alloc.amount), touched, acc, tree);
+    bumpCategory(alloc, touched, acc, resolve);
   }
   recordTouchedCounts(touched, acc);
 }
@@ -106,17 +115,19 @@ export function aggregateSpendByCategoryDecomposed(
     uncatCount: 0,
   };
 
+  const resolve = categoryIdResolver(tree);
+
   for (const t of rows) {
-    if (isNonSpend(t.txnType, t.accountType ?? null)) continue;
+    if (isNonSpend(t.txnType, t.accountType ?? null, t.counterpartyRole)) continue;
     const a = num(t.amount);
     if (a == null) continue;
 
     const links = ctx.linksByTxn.get(t.id);
     if (links && links.length > 0) {
-      decomposeLinkedRow(t, a, links, ctx, currency, acc, tree);
+      decomposeLinkedRow(t, a, links, ctx, currency, acc, resolve);
     } else {
       const touched = new Set<number | null>();
-      bumpCategory(t.finalCategoryId, Math.abs(a), touched, acc, tree);
+      bumpCategory({ category: t.finalCategory, categoryId: t.finalCategoryId, amount: a }, touched, acc, resolve);
       recordTouchedCounts(touched, acc);
     }
   }

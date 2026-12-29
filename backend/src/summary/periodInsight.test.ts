@@ -1,7 +1,7 @@
 // backend/src/summary/periodInsight.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeOwedBack, isNonLoanCategory, realCostOf, type OwedBackRow } from './periodInsight';
+import { computeOwedBack, realCostOf, type OwedBackRow } from './periodInsight';
 
 function row(o: Partial<OwedBackRow>): OwedBackRow {
   return { id: 1, currency: 'CAD', amount: '-100.00', partnerShareAmount: null, ...o };
@@ -55,50 +55,74 @@ test('realCostOf satisfies the identity netSpend = realCost + owedBack', () => {
 
 import { computePeerLending } from './periodInsight';
 
-test('computePeerLending splits non-partner transfers into lent/received per currency', () => {
+const lender = { isPartner: false, loanDefault: false };
+const lent = (over: Partial<Parameters<typeof computePeerLending>[0][number]>) => ({
+  id: 1, currency: 'CAD', amount: '-500.0000', counterpartyContactId: 1, counterpartyRole: null, merchantRaw: 'E-TRANSFER SENT PAT', ...over,
+});
+
+test('computePeerLending splits tagged loans and repayments per currency', () => {
   const out = computePeerLending(
     [
-      { currency: 'CAD', amount: '-500.0000', counterpartyContactId: 1, finalCategory: null },
-      { currency: 'CAD', amount: '200.0000', counterpartyContactId: 1, finalCategory: null },
-      { currency: 'USD', amount: '-50.0000', counterpartyContactId: 2, finalCategory: null },
+      lent({ id: 1, counterpartyRole: 'loan' }),
+      lent({ id: 2, amount: '200.0000', counterpartyRole: 'repayment' }),
+      lent({ id: 3, amount: '-50.0000', currency: 'USD', counterpartyContactId: 2, counterpartyRole: 'loan' }),
     ],
-    new Set<number>(),
+    new Map([[1, lender], [2, lender]]),
   );
   assert.deepEqual(out.get('CAD'), { lent: 500, received: 200 });
   assert.deepEqual(out.get('USD'), { lent: 50, received: 0 });
 });
 
-test('computePeerLending excludes partner contacts', () => {
-  const out = computePeerLending(
-    [{ currency: 'CAD', amount: '-1000.0000', counterpartyContactId: 7, finalCategory: null }],
-    new Set<number>([7]),
-  );
-  assert.equal(out.has('CAD'), false);
-});
-
-test('computePeerLending excludes non-loan categories and null counterparties', () => {
+// The owner's company and a client are contacts too: moving money to the one and
+// being paid by the other read as "Lent out" and "Received back".
+test('computePeerLending ignores contact rows nobody tagged as lending', () => {
   const out = computePeerLending(
     [
-      { currency: 'CAD', amount: '-300.0000', counterpartyContactId: 1, finalCategory: 'Rent' },
-      { currency: 'CAD', amount: '-40.0000', counterpartyContactId: null, finalCategory: null },
-      { currency: 'CAD', amount: '0', counterpartyContactId: 1, finalCategory: null },
+      lent({ id: 1, amount: '-9000.0000' }),
+      lent({ id: 2, amount: '7000.0000' }),
+      lent({ id: 3, counterpartyRole: 'purchase' }),
+      lent({ id: 4, counterpartyRole: 'rent' }),
+      lent({ id: 5, counterpartyContactId: null, counterpartyRole: 'loan' }),
+      lent({ id: 6, amount: '0', counterpartyRole: 'loan' }),
     ],
-    new Set<number>(),
+    new Map([[1, lender]]),
   );
-  assert.equal(out.has('CAD'), false);
+  assert.equal(out.size, 0);
 });
 
-// Moved here from contacts/transferLedger.test.ts: the per-person loan ledger
-// stopped consulting final_category (it reads counterparty_role now), so
-// computePeerLending is the last caller of this exclusion.
-test('isNonLoanCategory flags Rent/Household case-insensitively, not loans/null', () => {
-  assert.equal(isNonLoanCategory('Rent'), true);
-  assert.equal(isNonLoanCategory('rent'), true);
-  assert.equal(isNonLoanCategory(' Household '), true);
-  assert.equal(isNonLoanCategory('Groceries'), false);
-  assert.equal(isNonLoanCategory(null), false);
-  assert.equal(isNonLoanCategory(undefined), false);
-  assert.equal(isNonLoanCategory(''), false);
+test('computePeerLending reads untagged rows as lending for a contact marked so, as the People ledger does', () => {
+  const out = computePeerLending(
+    [lent({ id: 1 }), lent({ id: 2, amount: '120.0000' }), lent({ id: 3, counterpartyRole: 'gift' })],
+    new Map([[1, { isPartner: false, loanDefault: true }]]),
+  );
+  assert.deepEqual(out.get('CAD'), { lent: 500, received: 120 });
+});
+
+test('computePeerLending excludes partner contacts', () => {
+  const out = computePeerLending(
+    [lent({ counterpartyContactId: 7, counterpartyRole: 'loan' })],
+    new Map([[7, { isPartner: true, loanDefault: true }]]),
+  );
+  assert.equal(out.size, 0);
+});
+
+test('computePeerLending drops both legs of a cancelled e-transfer', () => {
+  const out = computePeerLending(
+    [
+      lent({ id: 1, counterpartyRole: 'loan', merchantRaw: 'E-TRANSFER SENT PAT ABC123' }),
+      lent({ id: 2, amount: '500.0000', counterpartyRole: 'loan', merchantRaw: 'E-TRANSFER CANCEL PAT ABC123' }),
+    ],
+    new Map([[1, lender]]),
+  );
+  assert.equal(out.size, 0);
+});
+
+test('computeOwedBack ignores a partner share left on a row tagged as a loan', () => {
+  const out = computeOwedBack(
+    [row({ id: 1, amount: '-100.00', partnerShareAmount: '-50.00', txnType: 'purchase', counterpartyRole: 'loan' })],
+    new Map(),
+  );
+  assert.equal(out.get('CAD')?.owedBack, 0);
 });
 
 test('computeOwedBack: a fully refunded shared purchase nets owedBack to 0 (sign kept)', () => {

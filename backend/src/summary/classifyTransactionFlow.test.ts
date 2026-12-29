@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  classifyFlow,
   classifyPositiveAmount,
   classifyPositiveFlow,
+  countsTowardNetSpend,
   isNonCategorical,
   isNonSpend,
 } from './classifyTransactionFlow';
@@ -281,4 +283,71 @@ test('isNonCategorical: only transfer/investment/dividend (refunds stay in)', ()
 
 test('isNonCategorical: investment account is non-categorical (belt-and-suspenders)', () => {
   assert.equal(isNonCategorical('purchase', 'investment'), true);
+});
+
+// Cash lent to a person and cash they pay back are owed, not consumed or earned
+// (2026-06-18 peer-lending design, decision 5). The bank words such a row like
+// any e-transfer, so only the person's tag can say so.
+test('a row tagged loan or repayment is neither spend nor income, whatever its type', () => {
+  for (const role of ['loan', 'repayment']) {
+    for (const txnType of ['purchase', 'unknown', 'fee', null]) {
+      assert.equal(isNonSpend(txnType, 'checking', role), true, `${role}/${txnType}`);
+      assert.equal(classifyFlow({ amount: -400, txnType, accountType: 'checking', counterpartyRole: role }), 'skip');
+    }
+    for (const txnType of ['income', 'unknown', 'refund', 'payment']) {
+      assert.equal(
+        classifyFlow({ amount: 400, txnType, accountType: 'checking', counterpartyRole: role, merchantRaw: 'E-TRANSFER RECEIVED PAT' }),
+        'skip',
+        `${role}/${txnType} coming in`,
+      );
+    }
+    assert.equal(isNonCategorical('purchase', 'checking', role), true);
+  }
+});
+
+test('the other people tags leave a purchase as spend', () => {
+  for (const role of ['purchase', 'business', 'rent', 'gift', null, undefined]) {
+    assert.equal(isNonSpend('purchase', 'checking', role), false, String(role));
+  }
+});
+
+test('an untyped credit from a merchant on a card is money back', () => {
+  assert.equal(
+    classifyFlow({ amount: 30, txnType: 'unknown', accountType: 'credit_card', merchantRaw: 'CORNER STORE 12' }),
+    'credit',
+  );
+  assert.equal(
+    classifyFlow({ amount: 30, txnType: null, accountType: 'credit_card', merchantClean: 'CORNER STORE' }),
+    'credit',
+  );
+});
+
+test('an untyped credit on a card that could be the bill payment is not money back', () => {
+  const card = { amount: 900, txnType: 'unknown', accountType: 'credit_card' };
+  assert.equal(classifyFlow({ ...card, merchantRaw: 'PAYMENT THANK YOU' }), 'payment');
+  // The Wealthsimple feed sends its blank template for a card payment.
+  assert.equal(classifyFlow({ ...card, merchantRaw: '(Enter transaction description here.)', category: 'Other' }), 'skip');
+  assert.equal(classifyFlow({ ...card, merchantRaw: ' \u2014 ' }), 'skip');
+  assert.equal(classifyFlow({ ...card, category: 'Groceries' }), 'skip', 'a category is not a description');
+});
+
+// A statement takes a feed row over in place: the row gets the statement's words
+// but keeps the type `unknown` until the next nightly run.
+test('an untyped card credit worded as coming from the bank account is not money back', () => {
+  for (const merchantRaw of ['From chequing account', 'FROM SAVINGS', 'From your chequing account', 'TFR FROM CHEQUING', 'From account 0000']) {
+    const flow = classifyFlow({ amount: 900, txnType: 'unknown', accountType: 'credit_card', merchantRaw, merchantClean: merchantRaw });
+    assert.equal(countsTowardNetSpend(flow), false, `${merchantRaw} → ${flow}`);
+  }
+  assert.equal(
+    classifyFlow({ amount: 30, txnType: 'unknown', accountType: 'credit_card', merchantRaw: 'GIFTS FROM AFAR' }),
+    'credit',
+    'a shop with "from" in its name is still a merchant',
+  );
+});
+
+test('an untyped deposit on a bank account is still not money back', () => {
+  assert.equal(
+    classifyFlow({ amount: 30, txnType: 'unknown', accountType: 'checking', merchantRaw: 'CORNER STORE 12' }),
+    'skip',
+  );
 });

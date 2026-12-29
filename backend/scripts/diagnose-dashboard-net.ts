@@ -28,7 +28,7 @@ const ATTRS = [
   'id', 'accountId', 'date', 'currency', 'finalCategory', 'finalBusiness',
   'finalSplitType', 'merchantRaw', 'merchantClean', 'merchantCanonical',
   'amount', 'businessAmount', 'reviewFlag', 'txnType', 'linkedTransactionId',
-  'householdId',
+  'householdId', 'counterpartyRole',
 ] as const;
 
 function fmt(n: number): string {
@@ -96,12 +96,12 @@ async function main() {
       const amount = num(r.amount);
       if (amount == null) continue;
       const acct = accountById.get(r.accountId);
-      const nonSpend = isNonSpend(r.txnType, acct?.accountType);
+      const nonSpend = isNonSpend(r.txnType, acct?.accountType, r.counterpartyRole);
       let bucket: string;
       if (amount < 0 && !nonSpend) bucket = 'spend';
       else if (amount < 0) bucket = 'skip(neg-nonspend)';
       else {
-        const pb = classifyPositiveAmount({ txnType: r.txnType, accountType: acct?.accountType, merchantRaw: r.merchantRaw, merchantClean: r.merchantClean, category: r.finalCategory });
+        const pb = classifyPositiveAmount({ txnType: r.txnType, accountType: acct?.accountType, merchantRaw: r.merchantRaw, merchantClean: r.merchantClean, category: r.finalCategory, counterpartyRole: r.counterpartyRole });
         if (pb === 'payment') bucket = 'payment';
         else if (pb === 'credit' && r.txnType === 'income') bucket = 'income';
         else if (pb === 'credit') bucket = 'credit';

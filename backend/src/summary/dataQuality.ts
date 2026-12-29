@@ -39,6 +39,8 @@ import { Op, type WhereOptions } from 'sequelize';
 import { PlannedEvent, Transaction } from '../models';
 import { aggregateReceiptCompleteness, type CompletenessResult } from './receiptCompleteness';
 import { NON_SPEND_TXN_TYPES } from './classifyTransactionFlow';
+import { NOT_MONEY_OWED } from './moneyOwedWhere';
+import { addAnd } from '../util/addAnd';
 import {
   computeDataQualityScore,
   type DataQualityComponents,
@@ -75,14 +77,16 @@ export type {
  * Build the eligible-spend WHERE used by categorization, rules, and the
  * top-level transaction stats. Mirrors the receiptCompleteness eligibility
  * predicate so the three coverage signals agree on the same denominator
- * (negative amount + txnType not in NON_SPEND_TXN_TYPES).
+ * (negative amount + txnType not in NON_SPEND_TXN_TYPES + no loan tag).
  */
 function spendWhere(scope: WhereOptions): WhereOptions {
-  return {
+  const where = {
     ...scope,
     amount: { [Op.lt]: 0 },
     txnType: { [Op.notIn]: Array.from(NON_SPEND_TXN_TYPES) },
   } as WhereOptions;
+  addAnd(where, NOT_MONEY_OWED);
+  return where;
 }
 
 type SpendRow = {

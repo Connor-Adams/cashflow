@@ -37,6 +37,8 @@ export type SummaryTxnRow = {
   businessAmount?: string;
   /** The resolved category id for the transaction (mirrors finalCategory). */
   finalCategoryId?: number | null;
+  /** The person tag; a `loan` or `repayment` is not spend (see isNonSpend). */
+  counterpartyRole?: string | null;
 };
 
 /** Account row shape consumed by the aggregator for type/short-code lookups. */
@@ -228,7 +230,7 @@ export function aggregateDashboard(
     // credits, statement payments, refunds and rewards — these aren't
     // consumption. Also exclude any negative amount on an investment
     // account regardless of txnType (belt-and-suspenders for legacy data).
-    const nonSpend = isNonSpend(row.txnType, account?.accountType);
+    const nonSpend = isNonSpend(row.txnType, account?.accountType, row.counterpartyRole);
     const metrics = metricsByCurrency.get(currency) ?? {
       currency,
       totalSpend: 0,
@@ -254,6 +256,7 @@ export function aggregateDashboard(
       merchantRaw: row.merchantRaw,
       merchantClean: row.merchantClean,
       category: row.finalCategory,
+      counterpartyRole: row.counterpartyRole,
     });
     const positiveBucket: PositiveBucket =
       flow === 'income' ? 'credit' : flow === 'spend' ? 'skip' : flow;
@@ -440,6 +443,9 @@ export function aggregateDashboard(
             finalSplitType: row.finalSplitType,
             sumAmount: 0,
           };
+          // The bucket is keyed by name, and some rows carry the name without
+          // the id: one row that has it settles it for the bucket.
+          existing.categoryId ??= alloc.categoryId ?? null;
           existing.sumAmount += toUnits(alloc.amount);
           byCategory.set(key, existing);
         }

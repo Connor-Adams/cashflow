@@ -126,6 +126,7 @@ export interface ReserveInputRow {
    */
   txnType?: string | null;
   accountType?: string | null;
+  counterpartyRole?: string | null;
   merchantRaw?: string | null;
   merchantClean?: string | null;
   finalCategory?: string | null;
@@ -194,7 +195,7 @@ function classifyReserveFlow(
   amount: number,
 ): 'income' | 'expense' | 'refund' | 'skip' {
   if (amount < 0) {
-    return isNonSpend(row.txnType, row.accountType) ? 'skip' : 'expense';
+    return isNonSpend(row.txnType, row.accountType, row.counterpartyRole) ? 'skip' : 'expense';
   }
   if (amount === 0) return 'skip';
   const bucket = classifyPositiveAmount({
@@ -203,6 +204,7 @@ function classifyReserveFlow(
     merchantRaw: row.merchantRaw,
     merchantClean: row.merchantClean,
     category: row.finalCategory,
+    counterpartyRole: row.counterpartyRole,
   });
   if (bucket !== 'credit') return 'skip';
   return row.txnType === 'income' ? 'income' : 'refund';
@@ -635,6 +637,7 @@ export async function loadReserveRollups(
       'finalBusiness',
       'finalSplitType',
       'txnType',
+      'counterpartyRole',
       'merchantRaw',
       'merchantClean',
       'finalCategory',
@@ -673,6 +676,7 @@ export async function loadReserveRollups(
       businessAmount: String(businessPortion(r, itemContext)),
       txnType: r.txnType ?? null,
       accountType: account?.accountType ?? null,
+      counterpartyRole: r.counterpartyRole ?? null,
       merchantRaw: r.merchantRaw ?? null,
       merchantClean: r.merchantClean ?? null,
       finalCategory: r.finalCategory ?? null,

@@ -41,6 +41,7 @@ export type MerchantTimelineTxnRow = {
   isRecurring: boolean;
   /** Account type — used to gate non-spend classification (investment). */
   accountType?: string | null;
+  counterpartyRole?: string | null;
 };
 
 export type MerchantTimelineTotals = {
@@ -138,7 +139,7 @@ export function aggregateMerchantTimeline(
     if (!totals.firstDate || row.date < totals.firstDate) totals.firstDate = row.date;
     if (!totals.lastDate || row.date > totals.lastDate) totals.lastDate = row.date;
 
-    const nonSpend = isNonSpend(row.txnType, row.accountType ?? null);
+    const nonSpend = isNonSpend(row.txnType, row.accountType ?? null, row.counterpartyRole);
     const positiveBucket =
       amount > 0
         ? classifyPositiveAmount({
@@ -147,6 +148,7 @@ export function aggregateMerchantTimeline(
             merchantRaw: row.merchantRaw,
             merchantClean: row.merchantClean,
             category: row.finalCategory,
+            counterpartyRole: row.counterpartyRole,
           })
         : 'skip';
 

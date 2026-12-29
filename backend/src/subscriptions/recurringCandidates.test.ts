@@ -22,6 +22,12 @@ const row = (over: Partial<RecurringCandidateRow>): RecurringCandidateRow => ({
   ...over,
 });
 
+test('toRecurringCandidates: a bill the bank words "PYMT" or "PAIEMENT" is still a charge', () => {
+  const bills = ['MORTGAGE PYMT', 'PAIEMENT HYPOTHEQUE'];
+  const out = toRecurringCandidates(bills.map((name) => row({ amount: '-900', merchantRaw: name, merchantClean: name })));
+  assert.deepEqual(out.map((c) => c.merchant), bills);
+});
+
 test('toRecurringCandidates: keeps charges, drops credits, payment-text rows and blank merchants', () => {
   const out = toRecurringCandidates([
     row({}),

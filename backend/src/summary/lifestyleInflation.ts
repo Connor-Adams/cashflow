@@ -45,6 +45,7 @@ export interface LifestyleInflationTxnRow {
   finalCategory: string | null;
   txnType: string | null;
   accountType: string | null;
+  counterpartyRole?: string | null;
   /** Merchant text for classifyPositiveAmount's refund/payment keyword
    *  fallback on positives with no explicit txnType. Optional. */
   merchantRaw?: string | null;
@@ -52,7 +53,7 @@ export interface LifestyleInflationTxnRow {
 }
 
 /** One month of aggregated totals for a single currency. */
-export interface MonthlyPoint {
+export interface LifestyleMonthlyPoint {
   month: string; // YYYY-MM
   income: number;
   spend: number;
@@ -97,7 +98,7 @@ export interface LifestyleInflationInsight {
 export interface CurrencyTrend {
   currency: string;
   /** One entry per window month, ascending, including zero-filled months. */
-  series: MonthlyPoint[];
+  series: LifestyleMonthlyPoint[];
   spendGrowth: HalfAverages;
   incomeGrowth: HalfAverages;
   savingsGrowth: HalfAverages;
@@ -303,7 +304,7 @@ function buildCurrencyTrend(
   outpaceThresholdPct: number,
   categoryDriverLimit: number,
 ): CurrencyTrend {
-  const series: MonthlyPoint[] = months.map((month) => {
+  const series: LifestyleMonthlyPoint[] = months.map((month) => {
     const b = buckets.get(month);
     const income = b?.income ?? 0;
     const spend = b?.spend ?? 0;
@@ -380,7 +381,7 @@ export function lifestyleInflation(
       // (txnType='payment') are money movement, not consumption. Without the
       // payment skip a paid-off card month double counts (purchases + payment
       // leg).
-      if (isNonSpend(txn.txnType, txn.accountType)) continue;
+      if (isNonSpend(txn.txnType, txn.accountType, txn.counterpartyRole)) continue;
       flow = 'spend';
     } else {
       // Positive side: the dashboard's router. The card-side payment leg,
@@ -392,6 +393,7 @@ export function lifestyleInflation(
         merchantRaw: txn.merchantRaw,
         merchantClean: txn.merchantClean,
         category: txn.finalCategory,
+        counterpartyRole: txn.counterpartyRole,
       });
       if (positive !== 'credit') continue;
       flow = txn.txnType === 'income' ? 'income' : 'credit';

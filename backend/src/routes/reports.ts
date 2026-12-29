@@ -139,6 +139,7 @@ interface TxnRawRow {
   receiptCount: string | number | null;
   txnType: string | null;
   accountType?: string | null;
+  counterpartyRole?: string | null;
 }
 
 function rowToTxn(row: TxnRawRow): ExplainMonthTxnRow {
@@ -157,6 +158,7 @@ function rowToTxn(row: TxnRawRow): ExplainMonthTxnRow {
     receiptCount: Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0,
     txnType: row.txnType ?? null,
     accountType: row.accountType ?? null,
+    counterpartyRole: row.counterpartyRole ?? null,
   };
 }
 
@@ -185,6 +187,7 @@ async function fetchTransactionsWithReceipts(
       'merchantRaw',
       'reviewFlag',
       'txnType',
+      'counterpartyRole',
     ],
     include: [
       {
@@ -214,6 +217,7 @@ async function fetchTransactionsWithReceipts(
     merchantRaw: string | null;
     reviewFlag: boolean;
     txnType: string | null;
+    counterpartyRole: string | null;
     receipts?: Array<{ id: number }>;
     account?: { accountType: string | null } | null;
   };
@@ -232,6 +236,7 @@ async function fetchTransactionsWithReceipts(
       txnType: json.txnType,
       receiptCount: (json.receipts ?? []).length,
       accountType: json.account?.accountType ?? null,
+      counterpartyRole: json.counterpartyRole,
     });
   });
 }
@@ -346,7 +351,7 @@ async function fetchLifestyleTransactions(
   const [rows, accounts] = await Promise.all([
     Transaction.findAll({
       where,
-      attributes: ['accountId', 'date', 'currency', 'amount', 'finalCategory', 'finalCategoryId', 'txnType', 'merchantRaw', 'merchantClean'], // B2: finalCategoryId selected for future rollup
+      attributes: ['accountId', 'date', 'currency', 'amount', 'finalCategory', 'finalCategoryId', 'txnType', 'counterpartyRole', 'merchantRaw', 'merchantClean'], // B2: finalCategoryId selected for future rollup
       raw: true,
     }),
     Account.findAll({
@@ -370,6 +375,7 @@ async function fetchLifestyleTransactions(
     amount: unknown;
     finalCategory: string | null;
     txnType: string | null;
+    counterpartyRole: string | null;
     merchantRaw: string | null;
     merchantClean: string | null;
   };
@@ -380,6 +386,7 @@ async function fetchLifestyleTransactions(
     finalCategory: r.finalCategory,
     txnType: r.txnType,
     accountType: accountTypeById.get(r.accountId) ?? null,
+    counterpartyRole: r.counterpartyRole,
     merchantRaw: r.merchantRaw,
     merchantClean: r.merchantClean,
   }));
@@ -475,7 +482,7 @@ async function fetchSavingsRateTransactions(
   const [rows, accounts] = await Promise.all([
     Transaction.findAll({
       where,
-      attributes: ['accountId', 'date', 'currency', 'amount', 'txnType', 'transferPurpose'],
+      attributes: ['accountId', 'date', 'currency', 'amount', 'txnType', 'transferPurpose', 'counterpartyRole'],
       raw: true,
     }),
     Account.findAll({
@@ -499,6 +506,7 @@ async function fetchSavingsRateTransactions(
     amount: unknown;
     txnType: string | null;
     transferPurpose: string | null;
+    counterpartyRole: string | null;
   };
   return (rows as unknown as RawRow[]).map((r) => ({
     date: r.date,
@@ -506,6 +514,7 @@ async function fetchSavingsRateTransactions(
     amount: r.amount,
     txnType: r.txnType,
     transferPurpose: r.transferPurpose,
+    counterpartyRole: r.counterpartyRole,
     accountType: accountTypeById.get(r.accountId) ?? null,
   }));
 }

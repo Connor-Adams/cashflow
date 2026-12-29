@@ -41,7 +41,7 @@ import { resolveCategoryMirror, type CategoryMirror } from '../util/ensureCatego
 import { isEstablishedLink } from '../transfers/linkProtection';
 import { businessForAccount } from './enrichment/corpBusinessDefault';
 import { linkTransferSibling, resolveImportedTxnType, transferSiblingId } from './importedTransaction';
-import { GUESSED_TXN_TYPES, storedTxnTypeEvidence } from './enrichment/storedTxnType';
+import { GUESSED_TXN_TYPES, storedTxnTypeEvidence, taggedTxnType } from './enrichment/storedTxnType';
 import { runBackfillBatchTrace } from './backfillTrace';
 import {
   maybeRunAiBatchOverColdRows,
@@ -427,8 +427,9 @@ export async function runBackfill(
               selfId: txn.id,
               // A reviewed row with no link was accepted, or unlinked, as it
               // stands; a type the words do not state is no reason to link it.
+              // Nor is a person's tag: a loan has no other leg in the household.
               storedTxnType:
-                txn.linkedTransactionId == null && txn.reviewedAt != null
+                txn.linkedTransactionId == null && (txn.reviewedAt != null || taggedTxnType(txn) != null)
                   ? null
                   : storedTxnTypeEvidence(txn, priorSignals),
               refundWindowDays: enrichmentRefundWindowDays,
@@ -439,12 +440,16 @@ export async function runBackfill(
 
             const merged = withPriorFallback(enriched, priorFallbackSignals);
             const f = merged.fields;
-            // The import's own ladder: a rule or a confident narrative decides, and
-            // short of those the row keeps the type it has evidence for. Read from
-            // the row at call time, because it is reloaded before the write.
+            // The import's own ladder: a person's tag on this row decides, then a
+            // rule or a confident narrative, and short of those the row keeps the
+            // type it has evidence for. Read from the row at call time, because it
+            // is reloaded before the write.
             const resolveTxnType = () =>
               resolveImportedTxnType(
-                { txnTypeHint: storedTxnTypeEvidence(txn, priorSignals) },
+                {
+                  overrideTxnType: taggedTxnType(txn),
+                  txnTypeHint: storedTxnTypeEvidence(txn, priorSignals),
+                },
                 merged,
               );
 

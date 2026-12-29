@@ -40,6 +40,7 @@ type TxnSeed = {
   myShareAmount?: number;
   txnType?: string;
   counterpartyContactId?: number | null;
+  counterpartyRole?: string | null;
 };
 
 async function createTxn(seed: TxnSeed): Promise<number> {
@@ -85,6 +86,7 @@ async function createTxn(seed: TxnSeed): Promise<number> {
     autoConfidence: null,
     linkedTransactionId: null,
     counterpartyContactId: seed.counterpartyContactId ?? null,
+    counterpartyRole: seed.counterpartyRole ?? null,
     isRecurring: false,
     reviewFlag: false,
     reviewedAt: null,
@@ -255,7 +257,7 @@ test('malformed dates return 400, not 500', async () => {
   assert.deepEqual(res.body, { error: 'invalid date' });
 });
 
-test('peerLending splits non-partner transfers, excludes partners + non-loan categories', async () => {
+test('peerLending counts tagged loans and repayments, not every row of a contact', async () => {
   const models = await import('../../src/models');
   const friend = await models.Contact.create({ householdId: householdAId, name: 'Lend Friend' });
   const partner = await models.Contact.create({
@@ -268,20 +270,20 @@ test('peerLending splits non-partner transfers, excludes partners + non-loan cat
   await createTxn({
     householdId: householdAId, accountId: accountAId, date: '2026-08-05',
     amount: -500, currency: 'CAD', merchantRaw: 'Cash sent', txnType: 'transfer',
-    counterpartyContactId: friend.id,
+    counterpartyContactId: friend.id, counterpartyRole: 'loan',
   });
   await createTxn({
     householdId: householdAId, accountId: accountAId, date: '2026-08-12',
     amount: 200, currency: 'CAD', merchantRaw: 'Cash received', txnType: 'transfer',
-    counterpartyContactId: friend.id,
+    counterpartyContactId: friend.id, counterpartyRole: 'repayment',
   });
   // Partner transfer — excluded.
   await createTxn({
     householdId: householdAId, accountId: accountAId, date: '2026-08-08',
     amount: -1000, currency: 'CAD', merchantRaw: 'Cash sent', txnType: 'transfer',
-    counterpartyContactId: partner.id,
+    counterpartyContactId: partner.id, counterpartyRole: 'loan',
   });
-  // Non-loan category (rent) to the friend — excluded.
+  // Rent paid to the friend, not tagged as lending — excluded.
   await createTxn({
     householdId: householdAId, accountId: accountAId, date: '2026-08-09',
     amount: -300, currency: 'CAD', merchantRaw: 'Rent', finalCategory: 'rent',
@@ -297,6 +299,6 @@ test('peerLending splits non-partner transfers, excludes partners + non-loan cat
     peerLending: { lent: number; received: number };
   }>).find((c) => c.currency === 'CAD');
   assert.ok(cad, `expected CAD entry: ${JSON.stringify(res.body.byCurrency)}`);
-  assert.equal(cad.peerLending.lent, 500, 'only the non-partner, non-rent send counts');
+  assert.equal(cad.peerLending.lent, 500, 'only the send tagged as a loan counts');
   assert.equal(cad.peerLending.received, 200);
 });

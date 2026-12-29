@@ -755,3 +755,20 @@ test('GET /spending/by-category: accepted-linked itemized txn decomposes into pe
   // Two transactions: $120 + $30 = $150.
   assert.equal(Math.round(totalCategorySpend * 100), 15000);
 });
+
+test('/events leaves loans and their repayments out', async () => {
+  const account = await seedAccount('Chequing', 'checking');
+  const tagged = async (amount: number, txnType: string, counterpartyRole: string | null) => {
+    const id = await seedTxnReturningId(account, '2026-03-10', amount, txnType);
+    await models.Transaction.update({ counterpartyRole } as never, { where: { id } });
+    return id;
+  };
+  const bought = await tagged(-700, 'purchase', null);
+  await tagged(-600, 'purchase', 'loan');
+  const paid = await tagged(2000, 'income', null);
+  await tagged(300, 'income', 'repayment');
+  const res = await request(app).get('/events?start=2026-03-01&end=2026-03-31');
+  assert.equal(res.status, 200);
+  const ids = (res.body.data ?? res.body.events ?? res.body).map((e: { id: string }) => Number(String(e.id).match(/\d+/)?.[0]));
+  assert.deepEqual(ids.sort((a: number, b: number) => a - b), [bought, paid].sort((a, b) => a - b));
+});

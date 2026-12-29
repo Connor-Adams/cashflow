@@ -132,6 +132,7 @@ async function loadAndAggregate(
         'merchantClean',
         'amount',
         'txnType',
+        'counterpartyRole',
       ],
       raw: true,
     }),
@@ -159,6 +160,7 @@ async function loadAndAggregate(
     merchantClean: string | null;
     amount: unknown;
     txnType: string | null;
+    counterpartyRole: string | null;
   };
   const sankeyRows: SankeyTxnRow[] = (rows as unknown as RawTxn[]).map((r) => ({
     id: r.id,
@@ -172,6 +174,7 @@ async function loadAndAggregate(
     amount: r.amount,
     txnType: r.txnType,
     accountType: accountTypeById.get(r.accountId) ?? null,
+    counterpartyRole: r.counterpartyRole,
   }));
 
   const result = aggregateSankey(sankeyRows, currency, {

@@ -6,7 +6,6 @@ import {
   Contact,
   Reimbursement,
   Transaction,
-  sequelize,
 } from '../models';
 import { num } from '../util/numbers';
 import {
@@ -28,11 +27,13 @@ import {
   realCostOf,
   computePeerLending,
   type OwedBackRow,
+  type PeerLendingContact,
 } from '../summary/periodInsight';
+import { FLOW_TOTALS_QUERY, flowTotalsByCurrency, type FlowTotalsRow } from '../summary/flowTotals';
+import { spendTreeRows } from '../summary/spendTree';
 import { householdWhere, visibleAccountWhere, visibleTransactionWhere } from '../auth/scope';
 import { currentAuth } from '../auth/middleware';
-import { loadCategoryTree, buildRollupRowsByCurrency } from '../categories/rollup';
-import { netSpendByCurrencyCategory } from '../summary/categorySpend';
+import { loadCategoryTree } from '../categories/rollup';
 import type { PeriodInsightResp, PeriodInsightCurrency } from '@cashflow/shared';
 
 /** One window's inclusive ISO date range. */
@@ -97,6 +98,7 @@ router.get('/dashboard', async (req, res, next) => {
           'reviewFlag',
           'txnType',
           'linkedTransactionId',
+          'counterpartyRole',
         ],
         raw: true,
       }),
@@ -121,8 +123,8 @@ router.get('/dashboard', async (req, res, next) => {
     const householdId = currentAuth(req).household.id;
     // byCategory fans one category across multiple buckets (currency\0category\0business\0split);
     // re-sum per (currency, categoryId) before rolling up so totals stay currency-scoped.
-    const categoryTree = buildRollupRowsByCurrency(
-      netSpendByCurrencyCategory(Array.from(aggregates.byCategory.values())),
+    const categoryTree = spendTreeRows(
+      Array.from(aggregates.byCategory.values()),
       await loadCategoryTree(householdId),
     );
 
@@ -223,6 +225,7 @@ async function loadPeriodRows(
       'txnType',
       'linkedTransactionId',
       'counterpartyContactId',
+      'counterpartyRole',
     ],
     raw: true,
   });
@@ -330,17 +333,15 @@ router.get('/period-insight', async (req, res, next) => {
     );
     const owed = computeOwedBack(mainRows, reimbursableByTxn);
 
-    const partnerContacts = await Contact.findAll({
+    const contacts = await Contact.findAll({
       where: householdWhere(req),
-      attributes: ['id', 'isPartner'],
+      attributes: ['id', 'isPartner', 'loanDefault'],
       raw: true,
     });
-    const partnerContactIds = new Set<number>(
-      (partnerContacts as Array<{ id: number; isPartner: boolean | number }>)
-        .filter((c) => Boolean(c.isPartner))
-        .map((c) => c.id),
+    const contactById = new Map<number, PeerLendingContact>(
+      contacts.map((c) => [c.id, { isPartner: Boolean(c.isPartner), loanDefault: Boolean(c.loanDefault) }]),
     );
-    const lending = computePeerLending(mainRows, partnerContactIds);
+    const lending = computePeerLending(mainRows, contactById);
 
     // Assemble per currency — everything period-scoped, read off the one window.
     const byCurrency: PeriodInsightCurrency[] = [];
@@ -382,27 +383,17 @@ router.get('/partner', async (req, res, next) => {
   }
 });
 
+/** Business part of net spend per currency, signed as stored (spend is negative). */
 router.get('/business', async (req, res, next) => {
   try {
     const where = {
       ...dateWhere(req),
       finalBusiness: true,
     };
-    const rows = await Transaction.findAll({
-      where,
-      attributes: [
-        'currency',
-        [sequelize.fn('SUM', sequelize.col('business_amount')), 'sumBusiness'],
-      ],
-      group: ['currency'],
-      raw: true,
-    });
-    type BizRow = { currency: string; sumBusiness: unknown };
+    const rows = await Transaction.findAll({ where, ...FLOW_TOTALS_QUERY });
+    const totals = flowTotalsByCurrency(rows as unknown as FlowTotalsRow[]);
     res.json({
-      byCurrency: (rows as unknown as BizRow[]).map((r) => ({
-        currency: r.currency,
-        sumBusiness: num(r.sumBusiness),
-      })),
+      byCurrency: [...totals].map(([currency, { business }]) => ({ currency, sumBusiness: business })),
     });
   } catch (e) {
     next(e);
@@ -433,6 +424,7 @@ router.get('/monthly', async (req, res, next) => {
           'businessAmount',
           'amount',
           'txnType',
+          'counterpartyRole',
         ],
         raw: true,
       }),
@@ -458,10 +450,7 @@ router.get('/monthly', async (req, res, next) => {
     );
 
     const householdId = currentAuth(req).household.id;
-    const categoryTree = buildRollupRowsByCurrency(
-      netSpendByCurrencyCategory(categoryPoints),
-      await loadCategoryTree(householdId),
-    );
+    const categoryTree = spendTreeRows(categoryPoints, await loadCategoryTree(householdId));
 
     res.json({
       points: points.sort((a, b) =>
