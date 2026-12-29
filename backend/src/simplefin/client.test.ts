@@ -32,6 +32,20 @@ test('decodeSetupToken rejects a token that decodes to a non-https URL', () => {
   );
 });
 
+test('decodeSetupToken rejects an address outside simplefin.org', () => {
+  for (const url of [
+    'https://169.254.169.254/latest/meta-data',
+    'https://simplefin.org.example.com/claim/abc',
+    'https://notsimplefin.org/claim/abc',
+  ]) {
+    assert.throws(
+      () => decodeSetupToken(b64(url)),
+      (e) => e instanceof SimplefinError && e.code === 'invalid_setup_token',
+      url,
+    );
+  }
+});
+
 test('decodeSetupToken rejects a token that decodes to non-URL garbage', () => {
   assert.throws(
     () => decodeSetupToken(b64('not a url at all')),

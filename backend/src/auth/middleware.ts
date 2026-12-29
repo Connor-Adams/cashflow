@@ -43,6 +43,15 @@ function expiredSessionCookieAttributes(): string {
   return `Path=/;${cookieDomainAttr()} HttpOnly; ${sameSiteAttr()}; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
 }
 
+/** A cookie's value, or the raw text when it is not valid percent-encoding. */
+function decodeCookieValue(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function parseCookies(header: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (!header) return out;
@@ -51,7 +60,7 @@ function parseCookies(header: string | undefined): Record<string, string> {
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) out[key] = decodeURIComponent(val);
+    if (key) out[key] = decodeCookieValue(val);
   }
   return out;
 }
