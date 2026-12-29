@@ -18,6 +18,7 @@ import { loadRecurringCandidates } from '../subscriptions/recurringCandidates';
 import {
   annualizeCost,
   mergeDetectionWithExisting,
+  nextChargeDate,
   type ExistingSubscriptionRow,
 } from '../subscriptions/detect';
 import {
@@ -208,6 +209,7 @@ export async function refreshDetectedSubscriptions(args: {
     normalizedName: row.normalizedName ?? '',
     currency: row.currency,
     amount: String(row.amount),
+    chosenCadence: row.cadenceSetByUser ? row.cadence : null,
     status: toSubscriptionStatus(row.status, row.statusUncertain),
     cancellationUrl: row.cancellationUrl,
     notes: row.notes,
@@ -477,6 +479,10 @@ router.patch('/:id', async (req, res, next) => {
     }
     if (patch.cadence !== undefined) {
       row.set('cadence', patch.cadence);
+      row.set('cadenceSetByUser', true);
+      if (row.lastChargeDate) {
+        row.set('nextExpectedDate', nextChargeDate(row.lastChargeDate, patch.cadence));
+      }
       // Keep the derived annual cost consistent with the corrected cadence so
       // the summary rollup and any cached annual figures stay accurate until
       // the next detection refresh. The per-period `amount` is unchanged.

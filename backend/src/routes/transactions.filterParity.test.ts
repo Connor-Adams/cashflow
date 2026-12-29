@@ -174,6 +174,8 @@ test('list, export and bulk patch select the same rows for every filter', async 
     { importConfidence: 'needs_review' },
     { confidenceFlag: 'missing_category' },
     { category: 'Food / Groceries' },
+    // Last: the patches above are what make the target a business row.
+    { business: true },
   ];
   for (const filter of filters) {
     const label = JSON.stringify(filter);

@@ -318,3 +318,78 @@ test('a plain upload adds dropped repeats only, even if the file now reads as lo
   assert.equal(out.insertedTransactions, 1);
   assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45]);
 });
+
+const reimport = (accountId: number, householdId: number, hash: string, rows: NormalizedCashTransaction[]) =>
+  commitStatementImport(preview(accountId, householdId, hash, rows), null, householdId);
+
+test('a removed row does not come back when the file now reads as longer', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  await reimport(accountId, householdId, hash, KNOWN);
+  await models.Transaction.destroy({ where: { accountId, amount: 2.27 } });
+
+  const again = await reimport(accountId, householdId, hash, [...KNOWN, ...MISSED]);
+
+  assert.equal(again.inserted, 0);
+  assert.ok(again.warnings.some((w) => /have since been removed/.test(w)), JSON.stringify(again.warnings));
+  assert.deepEqual(await amountsIn(accountId), [-4738.22]);
+  assert.equal(await models.ImportHistory.count({ where: { accountId } }), 1, 'the refused run leaves no record');
+});
+
+test('a longer file with a dropped repeat gets both its new rows and the repeat', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  await importDroppingTheRepeat(accountId, householdId, hash);
+
+  const again = await reimport(accountId, householdId, hash, [...WITH_REPEAT, ...MISSED]);
+
+  assert.equal(again.insertedTransactions, 3, JSON.stringify(again.warnings));
+  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45, 2.27, 4500, 10000]);
+});
+
+test('a removed row still lets a dropped repeat in, and nothing else', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  await importDroppingTheRepeat(accountId, householdId, hash);
+  await models.Transaction.destroy({ where: { accountId, amount: 2.27 } });
+
+  const again = await reimport(accountId, householdId, hash, [...WITH_REPEAT, ...MISSED]);
+
+  assert.equal(again.insertedTransactions, 1);
+  assert.ok(again.warnings.some((w) => /have since been removed/.test(w)));
+  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45]);
+});
+
+test('a removed investment row does not come back either', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  const activity = (activityType: string, tradeDate: string, amount: number) => ({
+    activityType,
+    tradeDate,
+    settlementDate: null,
+    description: activityType,
+    quantity: null,
+    price: null,
+    amount,
+    fees: null,
+    currency: 'CAD',
+    sourceReference: null,
+    security: null,
+    sourceRowFingerprint: `${accountId}-${activityType}-${tradeDate}`,
+  });
+  const contribution = activity('contribution', '2026-03-02', 1000);
+  const eft = activity('withdrawal', '2026-03-09', -640);
+  const commit = (investmentActivities: unknown[]) =>
+    commitStatementImport(
+      { ...preview(accountId, householdId, hash, []), investmentActivities } as StatementPreview,
+      null,
+      householdId,
+    );
+  assert.equal((await commit([contribution])).insertedInvestmentActivities, 1);
+  await models.InvestmentActivity.destroy({ where: { accountId } });
+
+  const again = await commit([contribution, eft]);
+
+  assert.equal(again.inserted, 0);
+  assert.equal(await models.InvestmentActivity.count({ where: { accountId } }), 0);
+});

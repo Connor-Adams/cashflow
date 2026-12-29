@@ -10,7 +10,7 @@ import {
 } from '../models';
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { loadAllRules } from './applyRules';
-import { DROPPED_REPEATS_NOTE, findDroppedRepeats } from './droppedRepeats';
+import { DROPPED_REPEATS_NOTE, ROWS_REMOVED_NOTE, findDroppedRepeats } from './droppedRepeats';
 import {
   findPriorImports,
   importedElsewhereWarnings,
@@ -434,13 +434,22 @@ type RemainingRows = {
   preview: StatementPreview;
   /** Rows left out because the first import dealt with them. They count as skipped. */
   leftOut: number;
+  /**
+   * The most rows this import can add, when an earlier one stored the rest of the
+   * file. Finding more means some of those were removed since.
+   */
+  atMost?: number;
   rowScope?: 'repeats';
 };
 
+/** Thrown inside the import transaction, so that nothing of it stays. */
+class RowsRemovedSinceImport extends Error {}
+
 /**
- * What is left to import of a statement: all of it the first time, only the
- * repeat charges an earlier import dropped after that, or null when there is
- * nothing. A bank feed has no file to upload again, so it has no repeats.
+ * What is left to import of a statement: all of it the first time or when the
+ * parser now reads more of it, only the repeat charges an earlier import dropped
+ * after that, or null when there is nothing. A bank feed has no file to upload
+ * again, so it has no repeats.
  */
 async function remainingRows(
   statement: StatementPreview,
@@ -448,32 +457,58 @@ async function remainingRows(
   { here: prior, droppableRepeats }: PriorImports,
   onlyDroppedRepeats: boolean,
 ): Promise<RemainingRows | null> {
-  if (!prior || !(onlyDroppedRepeats || isAlreadyFullyImported(prior, statement))) {
-    return { preview: statement, leftOut: 0 };
-  }
-  if (statement.sourceTier === 'provisional') return null;
+  const wholeFile = { preview: { ...statement, warnings: [...statement.warnings] }, leftOut: 0 };
+  if (!prior) return wholeFile;
+  const isFeed = statement.sourceTier === 'provisional';
+  const covered = onlyDroppedRepeats || isAlreadyFullyImported(prior, statement);
+  if (isFeed) return covered ? null : wholeFile;
   const repeats = await findDroppedRepeats(accountId, statement.transactions, droppableRepeats);
-  if (repeats.length === 0) return null;
+  if (!covered) {
+    // An import that stored nothing proves nothing about what is in the ledger.
+    if ((prior.rowCount ?? 0) === 0) return wholeFile;
+    const newlyRead = parsedRowCount(statement) - rowsSeen(prior);
+    return { ...wholeFile, atMost: newlyRead + repeats.missing };
+  }
+  if (repeats.missing === 0) return null;
   return {
     preview: {
       ...statement,
-      transactions: repeats,
+      transactions: repeats.rows,
       investmentActivities: [],
       holdings: [],
       warnings: [...statement.warnings, DROPPED_REPEATS_NOTE],
     },
-    leftOut: parsedRowCount(statement) - repeats.length,
+    leftOut: parsedRowCount(statement) - repeats.rows.length,
     rowScope: 'repeats',
   };
 }
 
+/**
+ * Import a parsed statement into its account.
+ *
+ * A file imported before can still have rows to add, when the parser has learned
+ * to read more of it. Those are added only if every other row is still there: a
+ * row missing from the ledger may have been removed on purpose, and nothing says
+ * which of the missing ones that is.
+ */
 export async function commitStatementImport(
   statement: StatementPreview,
   userId: number | null,
   householdId: number | null,
   options: CommitStatementImportOptions = {},
   deps: CommitStatementImportDeps = {},
-): Promise<{
+): Promise<CommitStatementImportResult> {
+  try {
+    return await importRemainingRows(statement, userId, householdId, options, deps);
+  } catch (e) {
+    if (!(e instanceof RowsRemovedSinceImport)) throw e;
+    const repeatsOnly = { ...options, onlyDroppedRepeats: true };
+    const result = await importRemainingRows(statement, userId, householdId, repeatsOnly, deps);
+    return { ...result, warnings: [...result.warnings, ROWS_REMOVED_NOTE] };
+  }
+}
+
+export type CommitStatementImportResult = {
   file: string;
   batchLabel: string;
   inserted: number;
@@ -493,7 +528,15 @@ export async function commitStatementImport(
   usedParser: StatementPreview['usedParser'];
   usedProfileId?: string;
   profileInferred?: boolean;
-}> {
+};
+
+async function importRemainingRows(
+  statement: StatementPreview,
+  userId: number | null,
+  householdId: number | null,
+  options: CommitStatementImportOptions,
+  deps: CommitStatementImportDeps,
+): Promise<CommitStatementImportResult> {
   // Reconciliation gate FIRST — before the account lookup, before the
   // already-imported short-circuit, before any write. A statement whose
   // arithmetic does not add up must leave no trace at all: no transactions,
@@ -834,6 +877,9 @@ export async function commitStatementImport(
 
     const inserted =
       insertedTransactions + insertedInvestmentActivities + insertedHoldings;
+    if (remaining.atMost != null && inserted > remaining.atMost) {
+      throw new RowsRemovedSinceImport();
+    }
     const baseStatus =
       preview.rowErrors > 0 && inserted === 0
         ? 'failed'

@@ -16,6 +16,7 @@ export const ENRICHMENT_FILTER_KEYS = Object.keys(ENRICHMENT_FILTER_LABELS) as E
 /** Every filter the Transactions page can have active. */
 export type TransactionFilters = {
   reviewOnly: boolean
+  businessOnly: boolean
   currency: string
   category: string
   dateFrom: string
@@ -38,6 +39,7 @@ export type TransactionFilters = {
 export function buildTransactionFilter(filters: TransactionFilters): TransactionFilterPayload {
   const payload: TransactionFilterPayload = {}
   if (filters.reviewOnly) payload.reviewFlag = true
+  if (filters.businessOnly) payload.business = true
   const text = {
     currency: filters.currency.trim(),
     category: filters.category.trim(),

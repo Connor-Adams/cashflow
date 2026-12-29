@@ -448,7 +448,7 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   const planWarnings: string[] = importedElsewhereWarnings(elsewhere);
   let mappedRows = parsedRows;
   if (alreadyImported) {
-    mappedRows = await findDroppedRepeats(account.id, parsedRows, droppableRepeats);
+    mappedRows = (await findDroppedRepeats(account.id, parsedRows, droppableRepeats)).rows;
     if (mappedRows.length === 0) return alreadyImportedResult;
     skippedDup = parsedRows.length - mappedRows.length;
     planWarnings.push(DROPPED_REPEATS_NOTE);

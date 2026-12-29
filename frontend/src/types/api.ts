@@ -729,6 +729,7 @@ export type SankeyDrilldownResponse = {
 export type TransactionFilterPayload = {
   accountId?: string
   reviewFlag?: boolean
+  business?: boolean
   currency?: string
   category?: string
   merchant?: string

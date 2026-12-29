@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { sequelize } from '../../db';
 import { Category, ChatProposal, Rule, Transaction } from '../../models';
 import { applyRuleToAuto, type RuleRow } from '../../import/applyRules';
+import { waitForBackfillDrain } from '../../import/backfillCoordinator';
 import { recomputeTransactionAmounts } from '../../import/calculateShares';
 import { resetTestDb } from '../../../test/helpers/resetTestDb';
 import { callTool, seedChat, seedChatTxn, type ChatFixture } from '../../../test/helpers/chatFixture';
@@ -38,6 +39,8 @@ async function assertRefused(name: string, args: Record<string, unknown>, messag
 async function applyOk(id: number): Promise<Record<string, unknown>> {
   const res = await applyProposal(id, chat);
   if (!res.ok) throw new Error(`apply was refused: ${res.message}`);
+  // A changed rule is applied to the existing rows in the background.
+  await waitForBackfillDrain(chat.householdId);
   return res.result;
 }
 
@@ -293,6 +296,29 @@ test('updating a rule from chat replaces its scalar actions and keeps the others
     { type: 'set_business', payload: { isBusiness: true } },
     setType,
   ]);
+});
+
+// --- a rule reaches the transactions already there -----------------------------
+
+test('a rule approved in chat is applied to existing transactions, and so are its edits and removal', async () => {
+  const categoryOf = async (id: number) => (await Transaction.findByPk(id))!.finalCategory;
+  const gym = await seedChatTxn(chat, { merchantRaw: 'GYM CLUB', merchantClean: 'GYM CLUB' });
+  const cafe = await seedChatTxn(chat, { merchantRaw: 'CORNER CAFE', merchantClean: 'CORNER CAFE' });
+
+  const created = await propose('propose_rule_create', { merchant_pattern: 'GYM', category: 'Fitness' });
+  const ruleId = (await applyOk(created.id)).rule_id;
+  assert.equal(await categoryOf(gym), 'Fitness');
+
+  const updated = await propose('propose_rule_update', {
+    rule_id: ruleId, patch: { merchant_pattern: 'CAFE', category: 'Coffee' },
+  });
+  await applyOk(updated.id);
+  assert.equal(await categoryOf(cafe), 'Coffee');
+  assert.notEqual(await categoryOf(gym), 'Fitness', 'the old pattern no longer applies');
+
+  const removed = await propose('propose_rule_delete', { rule_id: ruleId });
+  await applyOk(removed.id);
+  assert.notEqual(await categoryOf(cafe), 'Coffee');
 });
 
 // --- another member's private rows --------------------------------------------

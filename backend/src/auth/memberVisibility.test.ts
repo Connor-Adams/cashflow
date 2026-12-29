@@ -16,6 +16,7 @@ import assert from 'node:assert/strict';
 import type { Express } from 'express';
 import {
   sequelize,
+  Account,
   DebtPayoffScenario,
   ExternalOrder,
   ExternalOrderItem,
@@ -430,6 +431,46 @@ describe('credit cards', () => {
     assert.equal(edit.status, 404);
     const asBob = await hh.bob.agent.get('/api/credit-cards');
     assert.ok(JSON.stringify(asBob.body).includes('Bob secret card'));
+  });
+});
+
+describe('income', () => {
+  const pay = (accountId: number | null) => ({
+    occurredOn: `${MONTH}-15`, grossAmountCents: 250_000, currency: 'CAD', source: 'paycheck', accountId,
+  });
+
+  test('cannot be recorded into the other member\'s private account', async () => {
+    const before = await Transaction.count();
+    const res = await hh.alice.agent.post('/api/income').send(pay(bobCardId));
+    assert.equal(res.status, 400);
+    assert.equal(await Transaction.count(), before);
+  });
+
+  test('income into a shared account is a transaction both members see', async () => {
+    const joint = await Account.findOne({ where: { name: 'Joint card' } });
+    const res = await hh.bob.agent.post('/api/income').send(pay(joint!.id));
+    assert.equal(res.status, 201);
+    const seen = await hh.alice.agent.get(`/api/transactions?ids=${res.body.linkedTransactionId}`);
+    assert.equal(seen.body.data.length, 1);
+    assert.equal((await hh.alice.agent.delete(`/api/income/${res.body.id}`)).status, 204);
+  });
+
+  test('an entry on a private account is its owner\'s to see and change', async () => {
+    const mine = await hh.bob.agent.post('/api/income').send(pay(bobCardId));
+    assert.equal(mine.status, 201, JSON.stringify(mine.body));
+    const household = await hh.bob.agent.post('/api/income').send(pay(null));
+    assert.equal(household.status, 201);
+    const listed = async (member: typeof hh.alice) =>
+      ((await member.agent.get('/api/income')).body.items as Array<{ id: number }>).map((i) => i.id);
+
+    assert.deepEqual(await listed(hh.alice), [household.body.id]);
+    assert.deepEqual((await listed(hh.bob)).sort(), [mine.body.id, household.body.id].sort());
+    const url = `/api/income/${mine.body.id}`;
+    assert.equal((await hh.alice.agent.patch(url).send({ grossAmountCents: 1 })).status, 404);
+    assert.equal((await hh.alice.agent.delete(url)).status, 404);
+    assert.equal((await hh.bob.agent.patch(url).send({ grossAmountCents: 260_000 })).status, 200);
+    assert.equal((await hh.bob.agent.delete(url)).status, 204);
+    assert.equal((await hh.alice.agent.delete(`/api/income/${household.body.id}`)).status, 204);
   });
 });
 
