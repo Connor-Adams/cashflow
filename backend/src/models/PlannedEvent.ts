@@ -133,6 +133,8 @@ export class PlannedEvent extends Model<
   declare notes: string | null;
   declare kind: CreationOptional<ExpectationKind>;
   declare cadence: SubscriptionCadence | null;
+  /** The user picked `cadence`, so detection must leave it alone. */
+  declare cadenceSetByUser: CreationOptional<boolean>;
   declare normalizedName: string | null;
   declare lastChargeDate: string | null;
   declare nextExpectedDate: string | null;
@@ -199,6 +201,12 @@ export function initPlannedEvent(sequelize: Sequelize): typeof PlannedEvent {
         defaultValue: 'planned',
       },
       cadence: { type: DataTypes.STRING(16), allowNull: true },
+      cadenceSetByUser: {
+        type: DataTypes.BOOLEAN,
+        field: 'cadence_set_by_user',
+        allowNull: false,
+        defaultValue: false,
+      },
       normalizedName: {
         type: DataTypes.STRING(255),
         field: 'normalized_name',

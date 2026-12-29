@@ -10,7 +10,7 @@ import {
   visibleTransactionSql,
   visibleTransactionWhere,
 } from '../auth/scope';
-import { scheduleInternalBackfill } from '../import/backfillCoordinator';
+import { scheduleRuleBackfill } from '../rules/backfill';
 import {
   findAutoRuleSuggestions,
   findRuleProposals,
@@ -68,44 +68,6 @@ function checkRulePattern(
 async function householdLabelIds(householdId: number): Promise<Set<number>> {
   const labels = await Label.findAll({ where: { householdId }, attributes: ['id'] });
   return new Set(labels.map((l) => l.id));
-}
-
-/**
- * Map a rule's shape to the InternalBackfillRequest parameters. Regex
- * patterns can't be expressed as SQL LIKE so we drop the merchant filter
- * and re-enrich the whole effective-date range — correct but heavier.
- * Exported for unit tests; the route uses it via scheduleRuleBackfill below.
- */
-export function ruleToBackfillScope(rule: {
-  merchantPattern: string;
-  matchKind: string;
-  effectiveFrom: string | null;
-  effectiveTo: string | null;
-}): { merchantPattern: string | null; dateFrom: string | null; dateTo: string | null } {
-  const merchantPattern =
-    rule.matchKind === 'regex' || !rule.merchantPattern ? null : rule.merchantPattern;
-  return {
-    merchantPattern,
-    dateFrom: rule.effectiveFrom,
-    dateTo: rule.effectiveTo,
-  };
-}
-
-function scheduleRuleBackfill(
-  householdId: number,
-  rule: {
-    merchantPattern: string;
-    matchKind: string;
-    effectiveFrom: string | null;
-    effectiveTo: string | null;
-  },
-  source: string,
-): void {
-  scheduleInternalBackfill({
-    householdId,
-    ...ruleToBackfillScope(rule),
-    source,
-  });
 }
 
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;

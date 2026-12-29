@@ -87,6 +87,7 @@ const LINK_PARAMS = [
   'dateTo',
   'importBatch',
   'reviewFlag',
+  'business',
   'ids',
   'status',
   'accountId',
@@ -250,6 +251,7 @@ export function TransactionsPage() {
   const [idsFilter, setIdsFilter] = useState('')
   const [accountFilter, setAccountFilter] = useState('')
   const [merchantFilter, setMerchantFilter] = useState('')
+  const [businessOnly, setBusinessOnly] = useState(false)
   const [enrichmentFilters, setEnrichmentFilters] = useState<EnrichmentFilters>({})
   const [bulkMarkReviewed, setBulkMarkReviewed] = useState(false)
   const [bulkApplying, setBulkApplying] = useState(false)
@@ -305,6 +307,7 @@ export function TransactionsPage() {
       setLabelsFilter(next.labels ?? [])
       setAccountFilter(next.accountId ?? '')
       setMerchantFilter(next.merchant ?? '')
+      setBusinessOnly(next.businessOnly ?? false)
       setEnrichmentFilters(next.enrichment ?? {})
     },
     [
@@ -335,6 +338,7 @@ export function TransactionsPage() {
     }
     applyFilters({
       reviewOnly: param('reviewFlag') === 'true',
+      businessOnly: param('business') === 'true',
       // '' is every currency: a link that means only one says so.
       currency: param('currency').toUpperCase().slice(0, 3),
       category: param('category'),
@@ -382,6 +386,7 @@ export function TransactionsPage() {
     () =>
       buildTransactionFilter({
         reviewOnly,
+        businessOnly,
         currency,
         category: categoryFilter,
         dateFrom,
@@ -406,6 +411,7 @@ export function TransactionsPage() {
       labelsFilter,
       accountFilter,
       merchantFilter,
+      businessOnly,
       enrichmentFilters,
     ],
   )
@@ -649,6 +655,13 @@ export function TransactionsPage() {
               clear: () => setMerchantFilter(''),
             }
           : null,
+        businessOnly
+          ? {
+              key: 'business',
+              label: 'Business only',
+              clear: () => setBusinessOnly(false),
+            }
+          : null,
         accountFilter
           ? {
               key: 'account',
@@ -743,6 +756,7 @@ export function TransactionsPage() {
       labelsFilter,
       allLabels,
       merchantFilter,
+      businessOnly,
       accountFilter,
       accountFilterName,
       enrichmentFilters,

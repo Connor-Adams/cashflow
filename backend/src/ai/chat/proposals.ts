@@ -26,6 +26,7 @@ import { getChatConfig } from '../../config/chat';
 import { recomputeTransactionAmounts } from '../../import/calculateShares';
 import { addAnd } from '../../util/addAnd';
 import { deriveActionsFromScalars, preserveNonScalarActions } from '../../rules/actions';
+import { scheduleRuleBackfill, type RuleReach } from '../../rules/backfill';
 import { caseInsensitiveLikeOp } from './_common';
 import { InvalidArgument } from './fields';
 import { recordOutcome } from './history';
@@ -306,8 +307,12 @@ export async function applyProposal(
   proposalId: number,
   ctx: ProposalContext
 ): Promise<ApplyResult | ApplyError> {
+  /** What the rules this changes matched, before and after. */
+  const reaches: RuleReach[] = [];
   try {
-    return await applyPending(proposalId, ctx);
+    const outcome = await applyPending(proposalId, ctx, reaches);
+    for (const reach of reaches) scheduleRuleBackfill(ctx.householdId, reach, 'chat-rule');
+    return outcome;
   } catch (e) {
     // Every value is checked again before it is written: the proposal may have
     // been stored by an older version that let anything through. The SQL
@@ -321,7 +326,8 @@ export async function applyProposal(
 
 function applyPending(
   proposalId: number,
-  ctx: ProposalContext
+  ctx: ProposalContext,
+  reaches: RuleReach[],
 ): Promise<ApplyResult | ApplyError> {
   return sequelize.transaction(async (t) => {
     // Row-level lock on the proposal so two concurrent applies serialize.
@@ -377,13 +383,13 @@ function applyPending(
         break;
       }
       case 'rule_create':
-        result = await applyRuleCreate(proposal, ctx, t);
+        result = await applyRuleCreate(proposal, ctx, t, reaches);
         break;
       case 'rule_update':
-        result = await applyRuleUpdate(proposal, ctx, t);
+        result = await applyRuleUpdate(proposal, ctx, t, reaches);
         break;
       case 'rule_delete':
-        result = await applyRuleDelete(proposal, ctx, t);
+        result = await applyRuleDelete(proposal, ctx, t, reaches);
         break;
       default:
         return {
@@ -478,7 +484,8 @@ async function applyBulkPatch(
 async function applyRuleCreate(
   proposal: ChatProposal,
   ctx: ProposalContext,
-  t: import('sequelize').Transaction
+  t: import('sequelize').Transaction,
+  reaches: RuleReach[],
 ): Promise<Record<string, unknown>> {
   const { attributes } = await parseNewRule(proposal.payload, { ...ctx, transaction: t });
   const rule = Rule.build({
@@ -488,7 +495,13 @@ async function applyRuleCreate(
   } as never);
   syncRuleActions(rule);
   await rule.save({ transaction: t });
+  reaches.push(ruleReach(rule));
   return { rule_id: rule.id };
+}
+
+function ruleReach(rule: Rule): RuleReach {
+  const { merchantPattern, matchKind, effectiveFrom, effectiveTo } = rule;
+  return { merchantPattern, matchKind, effectiveFrom, effectiveTo };
 }
 
 /**
@@ -512,7 +525,8 @@ function syncRuleActions(rule: Rule): void {
 async function applyRuleUpdate(
   proposal: ChatProposal,
   ctx: ProposalContext,
-  t: import('sequelize').Transaction
+  t: import('sequelize').Transaction,
+  reaches: RuleReach[],
 ): Promise<Record<string, unknown>> {
   const payload = proposal.payload as {
     rule_id: number;
@@ -521,20 +535,24 @@ async function applyRuleUpdate(
   const rule = await findRule(payload.rule_id, ctx, t);
   if (!rule) throw new Error(`rule ${payload.rule_id} disappeared`);
   const { attributes } = await parseRulePatch(payload.patch, rule, { ...ctx, transaction: t });
+  reaches.push(ruleReach(rule));
   rule.set(attributes);
   syncRuleActions(rule);
   await rule.save({ transaction: t });
+  reaches.push(ruleReach(rule));
   return { rule_id: payload.rule_id };
 }
 
 async function applyRuleDelete(
   proposal: ChatProposal,
   ctx: ProposalContext,
-  t: import('sequelize').Transaction
+  t: import('sequelize').Transaction,
+  reaches: RuleReach[],
 ): Promise<Record<string, unknown>> {
   const payload = proposal.payload as { rule_id: number };
   const rule = await findRule(payload.rule_id, ctx, t);
   if (!rule) throw new Error(`rule ${payload.rule_id} disappeared`);
   await rule.destroy({ transaction: t });
+  reaches.push(ruleReach(rule));
   return { deleted_rule_id: payload.rule_id };
 }

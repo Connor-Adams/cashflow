@@ -14,13 +14,13 @@ export type ClosingBalances = Partial<Record<CarryforwardKind, Decimal>>;
  * replaced the real ones for good.
  *
  * A balance typed in from a tax document stays: the CRA's figure beats one worked
- * out from whatever was imported. Returns the kinds it wrote.
+ * out from whatever was imported. Returns the balances it wrote.
  */
 export async function persistCarryforwards(
   entityId: number,
   asOfYear: number,
   balances: ClosingBalances,
-): Promise<Set<string>> {
+): Promise<Array<[string, Decimal]>> {
   // One transaction, so a failure cannot leave half a year rolled.
   return sequelize.transaction(async (transaction) => {
     const kept = await Carryforward.findAll({
@@ -35,6 +35,6 @@ export async function persistCarryforwards(
         entityId, kind, asOfYear, amount: amount.toFixed(4), source: 'rolled',
       } as never, { transaction });
     }
-    return new Set(written.map(([kind]) => kind));
+    return written;
   });
 }

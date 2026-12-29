@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import {
   annualizeCost,
   mergeDetectionWithExisting,
+  nextChargeDate,
   normalizeMerchantName,
   type ExistingSubscriptionRow,
 } from './detect';
@@ -68,6 +69,7 @@ test('mergeDetectionWithExisting updates when a row matches normalizedName+curre
       normalizedName: 'netflix',
       currency: 'CAD',
       amount: '15.9900',
+      chosenCadence: null,
       status: 'active',
       cancellationUrl: null,
       notes: null,
@@ -93,6 +95,7 @@ test('mergeDetectionWithExisting matches even if persisted status is cancelled o
       normalizedName: 'netflix',
       currency: 'CAD',
       amount: '15.9900',
+      chosenCadence: null,
       status: 'ignored',
       cancellationUrl: null,
       notes: null,
@@ -110,6 +113,7 @@ test('mergeDetectionWithExisting keys on currency so the same merchant in two cu
       normalizedName: 'acmecloud',
       currency: 'CAD',
       amount: '20.0000',
+      chosenCadence: null,
       status: 'active',
       cancellationUrl: null,
       notes: null,
@@ -150,4 +154,31 @@ test('mergeDetectionWithExisting carries category from detection (no preservatio
     return;
   }
   assert.equal(ops[0].patch.category, 'Streaming');
+});
+
+test('mergeDetectionWithExisting keeps a cadence the user picked, and what follows from it', () => {
+  const chosen: ExistingSubscriptionRow = {
+    id: 7,
+    normalizedName: 'netflix',
+    currency: 'CAD',
+    amount: '15.9900',
+    chosenCadence: 'annual',
+    status: 'active',
+    cancellationUrl: null,
+    notes: null,
+  };
+  const [op] = mergeDetectionWithExisting([item({ avgAmount: -120 })], [chosen]);
+  assert.ok(op.kind === 'update');
+  assert.equal(op.patch.cadence, 'annual');
+  assert.equal(op.patch.annualizedCost, '120.0000');
+  assert.equal(op.patch.nextExpectedDate, '2027-05-05');
+  assert.equal(op.patch.amount, '120.0000');
+});
+
+test('nextChargeDate steps one period on, clamped to the month', () => {
+  assert.equal(nextChargeDate('2026-01-31', 'weekly'), '2026-02-07');
+  assert.equal(nextChargeDate('2026-01-31', 'monthly'), '2026-02-28');
+  assert.equal(nextChargeDate('2026-01-31', 'quarterly'), '2026-04-30');
+  assert.equal(nextChargeDate('2026-01-31', 'semiannual'), '2026-07-31');
+  assert.equal(nextChargeDate('2026-12-31', 'annual'), '2027-12-31');
 });

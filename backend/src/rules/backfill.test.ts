@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ruleToBackfillScope } from './rules';
+import { ruleToBackfillScope } from './backfill';
 
 test('substring rule keeps the merchant pattern and effective dates', () => {
   const scope = ruleToBackfillScope({

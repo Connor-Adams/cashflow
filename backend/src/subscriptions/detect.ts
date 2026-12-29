@@ -5,8 +5,8 @@
  * detectRecurring() groups transactions by merchant+currency, classifies
  * cadence, and returns one RecurringItem per group. This module takes that
  * raw detector output, annualizes the cost, and merges with already-persisted
- * subscription rows so user-edited fields (status, cancellationUrl, notes)
- * are preserved across refresh-on-read.
+ * subscription rows so user-edited fields (status, cancellationUrl, notes, a
+ * corrected cadence) are preserved across refresh-on-read.
  *
  * The subscription price-increase signal now lives in an Insight
  * (type='subscription_price_increase'), emitted by
@@ -19,6 +19,7 @@
 import type { RecurringItem } from '../routes/recurring';
 import type { SubscriptionCadence } from '../models/PlannedEvent';
 import type { SubscriptionStatus } from '../expectations/subscriptionMapper';
+import { cadenceToRecurrenceRule, expandRecurrence } from '../forecast/expandRecurrence';
 import { periodsPerYear } from './cancelImpact';
 
 /**
@@ -37,6 +38,22 @@ export function annualizeCost(
   return Math.abs(amount) * periodsPerYear(cadence);
 }
 
+/** The first charge due after `lastChargeDate` at the given cadence. */
+export function nextChargeDate(lastChargeDate: string, cadence: SubscriptionCadence): string | null {
+  const yearAfterNext = `${Number(lastChargeDate.slice(0, 4)) + 2}-01-01`;
+  const [, next] = expandRecurrence(
+    {
+      id: 0,
+      expectedDate: lastChargeDate,
+      recurrenceRule: cadenceToRecurrenceRule(cadence),
+      status: 'planned',
+    },
+    lastChargeDate,
+    yearAfterNext,
+  );
+  return next?.date ?? null;
+}
+
 /** Normalized lookup key used to match a detected item to a persisted row. */
 export function normalizeMerchantName(raw: string): string {
   return raw.trim().toLowerCase();
@@ -48,6 +65,8 @@ export interface ExistingSubscriptionRow {
   normalizedName: string;
   currency: string;
   amount: string;
+  /** The cadence the user picked, or null when it is the detector's own. */
+  chosenCadence: SubscriptionCadence | null;
   status: SubscriptionStatus;
   cancellationUrl: string | null;
   notes: string | null;
@@ -88,7 +107,8 @@ export type SubscriptionMergeOp =
  * cadence, lastChargeDate, nextExpectedDate, category, annualizedCost) get
  * overwritten on every refresh; user-curated fields (status, cancellationUrl,
  * notes) are NEVER touched here — they live only in the DB and survive
- * untouched.
+ * untouched. A cadence the user picked is kept too, and the annual cost and next
+ * charge date follow it.
  *
  * If no existing row matches a detected item, we propose an INSERT with
  * status='active'. If a detected item is missing from the existing set
@@ -111,9 +131,10 @@ export function mergeDetectionWithExisting(
     const normalizedName = normalizeMerchantName(item.merchant);
     const currency = item.currency;
     const key = `${normalizedName}\0${currency}`;
-    const annualized = annualizeCost(item.avgAmount, item.cadence);
-    const amountAbs = Math.abs(item.avgAmount);
     const match = existingByKey.get(key);
+    const cadence = match?.chosenCadence ?? item.cadence;
+    const annualized = annualizeCost(item.avgAmount, cadence);
+    const amountAbs = Math.abs(item.avgAmount);
     if (match) {
       ops.push({
         kind: 'update',
@@ -121,9 +142,12 @@ export function mergeDetectionWithExisting(
         patch: {
           merchantName: item.merchant,
           amount: amountAbs.toFixed(4),
-          cadence: item.cadence,
+          cadence,
           lastChargeDate: item.lastSeen,
-          nextExpectedDate: item.nextExpected ?? null,
+          nextExpectedDate:
+            cadence === item.cadence
+              ? (item.nextExpected ?? null)
+              : nextChargeDate(item.lastSeen, cadence),
           category: item.category,
           annualizedCost: annualized.toFixed(4),
         },
@@ -135,7 +159,7 @@ export function mergeDetectionWithExisting(
         normalizedName,
         currency,
         amount: amountAbs.toFixed(4),
-        cadence: item.cadence,
+        cadence,
         lastChargeDate: item.lastSeen,
         nextExpectedDate: item.nextExpected ?? null,
         status: 'active',

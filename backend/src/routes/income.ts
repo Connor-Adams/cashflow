@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { Op } from 'sequelize';
 import { Account, IncomeEntry, Transaction } from '../models';
 import { currentAuth } from '../auth/middleware';
+import { visibleAccountWhere } from '../auth/scope';
 import { deleteReceiptFilesForTransactions } from '../storage/receiptCleanup';
 
 const router = Router();
@@ -42,13 +43,29 @@ function validateInput(body: Record<string, unknown>): {
   return { occurredOn, grossAmountCents, currency: currency.toUpperCase(), taxWithheldCents: taxCents, netAmountCents, source: String(source ?? 'other') };
 }
 
+/**
+ * The income a member may see and change: entries paid into an account follow
+ * that account, so one on the other member's private account stays with them.
+ * Entries without an account belong to the whole household.
+ */
+async function visibleIncomeWhere(req: Request): Promise<Record<string | symbol, unknown>> {
+  const householdId = currentAuth(req).household.id;
+  const accounts = await Account.findAll({
+    where: { ...visibleAccountWhere(req), householdId },
+    attributes: ['id'],
+  });
+  return {
+    householdId,
+    [Op.or]: [{ accountId: null }, { accountId: accounts.map((a) => a.id) }],
+  };
+}
+
 // GET /api/income
 router.get('/', async (req, res, next) => {
   try {
-    const { household } = currentAuth(req);
     const { from, to, source, contactId, accountId } = req.query as Record<string, string | undefined>;
 
-    const where: Record<string, unknown> = { householdId: household.id };
+    const where = await visibleIncomeWhere(req);
     if (from) where.occurredOn = { ...(where.occurredOn as object ?? {}), [Op.gte]: from };
     if (to) where.occurredOn = { ...(where.occurredOn as object ?? {}), [Op.lte]: to };
     if (source) where.source = source;
@@ -86,7 +103,9 @@ router.post('/', async (req, res, next) => {
     let linkedTransactionId: number | null = null;
 
     if (accountId) {
-      const account = await Account.findOne({ where: { id: accountId, householdId: household.id } });
+      const account = await Account.findOne({
+        where: { id: accountId, ...visibleAccountWhere(req), householdId: household.id },
+      });
       if (!account) {
         res.status(400).json({ error: 'INVALID_INPUT', message: 'Account not found' });
         return;
@@ -97,6 +116,7 @@ router.post('/', async (req, res, next) => {
       const paired = await Transaction.create({
         householdId: household.id,
         createdByUserId: user.id,
+        visibility: account.visibility,
         accountId,
         date: validated.occurredOn!,
         merchantRaw: label,
@@ -139,7 +159,7 @@ router.patch('/:id', async (req, res, next) => {
   try {
     const { household } = currentAuth(req);
     const id = Number(req.params.id);
-    const entry = await IncomeEntry.findOne({ where: { id, householdId: household.id } });
+    const entry = await IncomeEntry.findOne({ where: { id, ...(await visibleIncomeWhere(req)) } });
     if (!entry) {
       res.status(404).json({ error: 'NOT_FOUND' });
       return;
@@ -196,7 +216,7 @@ router.delete('/:id', async (req, res, next) => {
   try {
     const { household } = currentAuth(req);
     const id = Number(req.params.id);
-    const entry = await IncomeEntry.findOne({ where: { id, householdId: household.id } });
+    const entry = await IncomeEntry.findOne({ where: { id, ...(await visibleIncomeWhere(req)) } });
     if (!entry) {
       res.status(404).json({ error: 'NOT_FOUND' });
       return;
