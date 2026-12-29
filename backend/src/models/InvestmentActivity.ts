@@ -32,6 +32,8 @@ export class InvestmentActivity extends Model<
   declare sourceReference: string | null;
   declare sourceRowFingerprint: string;
   declare importBatch: string;
+  /** The import that inserted this row; see `Transaction.importHistoryId`. */
+  declare importHistoryId: CreationOptional<number | null>;
   declare readonly createdAt: CreationOptional<Date>;
   declare readonly updatedAt: CreationOptional<Date>;
 }
@@ -112,6 +114,11 @@ export function initInvestmentActivity(
         type: DataTypes.STRING(128),
         field: 'import_batch',
         allowNull: false,
+      },
+      importHistoryId: {
+        type: DataTypes.INTEGER,
+        field: 'import_history_id',
+        allowNull: true,
       },
     } as ModelAttributes<InvestmentActivity>,
     {

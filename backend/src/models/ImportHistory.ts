@@ -45,6 +45,11 @@ export class ImportHistory extends Model<
    * False on every normal import.
    */
   declare acceptedUnreconciled: CreationOptional<boolean>;
+  /**
+   * Which of the file's rows this run looked at: 'all', or only the 'repeats' an
+   * earlier run had dropped. NULL on runs from before repeats were kept.
+   */
+  declare rowScope: CreationOptional<'all' | 'repeats' | null>;
   /** When this batch was rolled back (#233). NULL on healthy batches. */
   declare rolledBackAt: CreationOptional<Date | null>;
   /** Actor who executed the rollback (#233). NULL on healthy batches. */
@@ -138,6 +143,12 @@ export function initImportHistory(sequelize: Sequelize): typeof ImportHistory {
         field: 'accepted_unreconciled',
         allowNull: false,
         defaultValue: false,
+      },
+      rowScope: {
+        type: DataTypes.STRING(8),
+        field: 'row_scope',
+        allowNull: true,
+        defaultValue: 'all',
       },
       rolledBackAt: {
         type: DataTypes.DATE,

@@ -85,13 +85,14 @@ function defaultMonth(): string {
 
 /** Translate the API's transactionFilter into a URLSearchParams compatible
  *  with TransactionsPage. We only forward fields the TransactionsPage
- *  natively understands — fields like `merchant` or `businessOnly` would
- *  be ignored upstream so we drop them rather than mislead the user. */
+ *  natively understands: `businessOnly` would be ignored there, so we drop
+ *  it rather than mislead the user. */
 function buildTransactionsHref(filter: ExplainMonthTransactionFilter): string {
   const params = new URLSearchParams()
   if (filter.dateFrom) params.set('dateFrom', filter.dateFrom)
   if (filter.dateTo) params.set('dateTo', filter.dateTo)
   if (filter.category) params.set('category', filter.category)
+  if (filter.merchant) params.set('merchant', filter.merchant)
   if (filter.currency) params.set('currency', filter.currency)
   if (filter.reviewFlag) params.set('reviewFlag', 'true')
   const query = params.toString()

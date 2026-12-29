@@ -419,6 +419,8 @@ async function seedTxn(opts: {
   await models.Transaction.create({
     accountId: opts.accountId,
     householdId: opts.householdId,
+    // On the shared account: a private row without a creator is nobody's to see.
+    visibility: 'shared',
     importBatch: 'forecast-test',
     date: opts.date,
     merchantRaw: opts.merchant,

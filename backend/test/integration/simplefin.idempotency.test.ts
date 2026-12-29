@@ -279,7 +279,7 @@ test('a pending hold is promoted in place when the posted charge arrives', async
   const rows = await models.Transaction.findAll({ where: { accountId } });
   assert.equal(rows.length, 1, 'promoted in place, not duplicated');
   assert.equal(rows[0].status, 'posted', 'pending hold promoted to posted');
-  assert.equal(rows[0].sourceReference, 'STX-1', 'SimpleFIN id backfilled on promotion');
+  assert.equal(rows[0].sourceReference, null, 'the SimpleFIN id does not pose as a bank reference');
 });
 
 /**

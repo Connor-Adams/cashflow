@@ -2,7 +2,7 @@ import { Router, type Request } from 'express';
 import { Op } from 'sequelize';
 import { Account, LiabilityAccount, PlannedEvent, Transaction } from '../models';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere, visibleAccountWhere } from '../auth/scope';
+import { householdWhere, viewerOf, visibleAccountWhere } from '../auth/scope';
 import { currentOwed, utilizationPct } from '../cards/utilization';
 import { materializeCreditCardPayment } from '../cards/materializePayment';
 import { summarizeCards } from '../cards/summarizeCards';
@@ -544,6 +544,7 @@ router.post('/:accountId/payment', async (req, res, next) => {
       safeToSpend = await computeSafeToSpend({
         userId: user.id,
         householdId: household.id,
+        viewerUserId: viewerOf(req),
         currency,
         asOfDate: asOf,
       });

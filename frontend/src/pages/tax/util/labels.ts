@@ -13,6 +13,8 @@ export const TOTALS_LABELS: Record<string, string> = {
   totalPayable: 'Total payable',
   refundOrOwing: 'Refund / owing',
   netTaxPayable: 'Net tax payable',
+  nonCapLossEnding: 'Non-capital losses left for next year',
+  netCapitalLossEnding: 'Net capital losses left for next year',
 }
 
 // camelCase → "Sentence case". 'grossTaxBeforeCredits' -> 'Gross tax before credits'.

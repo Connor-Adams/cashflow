@@ -29,7 +29,8 @@
  */
 import { Router, type Request } from 'express';
 import { Op, fn, col, where as sqlWhere, QueryTypes } from 'sequelize';
-import { Account, Category, Receipt, Rule, Transaction, sequelize } from '../models';
+import { Account, Receipt, Rule, Transaction, sequelize } from '../models';
+import { resolveCategoryScope } from '../categories/categoryScope';
 import { serializeTransaction } from '../util/serializeTransaction';
 import { validateUserPattern, safeRegexTest } from '../util/safeRegex';
 import { addAnd } from '../util/addAnd';
@@ -233,15 +234,13 @@ router.get('/clusters', aiSuggestLimiter, async (req, res, next) => {
 });
 
 /**
- * Confirm a category name exists for the household. Categories are
- * household-scoped rows (not an enum), so a valid category is one whose
- * `name` matches an existing Category for the household.
+ * Whether the household has this category, given as its name or as the picker's
+ * display path ("Household / Rent"). Checked first because `bulkRecategorize`
+ * would create a missing one.
  */
-async function categoryExists(req: Request, name: string): Promise<boolean> {
-  const count = await Category.count({
-    where: { ...householdWhere(req), name },
-  });
-  return count > 0;
+async function categoryExists(req: Request, category: string): Promise<boolean> {
+  const scope = await resolveCategoryScope(currentAuth(req).household.id, category);
+  return scope !== null;
 }
 
 /**

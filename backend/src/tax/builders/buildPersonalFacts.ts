@@ -486,6 +486,7 @@ export async function buildPersonalFacts(entityId: number, year: number): Promis
     // Written by the roll and, until now, never read — so the FHSA deduction was
     // capped at one year's annual limit and a carried-forward year was lost.
     fhsaRoom: D(cf.find((c) => c.kind === 'fhsa_room')?.amount ?? 0),
+    fhsaRoomKnown: cf.some((c) => c.kind === 'fhsa_room'),
   };
 
   // Phase 4: override instalmentsPaid from InstalmentPayment ledger rows for this year

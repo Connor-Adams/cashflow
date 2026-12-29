@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { QueryTypes } from 'sequelize';
+import { visibleTransactionSql } from '../auth/scope';
 import { sequelize } from '../models';
 import { Rule } from '../models/Rule';
 import { groupConcat, jsonExtractText } from '../util/dialectSql';
@@ -62,7 +63,15 @@ export function ruleProposalFromRow(row: RuleProposalRow): RuleProposal {
   };
 }
 
-export async function findRuleProposals(householdId: number | null): Promise<RuleProposal[]> {
+/**
+ * Merchants the household categorised the same way 3+ times and has no rule for.
+ * A proposal names the merchant, so only the reviewed transactions
+ * `viewerUserId` may see are counted; leave it out for a superadmin.
+ */
+export async function findRuleProposals(
+  householdId: number | null,
+  viewerUserId?: number,
+): Promise<RuleProposal[]> {
   const rows = await sequelize.query<RuleProposalRow>(
     `SELECT merchant_clean AS "merchantClean",
             final_category AS category,
@@ -74,6 +83,7 @@ export async function findRuleProposals(householdId: number | null): Promise<Rul
             ${groupConcat('id')} AS "exampleIds"
      FROM transactions
      WHERE (? IS NULL OR household_id = ?)
+       AND ${visibleTransactionSql(viewerUserId)}
        AND reviewed_at IS NOT NULL
        AND final_category IS NOT NULL
        AND TRIM(merchant_clean) != ''
@@ -173,8 +183,9 @@ type MerchantTotalsRow = {
  */
 export async function findAutoRuleSuggestions(
   householdId: number | null,
+  viewerUserId?: number,
 ): Promise<AutoRuleSuggestion[]> {
-  const proposals = await findRuleProposals(householdId);
+  const proposals = await findRuleProposals(householdId, viewerUserId);
   if (proposals.length === 0) return [];
 
   // Total reviewed-and-categorised rows per merchant_clean so we can compute
@@ -184,6 +195,7 @@ export async function findAutoRuleSuggestions(
     `SELECT merchant_clean AS "merchantClean", COUNT(*) AS total
        FROM transactions
       WHERE (? IS NULL OR household_id = ?)
+        AND ${visibleTransactionSql(viewerUserId)}
         AND reviewed_at IS NOT NULL
         AND final_category IS NOT NULL
         AND TRIM(merchant_clean) != ''

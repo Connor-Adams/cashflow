@@ -5,7 +5,9 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { D } from '../util/decimal';
 import { RATES_2025 } from '../data/rates-2025';
-import type { TaxReturn, TaxYearFacts } from '../engine/types';
+import { ratesFor, supportedYears } from '../engine/brackets';
+import { buildT1 } from '../engine/t1';
+import type { SlipFact, TaxReturn, TaxYearFacts } from '../engine/types';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const backendRoot = path.join(__dirname, '..', '..');
@@ -21,6 +23,7 @@ let Entity: typeof import('../../models').Entity;
 let Household: typeof import('../../models').Household;
 let sequelize: import('../../models').sequelize;
 let rollPersonalCarryforwards: typeof import('./rollPersonalCarryforwards').rollPersonalCarryforwards;
+let computePersonalCarryforwards: typeof import('./rollPersonalCarryforwards').computePersonalCarryforwards;
 
 before(async () => {
   if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
@@ -33,6 +36,7 @@ before(async () => {
   sequelize = models.sequelize;
   const rollModule = await import('./rollPersonalCarryforwards.js');
   rollPersonalCarryforwards = rollModule.rollPersonalCarryforwards;
+  computePersonalCarryforwards = rollModule.computePersonalCarryforwards;
 
   await sequelize.sync({ force: true });
 });
@@ -43,7 +47,10 @@ after(() => {
   }
 });
 
-/** Build a minimal TaxReturn shell; netIncome drives the non-cap-loss decrement. */
+/**
+ * Build a minimal TaxReturn shell; netIncome drives the non-cap-loss decrement.
+ * It has no lines, so it earns no RRSP room — the room tests use buildT1.
+ */
 function makeRet(netIncome: ReturnType<typeof D> | string = D('0')): TaxReturn {
   const zero = D('0');
   return {
@@ -239,16 +246,18 @@ test('roll RRSP room earned: employment income generates room', async () => {
     },
   });
 
-  const result = await rollPersonalCarryforwards(entity.id, 2025, makeRet(), facts, RATES_2025);
+  const result = await rollPersonalCarryforwards(
+    entity.id, 2025, buildT1(facts, RATES_2025), facts, RATES_2025,
+  );
 
   const rrspRow = result.written.find(w => w.kind === 'rrsp_room');
   assert.ok(rrspRow);
-  // new room = min(100000 * 0.18, 32490) = min(18000, 32490) = 18000
+  // new room = min(100000 * 0.18, 33810) = 18000
   // total = 5000 + 18000 = 23000
   assert.equal(rrspRow.amount.toFixed(2), '23000.00');
 });
 
-test('roll RRSP room: capped at rrspAnnualLimit', async () => {
+test('roll RRSP room: capped at the dollar limit of the year the room is for', async () => {
   const household = await Household.create({ name: 'Roll test RRSP cap' });
   const entity = await Entity.create({
     householdId: household.id,
@@ -271,13 +280,54 @@ test('roll RRSP room: capped at rrspAnnualLimit', async () => {
     },
   });
 
-  const result = await rollPersonalCarryforwards(entity.id, 2025, makeRet(), facts, RATES_2025);
+  const result = await rollPersonalCarryforwards(
+    entity.id, 2025, buildT1(facts, RATES_2025), facts, RATES_2025,
+  );
 
   const rrspRow = result.written.find(w => w.kind === 'rrsp_room');
   assert.ok(rrspRow);
-  // new room = min(500000 * 0.18, 32490) = 32490
-  assert.equal(rrspRow.amount.toFixed(2), '32490.00');
+  // 2025 earnings create 2026 room, so 2026's limit applies (33,810), not 2025's
+  // (32,490) — T4040 Chart 3 line 31.
+  assert.equal(rrspRow.amount.toFixed(2), '33810.00');
 });
+
+// T4040 Chart 3: 18% of the year's earned income — employment (line 10100) floored
+// at zero, plus net business and net rental income — capped, less the pension
+// adjustment.
+test('roll RRSP room: earned income is what the return reports, not net pay deposits', async () => {
+  const slip = (boxes: Record<string, string>): SlipFact => ({
+    slipId: 1, slipType: 'T4', issuer: 'Employer',
+    boxes: Object.fromEntries(Object.entries(boxes).map(([k, v]) => [k, D(v)])),
+  });
+  const cad = (amount: string) => ({ source: 'txn', amount: D(amount), cadAmount: D(amount) });
+  const room = (over: Partial<TaxYearFacts>) => {
+    const facts = makeFacts(over);
+    return computePersonalCarryforwards(buildT1(facts, RATES_2025), facts, RATES_2025).rrsp_room.toFixed(2);
+  };
+  // 72,000 of deposits behind a 100,000 T4.
+  assert.equal(room({ employmentIncome: [cad('72000')], slips: [slip({ box14: '100000' })] }), '18000.00');
+  // Box 52 comes off after the cap.
+  assert.equal(room({ slips: [slip({ box14: '100000', box52: '7000' })] }), '11000.00');
+  assert.equal(room({ slips: [slip({ box14: '20000', box52: '7000' })] }), '0.00');
+  // A business loss and rental income both count.
+  assert.equal(room({
+    slips: [slip({ box14: '100000' })],
+    selfEmploymentExpenses: [cad('10000')], rentalIncome: [cad('30000')], rentalExpenses: [cad('5000')],
+  }), '20700.00'); // 18% × (100,000 − 10,000 + 25,000)
+  // Investment income does not.
+  assert.equal(room({ interestIncome: [cad('50000')] }), '0.00');
+});
+
+test('roll RRSP room: refuses when the next year has no published limit', () => {
+  const lastYear = Math.max(...supportedYears());
+  const facts = makeFacts({ year: lastYear });
+  const rates = ratesFor(lastYear);
+  assert.throws(
+    () => computePersonalCarryforwards(buildT1(facts, rates), facts, rates),
+    new RegExp(String(lastYear + 1)),
+  );
+});
+
 
 test('roll upsert: calling twice with different facts updates DB row', async () => {
   const household = await Household.create({ name: 'Roll test upsert' });
@@ -296,7 +346,7 @@ test('roll upsert: calling twice with different facts updates DB row', async () 
   const facts2 = makeFacts({
     employmentIncome: [{ source: 'T4', amount: D('50000'), cadAmount: D('50000') }],
   });
-  await rollPersonalCarryforwards(entity.id, 2025, makeRet(), facts2, RATES_2025);
+  await rollPersonalCarryforwards(entity.id, 2025, buildT1(facts2, RATES_2025), facts2, RATES_2025);
 
   const rows = await Carryforward.findAll({ where: { entityId: entity.id, asOfYear: 2025, kind: 'rrsp_room' } });
   assert.equal(rows.length, 1, 'upsert should keep only 1 row per kind+year');

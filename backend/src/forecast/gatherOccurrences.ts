@@ -20,6 +20,7 @@
  */
 import { Op, type WhereOptions } from 'sequelize';
 
+import { visibleToViewer } from '../auth/scope';
 import { PlannedEvent } from '../models/PlannedEvent';
 import { Account } from '../models';
 import { balanceAtDate } from '../networth/balanceAtDate';
@@ -142,14 +143,18 @@ export function pickCurrencyByLargestAbsBalance(
  * route excludes only `investment`; safe-to-spend also excludes `credit_card`
  * and `loan`. Only the largest-abs/CAD-tiebreak *algorithm* is shared (via
  * `pickCurrencyByLargestAbsBalance`); the account set is the caller's choice.
+ * `viewerUserId` narrows it to the accounts that member may see.
  */
 export async function resolveForecastCurrency(
   householdId: number,
   asOfDate: string,
   excludedTypes: ReadonlySet<string>,
   excludeEntityIds: ReadonlySet<number> = new Set(),
+  viewerUserId?: number,
 ): Promise<string> {
-  const accounts = await Account.findAll({ where: { householdId } });
+  const accounts = await Account.findAll({
+    where: { householdId, ...visibleToViewer(viewerUserId, 'ownerUserId') } as WhereOptions,
+  });
   const eligible = accounts.filter((a) => {
     if (excludedTypes.has(a.accountType)) return false;
     if (a.entityId != null && excludeEntityIds.has(a.entityId)) return false;

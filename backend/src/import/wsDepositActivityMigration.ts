@@ -408,11 +408,10 @@ function cleanupPreview(
     contentHash: cleanupContentHash(accountId, orphans.map((o) => o.activityId)),
     accountId,
     householdId,
-    // Per run and per account on an opt-in brokerage account, because
-    // `rollbackImportBatch` matches this string EXACTLY — a shared constant means
-    // rolling back one account's conversion reaches every converted row ever made.
-    // Deposit accounts keep the shared label so their existing rollback addressing
-    // is unchanged, which is this part's promise about them.
+    // Per run and per account on an opt-in brokerage account, so each conversion
+    // can be told apart in the import history. Rollback no longer depends on it:
+    // it goes by import id, and by label only for rows stored before that, where a
+    // label shared by several live imports of one account blocks it.
     importBatch: brokerageAccountIds.includes(accountId)
       ? `WS brokerage cash legs acct ${accountId} ${runStamp}`
       : 'WS deposit ledger cleanup',

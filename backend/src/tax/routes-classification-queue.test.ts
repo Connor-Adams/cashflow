@@ -251,6 +251,39 @@ test('queue excludes another member private corp→personal pair', async () => {
   assert.ok(!ids.includes(pPriv.id), 'another member private pair must be excluded');
 });
 
+test("queue keeps a draw whose corp leg is the other member's, without its merchant or account", async () => {
+  const models = await import('../models/index.js');
+  const ts = Date.now();
+  const owner = await models.User.create({
+    email: `cq-corp-${ts}@example.com`, displayName: 'Corp owner', globalRole: 'user',
+    passwordHash: 'x', passwordSalt: 'x', passwordParams: '{}',
+  } as never);
+  const mine = await models.Transaction.create({
+    accountId: personalAccountId, householdId, entityId: personalEntityId,
+    date: '2021-09-01', amount: '4000', currency: 'CAD', txnType: 'transfer', visibility: 'shared',
+    merchantRaw: 'DRAW IN', merchantClean: 'DRAW IN', importBatch: 'b',
+    sourceRowFingerprint: `fp-mine-${ts}`, sourceIdentityFingerprint: `sif-mine-${ts}`,
+  } as never);
+  const theirs = await models.Transaction.create({
+    accountId: corpAccountId, householdId, entityId: corpEntityId,
+    date: '2021-09-01', amount: '-4000', currency: 'CAD', txnType: 'transfer',
+    visibility: 'private', createdByUserId: owner.id, linkedTransactionId: mine.id,
+    merchantRaw: 'SECRET DRAW', merchantClean: 'SECRET DRAW', importBatch: 'b',
+    sourceRowFingerprint: `fp-theirs-${ts}`, sourceIdentityFingerprint: `sif-theirs-${ts}`,
+  } as never);
+  await mine.update({ linkedTransactionId: theirs.id });
+
+  const res = await authed.get(`/api/tax/classification-queue?entityId=${personalEntityId}&year=2021`);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.corpDistributions.length, 1);
+  const [{ personal, corp }] = res.body.corpDistributions;
+  assert.equal(personal.accountName, 'Personal Chk');
+  assert.deepEqual(
+    [corp.id, Number(corp.amount), corp.merchantClean, corp.accountName],
+    [theirs.id, -4000, null, null],
+  );
+});
+
 test('GET /api/tax/classification-queue returns 404 when querying another household entity', async () => {
   const models = await import('../models/index.js');
   const { hashPassword } = await import('../auth/password.js');

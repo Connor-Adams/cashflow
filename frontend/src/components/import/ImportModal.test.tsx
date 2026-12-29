@@ -312,3 +312,54 @@ describe('ImportModal — Wealthsimple bundle', () => {
     expect(screen.queryByRole('button', { name: /^import 1$/i })).not.toBeInTheDocument()
   })
 })
+
+describe('ImportModal — what an import wants checked', () => {
+  const takeover = '1 SimpleFIN transaction(s) were confirmed by this file and updated in place.'
+  const adjacent = '1 imported row(s) match an existing transaction on an adjacent date.'
+
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    vi.spyOn(api, 'getJson').mockResolvedValue([] as never)
+  })
+
+  async function submitStandard(files: File[], response: unknown) {
+    vi.spyOn(api, 'postFormData').mockResolvedValue(response as never)
+    render(
+      <MemoryRouter>
+        <ImportModal
+          open
+          onOpenChange={() => {}}
+          accounts={[{ id: 7, name: 'Visa' }] as never}
+          onCommitted={() => {}}
+        />
+      </MemoryRouter>,
+    )
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement
+    Object.defineProperty(fileInput, 'files', { value: files, configurable: true })
+    fireEvent.change(fileInput)
+    const visa = await screen.findByRole('option', { name: /visa/i })
+    fireEvent.change(visa.closest('select') as HTMLSelectElement, { target: { value: '7' } })
+    fireEvent.click(screen.getByRole('button', { name: /^import \d$/i }))
+  }
+
+  it('lists the warnings of a single file', async () => {
+    await submitStandard([csv('visa.csv')], {
+      inserted: 3,
+      skippedDuplicates: 1,
+      warnings: [takeover],
+      nearDuplicateWarnings: [adjacent],
+    })
+    expect(await screen.findByText(takeover)).toBeInTheDocument()
+    expect(screen.getByText(adjacent)).toBeInTheDocument()
+  })
+
+  it('names the file a warning belongs to when there are several', async () => {
+    await submitStandard([csv('jan.csv'), csv('feb.csv')], {
+      results: [
+        { file: 'jan.csv', inserted: 3 },
+        { file: 'feb.csv', inserted: 2, warnings: [takeover] },
+      ],
+    })
+    expect(await screen.findByText(`feb.csv: ${takeover}`)).toBeInTheDocument()
+  })
+})

@@ -20,7 +20,7 @@
  * but `income` / `refund` / `reward` rows count toward "income" totals.
  * Investment-account rows are excluded entirely.
  */
-import { Op } from 'sequelize';
+import { Op, type WhereOptions } from 'sequelize';
 import {
   Account,
   BudgetTarget,
@@ -33,6 +33,8 @@ import { num } from '../util/numbers';
 import { NON_SPEND_TXN_TYPES } from '../summary/classifyTransactionFlow';
 import { gatherPlannedOccurrences } from '../forecast/gatherOccurrences';
 import { filterInsightsVisibleToUser } from '../insights/visibility';
+import { loadBudgetStatuses, toBudgetSpendInput } from '../budgets/budgetSpend';
+import type { BudgetTargetPeriod } from '../models/BudgetTarget';
 
 export interface DigestTxnRow {
   id: number;
@@ -50,6 +52,8 @@ export interface DigestTxnRow {
 export interface DigestBudgetSnapshot {
   budgetId: number;
   name: string;
+  /** The period `spent` and `amount` cover. */
+  period: BudgetTargetPeriod;
   amount: number;
   spent: number;
   remaining: number;
@@ -352,9 +356,22 @@ async function resolveUserHouseholds(userId: number): Promise<number[]> {
 }
 
 /**
- * Build a digest for `userId` using transactions visible to the user's
- * households as of `asOf`. Returns null when the user has zero history
- * (AC #11 — skip brand-new users with no imports yet).
+ * The transactions the digest's recipient may see: shared ones, plus their
+ * own. The same rule `visibleTransactionWhere` applies in the app, spelled out
+ * here because a scheduled job has no request to take the viewer from.
+ */
+function visibleToRecipient(ctx: DigestUserContext): WhereOptions {
+  return {
+    householdId: { [Op.in]: ctx.householdIds },
+    [Op.or]: [{ visibility: 'shared' }, { createdByUserId: ctx.userId }],
+  } as WhereOptions;
+}
+
+/**
+ * Build a digest for `userId` from the transactions THAT USER can see in their
+ * households as of `asOf`; another member's private rows never contribute.
+ * Returns null when the user can see no transactions at all (AC #11 — skip
+ * brand-new users with no imports yet).
  */
 export async function buildDigestForUser(
   userId: number,
@@ -364,10 +381,8 @@ export async function buildDigestForUser(
   const ctx: DigestUserContext = { userId, householdIds };
   if (householdIds.length === 0) return null;
 
-  // First, has the user ever imported anything? Cheap count guard.
-  const totalRows = await Transaction.count({
-    where: { householdId: { [Op.in]: householdIds } },
-  });
+  // First, is there anything at all to report on? Cheap count guard.
+  const totalRows = await Transaction.count({ where: visibleToRecipient(ctx) });
   if (totalRows === 0) return null;
 
   const { weekStart, weekEnd, priorStart, priorEnd } = computeReportingWeek(
@@ -380,9 +395,9 @@ export async function buildDigestForUser(
   ): Promise<DigestTxnRow[]> => {
     const rows = await Transaction.findAll({
       where: {
-        householdId: { [Op.in]: householdIds },
+        ...visibleToRecipient(ctx),
         date: { [Op.gte]: startISO, [Op.lte]: endISO },
-      },
+      } as WhereOptions,
       attributes: [
         'id',
         'date',
@@ -445,15 +460,9 @@ export async function buildDigestForUser(
 
   // Pending count = transactions with review_flag=true visible to this user.
   const pendingCount = await Transaction.count({
-    where: {
-      householdId: { [Op.in]: householdIds },
-      reviewFlag: true,
-    },
+    where: { ...visibleToRecipient(ctx), reviewFlag: true } as WhereOptions,
   });
 
-  // Budgets: surface monthly budgets only for v1 (the dashboard's primary
-  // budget type). For each budget, compute MTD spend up to weekEnd as the
-  // "spent" figure — that's a single, easy snapshot suitable for an email.
   const budgets = await loadBudgetSnapshots(ctx, weekEnd);
 
   // Enriched payload (#796): open-insight rollup + the expectations falling due
@@ -584,89 +593,35 @@ async function loadUpcomingExpectations(
   return out;
 }
 
+/**
+ * Every budget with its spend, computed by the budgets page's own pipeline:
+ * its category and subcategories, its scope, its period, rollover included.
+ *
+ * Each budget reports the period that contains the last day of the reporting
+ * week, so a digest sent on the 1st still describes the month that just ended.
+ */
 async function loadBudgetSnapshots(
   ctx: DigestUserContext,
   weekEndISO: string,
 ): Promise<DigestBudgetSnapshot[]> {
-  if (ctx.householdIds.length === 0) return [];
   const budgets = await BudgetTarget.findAll({
     where: { householdId: { [Op.in]: ctx.householdIds } },
-    attributes: ['id', 'category', 'amount', 'currency', 'period'],
-    raw: true,
+    order: [['id', 'ASC']],
   });
-  if (budgets.length === 0) return [];
-
-  // Compute month-start as a YYYY-MM-01 string anchored to weekEnd's UTC
-  // calendar. Cheap and dialect-agnostic.
-  const [yy, mm] = weekEndISO.split('-');
-  const monthStart = `${yy}-${mm}-01`;
-
-  // Aggregate spend by household + currency for the month.
-  const monthSpend = await Transaction.findAll({
-    where: {
-      householdId: { [Op.in]: ctx.householdIds },
-      date: { [Op.gte]: monthStart, [Op.lte]: weekEndISO },
-    },
-    attributes: ['id', 'amount', 'currency', 'txnType', 'accountId'],
-    raw: true,
+  const statuses = await loadBudgetStatuses({
+    budgets: budgets.map(toBudgetSpendInput),
+    // Budget periods are local-calendar; local noon keeps this on weekEnd.
+    now: new Date(`${weekEndISO}T12:00:00`),
+    viewerUserId: ctx.userId,
   });
-  const accountIds = Array.from(
-    new Set(
-      (monthSpend as unknown as { accountId: number }[]).map((r) => r.accountId),
-    ),
-  );
-  const accounts = accountIds.length
-    ? await Account.findAll({
-        where: { id: { [Op.in]: accountIds } },
-        attributes: ['id', 'accountType'],
-        raw: true,
-      })
-    : [];
-  const typeById = new Map<number, string | null>(
-    (
-      accounts as unknown as { id: number; accountType: string | null }[]
-    ).map((a) => [a.id, a.accountType]),
-  );
-
-  // Aggregate net spend per currency.
-  const spendByCurrency = new Map<string, number>();
-  for (const r of monthSpend as unknown as Array<{
-    amount: unknown;
-    currency: string;
-    txnType: string | null;
-    accountId: number;
-  }>) {
-    if (typeById.get(r.accountId) === 'investment') continue;
-    if (r.txnType && NON_SPEND_TXN_TYPES.has(r.txnType)) continue;
-    const amt = num(r.amount) ?? 0;
-    if (amt >= 0) continue;
-    spendByCurrency.set(
-      r.currency,
-      (spendByCurrency.get(r.currency) ?? 0) + Math.abs(amt),
-    );
-  }
-
-  // For v1 we just match the budget's currency, no FX. Keeps the email
-  // honest about what numbers reflect.
-  return (
-    budgets as unknown as Array<{
-      id: number;
-      category: string | null;
-      amount: unknown;
-      currency: string;
-    }>
-  ).map((b) => {
-    const spent = spendByCurrency.get(b.currency) ?? 0;
-    const amount = num(b.amount) ?? 0;
-    return {
-      budgetId: b.id,
-      // `category` is the BudgetTarget's display label (null = "Total
-      // household" / overall budget). Mirror the dashboard's labeling.
-      name: b.category ?? 'Total',
-      amount,
-      spent,
-      remaining: amount - spent,
-      currency: b.currency,
-    };
-  });
+  return statuses.map((b) => ({
+    budgetId: b.budgetId,
+    // null category = the overall budget. Mirror the dashboard's labeling.
+    name: b.category ?? 'Total',
+    period: b.period,
+    amount: b.target,
+    spent: b.spent,
+    remaining: b.remaining,
+    currency: b.currency,
+  }));
 }

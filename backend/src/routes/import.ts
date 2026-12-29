@@ -38,7 +38,12 @@ import { runJobByName } from '../jobs/registry';
 import { importUploadLimiter } from './importRateLimit';
 import { aiSuggestLimiter } from './aiRateLimit';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere, visibleTransactionWhere } from '../auth/scope';
+import {
+  isSuperadmin,
+  visibleAccountWhere,
+  visibleImportWhere,
+  visibleTransactionWhere,
+} from '../auth/scope';
 import {
   AUDIT_ACTIONS,
   AUDIT_ENTITY_TYPES,
@@ -186,6 +191,24 @@ router.get('/profiles', (_req, res) => {
   ]);
 });
 
+const NO_SUCH_ACCOUNT = 'No account with that id';
+
+/**
+ * Whether the caller may import into this account: one of the household's that
+ * they can see. The refusal is the same as for an account that does not exist,
+ * and comes before the file is compared with what the account already holds.
+ */
+async function isImportTarget(req: Request, accountId: string | number): Promise<boolean> {
+  const id = Number(accountId);
+  if (!Number.isInteger(id)) return false;
+  const { household } = currentAuth(req);
+  return (
+    (await Account.count({
+      where: { ...visibleAccountWhere(req), id, householdId: household.id },
+    })) > 0
+  );
+}
+
 router.post('/run', async (req, res, next) => {
   try {
     const { user, household } = currentAuth(req);
@@ -241,6 +264,10 @@ router.post(
       const accountId = parseInt(String(accountIdRaw), 10);
       if (Number.isNaN(accountId) || accountId < 1) {
         res.status(400).json({ error: 'accountId must be a positive integer' });
+        return;
+      }
+      if (!(await isImportTarget(req, accountId))) {
+        res.status(400).json({ error: NO_SUCH_ACCOUNT });
         return;
       }
       const profileId =
@@ -400,6 +427,10 @@ router.post(
         });
         return;
       }
+      if (!(await isImportTarget(req, accountId))) {
+        res.status(400).json({ error: NO_SUCH_ACCOUNT });
+        return;
+      }
       const batchLabel =
         (req.body as { batchLabel?: string }).batchLabel &&
         String((req.body as { batchLabel?: string }).batchLabel).trim()
@@ -471,6 +502,10 @@ router.post(
           error:
             'accountId is required (create an account first, then pick it here)',
         });
+        return;
+      }
+      if (!(await isImportTarget(req, accountId))) {
+        res.status(400).json({ error: NO_SUCH_ACCOUNT });
         return;
       }
       const batchLabel =
@@ -716,6 +751,12 @@ const pdfBundleMulter = (req: Request, res: Response, next: NextFunction) => {
 
 router.post('/upload-pdf-bundle', importUploadLimiter, pdfBundleMulter, pdfBundleHandler);
 
+/** A batch lists file and account names, so it belongs to whoever uploaded it. */
+function pdfBatchWhere(req: Request): { householdId: number; userId?: number } {
+  const { user, household } = currentAuth(req);
+  return { householdId: household.id, ...(isSuperadmin(req) ? {} : { userId: user.id }) };
+}
+
 /**
  * GET /api/import/pdf-batch/:id
  *
@@ -726,9 +767,8 @@ router.post('/upload-pdf-bundle', importUploadLimiter, pdfBundleMulter, pdfBundl
  */
 router.get('/pdf-batch/:id', async (req, res, next) => {
   try {
-    const { household } = currentAuth(req);
     const batch = await PdfImportBatch.findOne({
-      where: { id: req.params.id, householdId: household.id },
+      where: { ...pdfBatchWhere(req), id: req.params.id },
     });
     if (!batch) {
       res.status(404).json({ error: 'Batch not found' });
@@ -747,13 +787,14 @@ router.get('/pdf-batch/:id', async (req, res, next) => {
       processed: batch.processed, succeeded: batch.succeeded, failed: batch.failed,
       skipped: batch.skipped, startedAt: batch.startedAt, estimatedRemainingMs,
       items: items.map((i) => {
-        const r = (i.resultJson ?? {}) as Record<string, number | string | undefined>;
+        const r = (i.resultJson ?? {}) as Record<string, number | string | string[] | undefined>;
         return {
           fileName: i.fileName, status: i.status, accountName: r.accountName ?? null,
           insertedTransactions: r.insertedTransactions ?? 0,
           insertedInvestmentActivities: r.insertedInvestmentActivities ?? 0,
           insertedHoldings: r.insertedHoldings ?? 0,
           skippedDuplicates: r.skippedDuplicates ?? 0,
+          warnings: Array.isArray(r.warnings) ? r.warnings : [],
           reason: i.reason ?? null, error: i.error ?? null,
         };
       }),
@@ -771,9 +812,8 @@ router.get('/pdf-batch/:id', async (req, res, next) => {
  */
 router.get('/pdf-batches', async (req, res, next) => {
   try {
-    const { household } = currentAuth(req);
     const batches = await PdfImportBatch.findAll({
-      where: { householdId: household.id }, order: [['created_at', 'DESC']], limit: 20,
+      where: pdfBatchWhere(req), order: [['created_at', 'DESC']], limit: 20,
     });
     res.json(batches.map((b) => ({
       id: b.id, status: b.status, total: b.total, processed: b.processed,
@@ -791,8 +831,7 @@ router.get('/pdf-batches', async (req, res, next) => {
  */
 router.post('/pdf-batch/:id/retry', async (req, res, next) => {
   try {
-    const { household } = currentAuth(req);
-    const batch = await PdfImportBatch.findOne({ where: { id: req.params.id, householdId: household.id } });
+    const batch = await PdfImportBatch.findOne({ where: { ...pdfBatchWhere(req), id: req.params.id } });
     if (!batch) { res.status(404).json({ error: 'Batch not found' }); return; }
     const [n] = await PdfImportItem.update(
       { status: 'pending', error: null, reason: null },
@@ -919,7 +958,7 @@ router.post(
 router.get('/history', async (req, res, next) => {
   try {
     const rows = await ImportHistory.findAll({
-      where: householdWhere(req),
+      where: visibleImportWhere(req),
       order: [['startedAt', 'DESC']],
       limit: 50,
     });
@@ -959,9 +998,9 @@ router.get('/batches', aiSuggestLimiter, async (req, res, next) => {
   try {
     const limit = clampInt(req.query.limit, 50, 1, 200);
     const offset = clampInt(req.query.offset, 0, 0, 10_000);
-    const total = await ImportHistory.count({ where: householdWhere(req) });
+    const total = await ImportHistory.count({ where: visibleImportWhere(req) });
     const rows = await ImportHistory.findAll({
-      where: householdWhere(req),
+      where: visibleImportWhere(req),
       order: [['startedAt', 'DESC']],
       limit,
       offset,
@@ -979,6 +1018,14 @@ router.get('/batches', aiSuggestLimiter, async (req, res, next) => {
   }
 });
 
+const BAD_BATCH_ID = 'Batch id must be a positive integer';
+
+/** An ImportHistory id from the URL, or null when it is not a positive integer. */
+function parseBatchId(raw: unknown): number | null {
+  const id = parseInt(String(raw), 10);
+  return Number.isFinite(id) && id >= 1 ? id : null;
+}
+
 /**
  * GET /api/import/batches/:id
  *
@@ -990,13 +1037,13 @@ router.get('/batches', aiSuggestLimiter, async (req, res, next) => {
  */
 router.get('/batches/:id', aiSuggestLimiter, async (req, res, next) => {
   try {
-    const id = parseInt(String(req.params.id), 10);
-    if (!Number.isFinite(id) || id < 1) {
-      res.status(400).json({ error: 'Batch id must be a positive integer' });
+    const id = parseBatchId(req.params.id);
+    if (id == null) {
+      res.status(400).json({ error: BAD_BATCH_ID });
       return;
     }
     const row = await ImportHistory.findOne({
-      where: { id, ...householdWhere(req) },
+      where: { ...visibleImportWhere(req), id },
     });
     if (!row) {
       res.status(404).json({ error: 'Batch not found' });
@@ -1009,7 +1056,7 @@ router.get('/batches/:id', aiSuggestLimiter, async (req, res, next) => {
     });
     const account = row.accountId
       ? await Account.findOne({
-          where: { id: row.accountId, ...householdWhere(req) },
+          where: { ...visibleAccountWhere(req), id: row.accountId },
           attributes: ['id', 'name', 'shortCode', 'accountType'],
         })
       : null;
@@ -1098,47 +1145,43 @@ function normalizeImportHealthCurrency(raw: unknown): string | null {
 }
 
 /**
- * GET /api/import/history/:batchLabel/rollback-preview
+ * GET /api/import/batches/:id/rollback-preview
  *
- * Returns the impact of rolling back a single batch (#233): affected
+ * Returns the impact of rolling back a single import (#233): affected
  * transaction count, dependent-record counts, a small sample, and a list of
  * blockers explaining why the rollback is unsafe (if any). The frontend
  * confirmation dialog renders this payload before the user clicks Rollback.
  *
- * The `:batchLabel` path segment must be URI-encoded by the caller — batch
- * labels can contain slashes and spaces.
+ * Addressed by ImportHistory id, never by batch label: two imports in one month
+ * can share a label.
  *
  * Rate-limited via `importUploadLimiter` (same per-IP bucket the other
  * destructive import routes use) so an authenticated user cannot abuse this
  * read endpoint to fingerprint batch contents at scale. CodeQL flags any
  * authenticated route with DB reads scoped by user input as needing a limit.
  */
-router.get(
-  '/history/:batchLabel/rollback-preview',
-  importUploadLimiter,
-  async (req, res, next) => {
-    try {
-      const batchLabel = decodeURIComponent(req.params.batchLabel ?? '');
-      if (!batchLabel) {
-        res.status(400).json({ error: 'batchLabel is required' });
-        return;
-      }
-      const impact = await previewRollback({
-        batchLabel,
-        householdScope: householdWhere(req),
-        transactionScope: visibleTransactionWhere(req),
-      });
-      res.json(impact);
-    } catch (e) {
-      next(e);
+router.get('/batches/:id/rollback-preview', importUploadLimiter, async (req, res, next) => {
+  try {
+    const importHistoryId = parseBatchId(req.params.id);
+    if (importHistoryId == null) {
+      res.status(400).json({ error: BAD_BATCH_ID });
+      return;
     }
-  },
-);
+    const impact = await previewRollback({
+      importHistoryId,
+      householdScope: visibleImportWhere(req),
+      transactionScope: visibleTransactionWhere(req),
+    });
+    res.json(impact);
+  } catch (e) {
+    next(e);
+  }
+});
 
 /**
- * POST /api/import/history/:batchLabel/rollback
+ * POST /api/import/batches/:id/rollback
  *
- * Executes the rollback: deletes the batch's transactions + dependent
+ * Executes the rollback: deletes the import's transactions + dependent
  * records, flips the ImportHistory row to status='rolled_back', and stamps
  * `rolled_back_at` / `rolled_back_by_user_id` for the audit trail (#233).
  *
@@ -1150,47 +1193,42 @@ router.get(
  * Rate-limited via `importUploadLimiter` — destructive route on
  * authenticated DB writes, exactly the shape CodeQL flags as needing a limit.
  */
-router.post(
-  '/history/:batchLabel/rollback',
-  importUploadLimiter,
-  async (req, res, next) => {
-    try {
-      const { user } = currentAuth(req);
-      const batchLabel = decodeURIComponent(req.params.batchLabel ?? '');
-      if (!batchLabel) {
-        res.status(400).json({ error: 'batchLabel is required' });
-        return;
-      }
-      logImportEvent('rollback_started', {
-        batchLabel,
-        userId: user.id,
-      });
-      const result = await executeRollback({
-        batchLabel,
-        householdScope: householdWhere(req),
-        transactionScope: visibleTransactionWhere(req),
-        userId: user.id,
-      });
-      logImportEvent('rollback_completed', {
-        batchLabel,
-        userId: user.id,
-        deletedTransactions: result.deletedTransactions,
-        deletedReceipts: result.deletedReceipts,
-        deletedAiSuggestions: result.deletedAiSuggestions,
-      });
-      res.json(result);
-    } catch (e) {
-      if (e instanceof RollbackBlockedError) {
-        res.status(409).json({
-          error: 'rollback_blocked',
-          batchLabel: e.batchLabel,
-          blockers: e.blockers,
-        });
-        return;
-      }
-      next(e);
+router.post('/batches/:id/rollback', importUploadLimiter, async (req, res, next) => {
+  try {
+    const { user } = currentAuth(req);
+    const importHistoryId = parseBatchId(req.params.id);
+    if (importHistoryId == null) {
+      res.status(400).json({ error: BAD_BATCH_ID });
+      return;
     }
-  },
-);
+    logImportEvent('rollback_started', { importHistoryId, userId: user.id });
+    const result = await executeRollback({
+      importHistoryId,
+      householdScope: visibleImportWhere(req),
+      transactionScope: visibleTransactionWhere(req),
+      userId: user.id,
+    });
+    logImportEvent('rollback_completed', {
+      importHistoryId,
+      batchLabel: result.batchLabel,
+      userId: user.id,
+      deletedTransactions: result.deletedTransactions,
+      deletedReceipts: result.deletedReceipts,
+      deletedAiSuggestions: result.deletedAiSuggestions,
+    });
+    res.json(result);
+  } catch (e) {
+    if (e instanceof RollbackBlockedError) {
+      res.status(409).json({
+        error: 'rollback_blocked',
+        importHistoryId: e.importHistoryId,
+        batchLabel: e.batchLabel,
+        blockers: e.blockers,
+      });
+      return;
+    }
+    next(e);
+  }
+});
 
 export default router;

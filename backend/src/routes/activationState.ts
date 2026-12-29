@@ -9,6 +9,7 @@ import {
   Transaction,
 } from '../models';
 import { currentAuth } from '../auth/middleware';
+import { visibleAccountWhere, visibleTransactionWhere } from '../auth/scope';
 
 const VALID_CARD_IDS = ['import', 'review', 'budget', 'goal', 'invite'] as const;
 type CardId = (typeof VALID_CARD_IDS)[number];
@@ -21,9 +22,9 @@ router.get('/', async (req, res, next) => {
 
     const [accounts, unreviewedCount, budgets, goals, invites, settings] =
       await Promise.all([
-        Account.count({ where: { householdId: household.id } }),
+        Account.count({ where: { ...visibleAccountWhere(req), householdId: household.id } }),
         Transaction.count({
-          where: { householdId: household.id, reviewFlag: true },
+          where: { ...visibleTransactionWhere(req), householdId: household.id, reviewFlag: true },
         }),
         BudgetTarget.count({ where: { householdId: household.id } }),
         FinancialGoal.count({ where: { householdId: household.id } }),

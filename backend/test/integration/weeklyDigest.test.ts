@@ -101,8 +101,8 @@ async function seedTxn(
   category: string | null,
   merchant: string,
   extra: Record<string, unknown> = {},
-): Promise<void> {
-  await models.Transaction.create({
+): Promise<number> {
+  const txn = await models.Transaction.create({
     accountId,
     householdId,
     visibility: 'shared',
@@ -121,6 +121,7 @@ async function seedTxn(
     reviewFlag: false,
     ...extra,
   });
+  return txn.id;
 }
 
 function thisMondayUTC(): Date {
@@ -309,7 +310,7 @@ test('#796 AC1-4: persists netChange, full categoryDeltas, insight rollup, upcom
     displayName: 'Enrich User',
   });
   // Reporting week Mon 2026-05-25 .. Sun 2026-05-31 (asOf = Mon 2026-06-01).
-  await seedTxn(accountId, householdId, '2026-05-26', '-100.00', 'Groceries', 'Mart');
+  const martTxnId = await seedTxn(accountId, householdId, '2026-05-26', '-100.00', 'Groceries', 'Mart');
   await seedTxn(accountId, householdId, '2026-05-28', '-40.00', 'Dining', 'Diner');
   await seedTxn(accountId, householdId, '2026-05-27', '500.00', 'Pay', 'Employer', {
     txnType: 'income',
@@ -328,7 +329,7 @@ test('#796 AC1-4: persists netChange, full categoryDeltas, insight rollup, upcom
       description: null,
       status: 'open',
       fingerprint: `fp-${i}`,
-      metadata: {},
+      metadata: { transactionIds: [martTxnId] },
       detectedAt: new Date(`2026-05-${20 + i}T00:00:00Z`),
     });
   }

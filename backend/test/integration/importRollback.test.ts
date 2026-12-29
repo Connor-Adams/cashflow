@@ -3,8 +3,8 @@
  *
  * Boots an isolated Postgres DB, registers an integration user, uploads a CSV
  * to create an import batch, then exercises the two rollback endpoints:
- *  - GET  /api/import/history/:batchLabel/rollback-preview
- *  - POST /api/import/history/:batchLabel/rollback
+ *  - GET  /api/import/batches/:id/rollback-preview
+ *  - POST /api/import/batches/:id/rollback
  *
  * Covered scenarios mirror the issue's AC bullets:
  *  - happy-path: a clean batch rolls back, transactions disappear, the
@@ -75,6 +75,13 @@ async function uploadBatch(opts: {
   assert.equal(res.status, 200);
 }
 
+/** The import's own id, which is what the rollback endpoints are addressed by. */
+async function batchUrl(batchLabel: string): Promise<string> {
+  const history = await models.ImportHistory.findOne({ where: { batchLabel } });
+  assert.ok(history, `no import with label ${batchLabel}`);
+  return `/api/import/batches/${history.id}`;
+}
+
 test('rollback preview surfaces affected counts and sample', async () => {
   const acc = await authed.post('/api/accounts').send({
     name: 'Preview Acct',
@@ -91,9 +98,7 @@ test('rollback preview surfaces affected counts and sample', async () => {
     fileName: 'preview1.csv',
   });
 
-  const res = await authed.get(
-    `/api/import/history/${encodeURIComponent('preview-batch-1')}/rollback-preview`,
-  );
+  const res = await authed.get(`${await batchUrl('preview-batch-1')}/rollback-preview`);
   assert.equal(res.status, 200);
   assert.equal(res.body.batchLabel, 'preview-batch-1');
   assert.equal(res.body.canRollback, true);
@@ -106,9 +111,7 @@ test('rollback preview surfaces affected counts and sample', async () => {
 });
 
 test('rollback preview returns not_found for an unknown batch', async () => {
-  const res = await authed.get(
-    `/api/import/history/${encodeURIComponent('does-not-exist')}/rollback-preview`,
-  );
+  const res = await authed.get('/api/import/batches/999999/rollback-preview');
   assert.equal(res.status, 200);
   assert.equal(res.body.canRollback, false);
   assert.ok(res.body.blockers.length >= 1);
@@ -154,9 +157,7 @@ test('rollback POST deletes the batch and preserves manual transactions', async 
     reviewFlag: false,
   });
 
-  const res = await authed.post(
-    `/api/import/history/${encodeURIComponent('rollback-batch-1')}/rollback`,
-  );
+  const res = await authed.post(`${await batchUrl('rollback-batch-1')}/rollback`);
   assert.equal(res.status, 200);
   assert.equal(res.body.batchLabel, 'rollback-batch-1');
   assert.equal(res.body.deletedTransactions, 2);
@@ -183,9 +184,7 @@ test('rollback POST deletes the batch and preserves manual transactions', async 
 });
 
 test('second rollback returns 409 already_rolled_back', async () => {
-  const res = await authed.post(
-    `/api/import/history/${encodeURIComponent('rollback-batch-1')}/rollback`,
-  );
+  const res = await authed.post(`${await batchUrl('rollback-batch-1')}/rollback`);
   assert.equal(res.status, 409);
   assert.equal(res.body.error, 'rollback_blocked');
   assert.ok(
@@ -230,9 +229,7 @@ test('rollback blocked when a transaction is linked to another batch', async () 
   src.transferLinkedAt = new Date();
   await src.save();
 
-  const preview = await authed.get(
-    `/api/import/history/${encodeURIComponent('cross-batch-source')}/rollback-preview`,
-  );
+  const preview = await authed.get(`${await batchUrl('cross-batch-source')}/rollback-preview`);
   assert.equal(preview.status, 200);
   assert.equal(preview.body.canRollback, false);
   assert.ok(
@@ -240,11 +237,40 @@ test('rollback blocked when a transaction is linked to another batch', async () 
     `expected cross_batch_link blocker, got: ${JSON.stringify(preview.body.blockers)}`,
   );
 
-  const rb = await authed.post(
-    `/api/import/history/${encodeURIComponent('cross-batch-source')}/rollback`,
-  );
+  const rb = await authed.post(`${await batchUrl('cross-batch-source')}/rollback`);
   assert.equal(rb.status, 409);
   assert.equal(rb.body.error, 'rollback_blocked');
+});
+
+test('rolling back one of two imports that share a label leaves the other', async () => {
+  const acc = await authed.post('/api/accounts').send({
+    name: 'Shared Label Acct',
+    owner: 'me',
+    defaultCurrency: 'CAD',
+  });
+  assert.equal(acc.status, 201);
+  const accountId = acc.body.id as number;
+  const batchLabel = '2026-12 Shared Label Acct';
+  await uploadBatch({
+    accountId,
+    batchLabel,
+    csv: 'Date,Description,Amount\n2026-10-08,Oct Shop,-10.00\n',
+    fileName: 'oct.csv',
+  });
+  await uploadBatch({
+    accountId,
+    batchLabel,
+    csv: 'Date,Description,Amount\n2026-11-08,Nov Shop,-30.00\n',
+    fileName: 'nov.csv',
+  });
+  const november = await models.ImportHistory.findOne({ where: { accountId, fileName: 'nov.csv' } });
+  assert.ok(november);
+
+  const res = await authed.post(`/api/import/batches/${november.id}/rollback`);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.deletedTransactions, 1);
+  const left = await models.Transaction.findAll({ where: { accountId } });
+  assert.deepEqual(left.map((t) => t.merchantRaw), ['Oct Shop']);
 });
 
 test('history endpoint exposes rollback marker fields', async () => {

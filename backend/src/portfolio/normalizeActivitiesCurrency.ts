@@ -57,8 +57,8 @@ const defaultFetchRate: FetchRate = async (from, to, date) => {
 };
 
 /**
- * Convert every activity's `amount` and `fees` to the base currency
- * (the first activity's currency). Activities already in the base
+ * Convert every activity's money (`amount`, `fees` and a merger's per-share
+ * `cashComponent`) to the base currency (the first activity's currency). Activities already in the base
  * currency are passed through unchanged.
  *
  * Returns the normalized list plus any per-activity FX-failure
@@ -110,6 +110,8 @@ export async function normalizeActivitiesToCad(
       ...activity,
       amount: activity.amount == null ? null : round4(activity.amount * rate),
       fees: activity.fees == null ? null : round4(activity.fees * rate),
+      cashComponent:
+        activity.cashComponent == null ? activity.cashComponent : activity.cashComponent * rate,
       currency: baseCurrency,
     });
   }

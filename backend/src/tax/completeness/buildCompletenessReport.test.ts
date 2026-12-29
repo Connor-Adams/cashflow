@@ -270,6 +270,21 @@ test('carryforwards stopping two years back is a gap', async () => {
   assert.match(item.title, /2024/);
 });
 
+test('an RRSP whose room was never entered is a gap until the limit is entered', async () => {
+  await Account.create({
+    name: 'My RRSP', householdId, accountType: 'investment',
+    entityId: personalId, taxStatus: 'registered_rrsp', defaultCurrency: 'CAD',
+  } as never);
+  const kinds = async () => (await build()).gaps.map((g) => g.kind);
+  assert.deepEqual(await kinds(), ['rrsp_room_never_entered']);
+
+  // A limit entered for an earlier year covers the later ones it was carried into.
+  await Carryforward.create({
+    entityId: personalId, kind: 'rrsp_room', asOfYear: 2024, amount: '9000', source: 'entered',
+  } as never);
+  assert.deepEqual(await kinds(), []);
+});
+
 test('duplicate pairs in the period surface as a gap with the overstatement', async () => {
   const counterpart = await txn({ date: '2026-03-01', amount: '2000' });
   await txn({ date: '2026-03-01', amount: '-2000', linkedTransactionId: counterpart.id });

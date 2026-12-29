@@ -57,6 +57,8 @@ export interface ImportedTransactionContext {
   householdId: number | null;
   createdByUserId: number | null;
   importBatch: string;
+  /** The ImportHistory row of the import writing this; see importRun.ts. */
+  importHistoryId: number;
   /** Statement-level "everything in this file is business". */
   overrideBusiness?: boolean;
   /** The account is owned by a corporation: business by default (corpBusinessDefault.ts). */
@@ -171,6 +173,7 @@ export async function buildImportedTransaction(
     counterpartyRaw: counterparty?.name ?? null,
     counterpartyContactId,
     importBatch: ctx.importBatch,
+    importHistoryId: ctx.importHistoryId,
     date: row.date,
     merchantRaw: row.merchantRaw,
     merchantClean: f.merchantClean,

@@ -1,6 +1,6 @@
 import React from 'react'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { TransactionsPage } from './TransactionsPage'
@@ -336,8 +336,8 @@ describe('TransactionsPage enrichment deep-link filters', () => {
     // A chip labelled "Confidence: low" should be visible
     expect(screen.getByText(/confidence:\s*low/i)).toBeInTheDocument()
 
-    // Clicking Clear should remove the chip
-    await userEvent.click(screen.getByRole('button', { name: /^clear$/i }))
+    // Clicking the chip removes it, like every other filter chip
+    await userEvent.click(screen.getByRole('button', { name: /confidence:\s*low/i }))
     await waitFor(() =>
       expect(screen.queryByText(/confidence:\s*low/i)).not.toBeInTheDocument(),
     )
@@ -354,6 +354,301 @@ describe('TransactionsPage empty state (#799)', () => {
     expect(cta).toHaveAttribute('href', '/import')
   })
 })
+
+type PageMock = { rows?: Transaction[]; total?: number }
+
+/** Serve `rows` from the list endpoint and record every list query. */
+function mockList({ rows = [], total = rows.length }: PageMock = {}) {
+  vi.mocked(api.getJson).mockImplementation(async (path: string) => {
+    if (path.startsWith('/api/transactions?')) return { data: rows, page: 1, pageSize: 25, total }
+    if (path === '/api/transactions/category-hints') return { categories: [] }
+    if (path === '/api/ai/status') return { openai: false }
+    if (path === '/api/contacts') return []
+    if (path === '/api/categories/tree') return []
+    if (path === '/api/labels') return { labels: [{ id: 4, name: 'Trip', color: null }] }
+    return null
+  })
+}
+
+function renderAt(url: string) {
+  return render(
+    <MemoryRouter initialEntries={[url]}>
+      <ToastProvider>
+        <TransactionsPage />
+      </ToastProvider>
+    </MemoryRouter>,
+  )
+}
+
+function lastListQuery(): Record<string, string> {
+  const paths = vi
+    .mocked(api.getJson)
+    .mock.calls.map((c) => String(c[0]))
+    .filter((p) => p.startsWith('/api/transactions?'))
+  const params = new URL(paths[paths.length - 1], 'http://x').searchParams
+  params.delete('page')
+  params.delete('pageSize')
+  return Object.fromEntries(params)
+}
+
+const LINK = '/transactions?ids=5,6,7&txnType=refund&dateFrom=2026-12-01&dateTo=2026-12-31'
+const LINK_FILTER = { ids: '5,6,7', txnType: 'refund', dateFrom: '2026-12-01', dateTo: '2026-12-31' }
+
+async function applyToAll(total: number) {
+  await userEvent.click(screen.getByLabelText(/mark reviewed/i))
+  await userEvent.click(await screen.findByRole('button', { name: `Apply to all ${total} matching` }))
+  await userEvent.click(await screen.findByRole('button', { name: `Apply to ${total}` }))
+}
+
+describe('TransactionsPage "Apply to all matching" (#49)', () => {
+  const rows = [5, 6, 7].map((id) => makeTransaction({ id, merchantClean: `M${id}`, status: 'posted' }))
+
+  it('sends exactly the filter behind the listed rows, and the confirmed count', async () => {
+    mockList({ rows })
+    vi.mocked(api.postJson).mockResolvedValue({ updated: 3, ids: [5, 6, 7] })
+    renderAt(LINK)
+    await screen.findByText('M5')
+    await waitFor(() => expect(lastListQuery()).toEqual(LINK_FILTER))
+    await applyToAll(3)
+    await waitFor(() =>
+      expect(api.postJson).toHaveBeenCalledWith('/api/transactions/bulk-patch-filter', {
+        filter: LINK_FILTER,
+        expectedCount: 3,
+        patch: { reviewFlag: false },
+      }),
+    )
+  })
+
+  it('includes the label filter', async () => {
+    sessionStorage.setItem('transactions.labelsFilter', '[4]')
+    mockList({ rows })
+    vi.mocked(api.postJson).mockResolvedValue({ updated: 3, ids: [5, 6, 7] })
+    renderPage()
+    await screen.findByText('M5')
+    expect(lastListQuery()).toEqual({ currency: 'CAD', labels: '4' })
+    await applyToAll(3)
+    await waitFor(() =>
+      expect(api.postJson).toHaveBeenCalledWith(
+        '/api/transactions/bulk-patch-filter',
+        expect.objectContaining({ filter: { currency: 'CAD', labels: '4' } }),
+      ),
+    )
+  })
+
+  it('shows why the server refused and reloads the list when the count is stale', async () => {
+    mockList({ rows })
+    vi.mocked(api.postJson).mockRejectedValue(
+      new api.ApiError('This filter now matches 4 transactions, not the 3 you confirmed.', 409, '/x', null),
+    )
+    renderPage()
+    await screen.findByText('M5')
+    await applyToAll(3)
+    expect(await screen.findByText(/now matches 4 transactions/)).toBeInTheDocument()
+    const listCalls = () =>
+      vi.mocked(api.getJson).mock.calls.filter((c) => String(c[0]).startsWith('/api/transactions?')).length
+    await waitFor(() => expect(listCalls()).toBe(2))
+  })
+
+  it('cannot be clicked while a changed filter is still loading', async () => {
+    mockList({ rows })
+    renderPage()
+    await screen.findByText('M5')
+    await userEvent.click(screen.getByLabelText(/mark reviewed/i))
+    vi.mocked(api.getJson).mockImplementation(() => new Promise(() => {}))
+    await userEvent.click(screen.getByRole('button', { name: /^pending$/i }))
+    expect(screen.getByRole('button', { name: 'Apply to all 3 matching' })).toBeDisabled()
+  })
+
+  it('drops rows from the selection once they leave the list', async () => {
+    mockList({ rows })
+    vi.mocked(api.patchJson).mockResolvedValue({})
+    vi.mocked(api.postJson).mockResolvedValue({ updated: 1 })
+    renderPage()
+    await userEvent.click(await screen.findByLabelText('Select transaction 5'))
+    await userEvent.click(screen.getByLabelText('Select transaction 6'))
+    mockList({ rows: rows.slice(1) })
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(screen.queryByText('M5')).not.toBeInTheDocument())
+    await userEvent.click(screen.getByLabelText(/mark reviewed/i))
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to selected' }))
+    await waitFor(() =>
+      expect(api.postJson).toHaveBeenCalledWith('/api/transactions/bulk-patch', {
+        ids: [6],
+        patch: { reviewFlag: false },
+      }),
+    )
+  })
+})
+
+describe('TransactionsPage bulk category (#52)', () => {
+  it('tags by id instead of sending the picker path', async () => {
+    mockList({ rows: [makeTransaction({ id: 7, merchantClean: 'M7', status: 'posted' })] })
+    vi.mocked(api.postJson).mockImplementation(async (path: string) =>
+      path === '/api/categories/resolve-path'
+        ? { id: 12, name: 'Groceries', path: 'Food / Groceries', createdIds: [] }
+        : { updated: 1, ids: [7] },
+    )
+    renderPage()
+    await userEvent.click(await screen.findByLabelText('Select transaction 7'))
+    const pick = () =>
+      fireEvent.change(screen.getByPlaceholderText('override'), { target: { value: 'Food / Groceries' } })
+    pick()
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to selected' }))
+    await waitFor(() =>
+      expect(api.postJson).toHaveBeenCalledWith('/api/transactions/bulk-patch', {
+        ids: [7],
+        patch: { categoryOverrideId: 12 },
+      }),
+    )
+    await waitFor(() => expect(screen.getByPlaceholderText('override')).toHaveValue(''))
+    pick()
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to all 1 matching' }))
+    expect(await screen.findByText(/category=Food \/ Groceries/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to 1' }))
+    await waitFor(() =>
+      expect(api.postJson).toHaveBeenCalledWith(
+        '/api/transactions/bulk-patch-filter',
+        expect.objectContaining({ patch: { categoryOverrideId: 12 } }),
+      ),
+    )
+  })
+})
+
+describe('TransactionsPage export (#56)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function stubExport(body: string, contentType: string) {
+    vi.stubGlobal('__CASHFLOW_CONFIG__', { API_BASE: 'https://api.example.test' })
+    const fetchMock = vi.fn(
+      async () => new Response(body, { status: 200, headers: { 'Content-Type': contentType } }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    URL.createObjectURL = vi.fn(() => 'blob:x')
+    URL.revokeObjectURL = vi.fn()
+    return fetchMock
+  }
+
+  it('asks the API host for the same filter as the list', async () => {
+    mockList({ rows: [makeTransaction({ id: 5, merchantClean: 'M5', status: 'posted' })] })
+    const fetchMock = stubExport('id,date\r\n5,2026-12-01\r\n', 'text/csv; charset=utf-8')
+    renderAt(LINK)
+    await screen.findByText('M5')
+    await userEvent.click(screen.getByRole('button', { name: /export transactions as csv/i }))
+    expect(await screen.findByText('Exported 1 row.')).toBeInTheDocument()
+    const url = new URL(String((fetchMock.mock.calls[0] as unknown[])[0]))
+    expect(url.origin + url.pathname).toBe('https://api.example.test/api/transactions/export')
+    expect(Object.fromEntries(url.searchParams)).toEqual(LINK_FILTER)
+  })
+
+  it('reports a failure when the response is a web page instead of a CSV', async () => {
+    mockList()
+    stubExport('<!doctype html>\n<html></html>', 'text/html')
+    renderPage()
+    await userEvent.click(await screen.findByRole('button', { name: /export transactions as csv/i }))
+    expect(await screen.findByText("Couldn't export. Try again.")).toBeInTheDocument()
+    expect(screen.queryByText(/^Exported/)).not.toBeInTheDocument()
+    expect(URL.createObjectURL).not.toHaveBeenCalled()
+  })
+})
+
+describe('TransactionsPage links from other pages (#58)', () => {
+  const costco = makeTransaction({
+    id: 5,
+    merchantClean: 'Costco',
+    status: 'posted',
+    accountId: 4,
+    account: { id: 4, name: 'Joint Visa', shortCode: null },
+  } as Partial<Transaction> & Pick<Transaction, 'id' | 'merchantClean' | 'status'>)
+
+  it.each([
+    ['merchant=Costco', { merchant: 'Costco' }, 'Merchant: Costco'],
+    ['accountId=4', { accountId: '4' }, 'Account: Joint Visa'],
+    ['category=%28uncategorized%29', { category: '(uncategorized)' }, 'Category: (uncategorized)'],
+  ])('%s filters the list and shows a chip that removes it', async (query, filter, chipLabel) => {
+    mockList({ rows: [costco] })
+    renderAt(`/transactions?${query}&currency=CAD`)
+    await waitFor(() => expect(lastListQuery()).toEqual({ ...filter, currency: 'CAD' }))
+    const chips = await screen.findByLabelText('Active filters')
+    await userEvent.click(await within(chips).findByRole('button', { name: new RegExp(escapeRegExp(chipLabel)) }))
+    await waitFor(() => expect(lastListQuery()).toEqual({ currency: 'CAD' }))
+    expect(screen.queryByText(chipLabel)).not.toBeInTheDocument()
+  })
+
+  it('a link is not narrowed by filters left over from earlier in the session', async () => {
+    sessionStorage.setItem('transactions.currency', '"CAD"')
+    sessionStorage.setItem('transactions.reviewOnly', 'true')
+    sessionStorage.setItem('transactions.category', '"Travel"')
+    mockList({ rows: [makeTransaction({ id: 9, merchantClean: 'US shop', currency: 'USD', status: 'posted' })] })
+    renderAt('/transactions?ids=9')
+    await waitFor(() => expect(lastListQuery()).toEqual({ ids: '9' }))
+    expect(await screen.findByRole('button', { name: /all currencies/i })).toBeInTheDocument()
+  })
+
+  it('Clear filters removes every filter, enrichment included', async () => {
+    mockList({ rows: [costco] })
+    renderAt('/transactions?merchant=Costco&accountId=4&autoSource=rule&ids=5')
+    await waitFor(() => expect(lastListQuery()).toMatchObject({ autoSource: 'rule' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
+    await waitFor(() => expect(lastListQuery()).toEqual({ currency: 'CAD' }))
+  })
+})
+
+describe('TransactionsPage row editing', () => {
+  const rows = [
+    makeTransaction({ id: 1, merchantClean: 'First', status: 'posted' }),
+    makeTransaction({ id: 2, merchantClean: 'Second', status: 'posted' }),
+  ]
+
+  it('keeps unsaved edits in other rows when one row is saved', async () => {
+    let list = rows
+    mockList({ rows })
+    const base = vi.mocked(api.getJson).getMockImplementation()!
+    // Like the server: every load returns fresh objects.
+    vi.mocked(api.getJson).mockImplementation(async (path: string) =>
+      path.startsWith('/api/transactions?')
+        ? { data: list.map((r) => ({ ...r })), page: 1, pageSize: 25, total: 2 }
+        : base(path),
+    )
+    vi.mocked(api.patchJson).mockImplementation(async () => {
+      list = [{ ...rows[0], pctMeOverride: 0.4 }, rows[1]]
+      return {}
+    })
+    renderPage()
+    await userEvent.type(await screen.findByLabelText(/my share override for transaction 1/i), '40.0')
+    await userEvent.type(screen.getByLabelText(/my share override for transaction 2/i), '70')
+    await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0])
+    await waitFor(() =>
+      expect(screen.getByLabelText(/my share override for transaction 1/i)).toHaveValue('40'),
+    )
+    expect(screen.getByLabelText(/my share override for transaction 2/i)).toHaveValue('70')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it('shows an error and keeps the edit when saving a row fails', async () => {
+    mockList({ rows: [rows[0]] })
+    vi.mocked(api.patchJson).mockRejectedValue(new Error('Database is down'))
+    renderPage()
+    await userEvent.type(await screen.findByLabelText(/my share override for transaction 1/i), '40')
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText('Database is down')).toBeInTheDocument()
+    expect(screen.getByLabelText(/my share override for transaction 1/i)).toHaveValue('40')
+  })
+
+  it('shows an error when clearing a multiway split fails', async () => {
+    mockList({ rows: [makeTransaction({ id: 1, merchantClean: 'First', status: 'posted', splitOverride: 'multiway' })] })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"Split is locked"}', { status: 409 })))
+    renderPage()
+    await userEvent.click(await screen.findByRole('button', { name: 'Clear split' }))
+    expect(await screen.findByText('Split is locked')).toBeInTheDocument()
+    vi.unstubAllGlobals()
+  })
+})
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
 
 function makeTransaction(
   overrides: Partial<Transaction> & Pick<Transaction, 'id' | 'merchantClean' | 'status'>,

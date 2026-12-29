@@ -29,6 +29,7 @@ import {
   Transaction,
   TransactionOrderLink,
 } from '../models';
+import { resolveHouseholdToday } from '../time/householdToday';
 import {
   memberTransaction,
   seedMemberAccount,
@@ -37,7 +38,8 @@ import {
 } from '../../test/helpers/twoMemberHousehold';
 
 const MONTH = '2026-11';
-const TODAY = new Date().toISOString().slice(0, 10);
+/** The app's today. In UTC it is already tomorrow from the evening on. */
+const TODAY = resolveHouseholdToday(null);
 
 let app: Express;
 let hh: TwoMemberHousehold;
@@ -119,14 +121,14 @@ before(async () => {
   const shared = { householdId, accountId: joint.id, createdByUserId: bob.userId, visibility: 'shared' };
   const secret = { householdId, accountId: bobCard.id, createdByUserId: bob.userId, visibility: 'private' };
   await Transaction.bulkCreate([
-    memberTransaction({ ...mine, merchantClean: 'Alice Clinic', finalCategory: 'Medical', amount: '-50.0000' }),
-    memberTransaction({ ...shared, merchantClean: 'Joint Clinic', finalCategory: 'Medical', amount: '-7.0000' }),
+    memberTransaction({ ...mine, merchantClean: 'Alice Clinic', autoCategory: 'Medical', finalCategory: 'Medical', amount: '-50.0000' }),
+    memberTransaction({ ...shared, merchantClean: 'Joint Clinic', autoCategory: 'Medical', finalCategory: 'Medical', amount: '-7.0000' }),
   ] as never);
   const secretTxn = await Transaction.create(
     memberTransaction({
       ...secret,
       merchantClean: 'SecretClinic',
-      finalCategory: 'Medical',
+      autoCategory: 'Medical', finalCategory: 'Medical',
       amount: '-1000.0000',
       notes: 'Clinic visit',
       reviewFlag: true,
@@ -254,6 +256,31 @@ describe('transactions', () => {
       const res = await hh.alice.agent.get('/api/transactions').query({ ids: bobTxnIds.join(','), ...query });
       assert.equal(res.status, 200);
       assert.deepEqual(res.body.data, []);
+    });
+  }
+
+  // These filters add conditions of their own under Op.and. The list, the
+  // export and the bulk edit share one filter, so a clause that replaced the
+  // scope would let one member rewrite the other's private rows.
+  for (const filter of [{ category: 'Medical' }, { merchant: 'SecretClinic' }, { reimbursable: 'false' }, { labels: '1' }]) {
+    test(`filter ${JSON.stringify(filter)} neither lists, exports nor edits the other member's rows`, async () => {
+      const { agent } = hh.alice;
+      const list = await agent.get('/api/transactions').query(filter);
+      assert.equal(list.status, 200);
+      assertNothingOfBobs(list.body);
+      const csv = await agent.get('/api/transactions/export').query(filter);
+      assert.equal(csv.status, 200);
+      assertNothingOfBobs(csv.text);
+
+      // The count the server itself would match, so the count check cannot be
+      // what protects the rows.
+      const before = await Transaction.findAll({ where: { id: bobTxnIds }, order: [['id', 'ASC']], raw: true });
+      const edit = await agent
+        .post('/api/transactions/bulk-patch-filter')
+        .send({ filter, patch: { notes: 'edited by Alice' }, expectedCount: list.body.total });
+      assert.equal(edit.status, 200, JSON.stringify(edit.body));
+      const after = await Transaction.findAll({ where: { id: bobTxnIds }, order: [['id', 'ASC']], raw: true });
+      assert.deepEqual(after.map((r) => r.notes), before.map((r) => r.notes));
     });
   }
 });

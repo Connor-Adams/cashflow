@@ -42,7 +42,8 @@ const SCRATCH: Scenario = {
 
 const PROJECTION: Scenario = {
   id: 3,
-  parentId: null,
+  // Last year's scenario, which this year's list does not contain.
+  parentId: 99,
   name: 'Projection 2026',
   year: 2026,
   entityId: 1,

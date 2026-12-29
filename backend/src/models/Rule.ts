@@ -124,6 +124,15 @@ export function initRule(sequelize: Sequelize): typeof Rule {
       strField: 'category', idField: 'categoryId',
       transaction: options.transaction ?? undefined,
     });
+    // `actions` repeats the category (#795). Reconciling may just have replaced a
+    // picker path with the leaf name, so keep the copy equal to the column.
+    const { category } = instance;
+    if (category != null && instance.actions?.some((a) => a.type === 'set_category' && a.payload.category !== category)) {
+      instance.set(
+        'actions',
+        instance.actions.map((a) => (a.type === 'set_category' ? { ...a, payload: { ...a.payload, category } } : a)),
+      );
+    }
   });
   return Rule;
 }

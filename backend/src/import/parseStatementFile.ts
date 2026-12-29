@@ -7,6 +7,7 @@ import { inferCsvDateOrdering, mapCsvRow } from './mapRow';
 import { resolveProfileIdForImport } from './inferProfile';
 import { normalizeMerchant } from './normalizeMerchant';
 import { normalizeSourceRef } from './normalizeSourceRef';
+import { pairWithFeedRows } from './provisionalPromotion';
 import { parseDateFlexible } from './parseDateFlexible';
 import { hashContent, rowFingerprint, stableFingerprint } from './fingerprint';
 import { saveStatementPreview } from './statementPreviewStore';
@@ -17,6 +18,7 @@ import { parseWsInvestRow, type WsRow } from './wealthsimpleInvestParse';
 import {
   parseActivitiesExportRow,
   isActivitiesExportHeaders,
+  WS_ACTIVITIES_EXPORT_PROFILE,
   isAsOfFooterRow,
   type WsActivitiesExportRow,
 } from './wealthsimpleActivitiesExportParse';
@@ -391,11 +393,18 @@ export function txnDupKey(r: TxnDupKeyFields): string {
   return `${r.date}|${Number(r.amount)}|${r.currency}|${r.merchantRaw}`;
 }
 
-function isTxnDuplicate(newRef: string | null, existingRefs: Array<string | null>): boolean {
-  if (existingRefs.length === 0) return false;
-  if (existingRefs.includes(newRef)) return true;
-  if (newRef == null) return existingRefs.some((er) => er != null);
-  return existingRefs.some((er) => er == null);
+/**
+ * Take the stored row this preview row would match, or null when there is none
+ * left: the commit lets one stored row absorb one incoming row, so the preview
+ * must not flag two repeats against a single stored one. An equal reference
+ * wins over a missing one, as in `findExistingForDedup`.
+ */
+function claimStoredRef(newRef: string | null, storedRefs: Array<string | null>): boolean {
+  let at = storedRefs.indexOf(newRef);
+  if (at === -1) at = storedRefs.findIndex((ref) => newRef == null || ref == null);
+  if (at === -1) return false;
+  storedRefs.splice(at, 1);
+  return true;
 }
 
 async function markDuplicates(preview: Omit<StatementPreview, 'previewToken'>): Promise<void> {
@@ -409,6 +418,7 @@ async function markDuplicates(preview: Omit<StatementPreview, 'previewToken'>): 
     ? await Transaction.findAll({
         where: {
           accountId: preview.accountId,
+          sourceTier: { [Op.ne]: 'provisional' },
           [Op.or]: txnKeys,
         },
         attributes: ['date', 'amount', 'currency', 'merchantRaw', 'sourceReference'],
@@ -422,9 +432,15 @@ async function markDuplicates(preview: Omit<StatementPreview, 'previewToken'>): 
     txnIndex.set(k, list);
   }
   preview.transactions.forEach((r) => {
-    const existingRefs = txnIndex.get(txnDupKey(r)) ?? [];
-    r.duplicate = isTxnDuplicate(normalizeSourceRef(r.sourceReference), existingRefs);
+    const storedRefs = txnIndex.get(txnDupKey(r)) ?? [];
+    r.duplicate = claimStoredRef(normalizeSourceRef(r.sourceReference), storedRefs);
   });
+  // A line that will take over a SimpleFIN row is not a new transaction either.
+  const { pairs } = await pairWithFeedRows(
+    preview.accountId,
+    new Map([...preview.transactions.entries()].filter(([, r]) => !r.duplicate)),
+  );
+  for (const { statement } of pairs) preview.transactions[statement.index].duplicate = true;
 
   const [acts, holds] = await Promise.all([
     InvestmentActivity.findAll({
@@ -583,11 +599,22 @@ export async function parseStatementFile(opts: {
           },
         });
       });
+      // The "As of" footer has no account id.
+      const coveredIds = [
+        ...new Set(records.map((r) => String(r['account_id'] ?? '').trim()).filter(Boolean)),
+      ];
+      if (nonMatchingAccount > 0 && base.investmentActivities.length + skippedCashSide === 0) {
+        return {
+          ok: false,
+          error:
+            `Nothing in this file belongs to ${account.name}. It covers ${coveredIds.join(', ')}. ` +
+            "Pick one of those accounts, or set this account's short code to its Wealthsimple id.",
+        };
+      }
       if (nonMatchingAccount > 0) {
         base.warnings.push(
-          `Filtered ${nonMatchingAccount} row(s) for other accounts (file covers ${
-            new Set(records.map((r) => String(r['account_id'] ?? ''))).size
-          } accounts; upload one file per account).`,
+          `Left out ${nonMatchingAccount} row(s) for other accounts. This file covers ` +
+            `${coveredIds.length} accounts: import it again for each of the others.`,
         );
       }
       if (skippedCashSide > 0) {
@@ -598,7 +625,7 @@ export async function parseStatementFile(opts: {
       const preview = {
         ...base,
         usedParser: 'csv' as const,
-        usedProfileId: 'wealthsimple_activities_export',
+        usedProfileId: WS_ACTIVITIES_EXPORT_PROFILE,
         profileInferred: true,
         headers,
         rows: previewRows,

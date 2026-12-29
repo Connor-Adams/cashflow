@@ -31,6 +31,7 @@
  * rewrites the accumulated carry.
  */
 import { Op, type WhereOptions } from 'sequelize';
+import { visibleToViewer } from '../auth/scope';
 import { Account, BudgetExclusion, Transaction } from '../models';
 import type {
   BudgetTargetPeriod,
@@ -210,9 +211,18 @@ export async function loadBudgetSpend(args: {
   tree: CategoryTree;
   now?: Date;
   maxLookbackPeriods?: number;
+  /**
+   * Count only the transactions this user may see: shared ones and their own.
+   * A 'personal', 'partner' or 'business' budget otherwise sums every member's
+   * private rows, so leave it out only for a superadmin.
+   */
+  viewerUserId?: number;
 }): Promise<BudgetSpendResult> {
-  const { budget, tree } = args;
-  const householdScope = { householdId: budget.householdId };
+  const { budget, tree, viewerUserId } = args;
+  const householdScope: WhereOptions = {
+    householdId: budget.householdId,
+    ...visibleToViewer(viewerUserId, 'createdByUserId'),
+  } as WhereOptions;
   const now = args.now ?? new Date();
   const bounds = currentPeriodBounds(budget.period, now);
 
@@ -384,8 +394,10 @@ export type BudgetStatusItem = ProgressItem & {
 export async function loadBudgetStatuses(args: {
   budgets: BudgetSpendInput[];
   now?: Date;
+  /** See {@link loadBudgetSpend}. */
+  viewerUserId?: number;
 }): Promise<BudgetStatusItem[]> {
-  const { budgets } = args;
+  const { budgets, viewerUserId } = args;
   if (budgets.length === 0) return [];
   const now = args.now ?? new Date();
 
@@ -406,6 +418,7 @@ export async function loadBudgetStatuses(args: {
         budget,
         tree: treeByHousehold.get(budget.householdId)!,
         now,
+        viewerUserId,
       });
       const elapsed = periodElapsedPercent(now, bounds);
       return {

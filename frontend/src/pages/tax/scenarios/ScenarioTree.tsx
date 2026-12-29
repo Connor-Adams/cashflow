@@ -32,9 +32,12 @@ const KIND_LABEL: Record<Scenario['kind'], string | null> = {
 };
 
 function buildTree(scenarios: Scenario[]): TreeNode[] {
+  const listed = new Set(scenarios.map((s) => s.id));
   const byParent = new Map<number | null, Scenario[]>();
   for (const s of scenarios) {
-    const key = s.parentId;
+    // A projection's parent belongs to the year before and is not in this list.
+    // It is a root here, or it would not be shown at all.
+    const key = s.parentId !== null && listed.has(s.parentId) ? s.parentId : null;
     const arr = byParent.get(key) ?? [];
     arr.push(s);
     byParent.set(key, arr);

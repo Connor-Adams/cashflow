@@ -1,7 +1,7 @@
 /**
- * What the number on the Personal T1 tab actually is.
+ * What the number on the Personal T1 and Corp T2 tabs actually is.
  *
- * A scenario's `kind` decides which question its total answers, and the tab used
+ * A scenario's `kind` decides which question its total answers, and the tabs used
  * to auto-select the most-recently-created non-baseline scenario. In prod that was
  * a `projection_root`, which `resolveScenario` routes through
  * `projectPersonalFactsFromPrevYear` — the prior year scaled by inflation, with no
@@ -35,16 +35,14 @@ export interface Provenance {
 }
 
 export function describeProvenance(scenario: Scenario): Provenance {
-  switch (scenario.kind) {
-    case 'baseline':
-      return { label: 'Actuals', caveat: null, isProjection: false };
-    case 'projection_root':
-      return {
-        label: `Projection from ${scenario.year - 1}`,
-        caveat: `Contains no transactions from ${scenario.year}.`,
-        isProjection: true,
-      };
-    default:
-      return { label: 'Actuals + overrides', caveat: null, isProjection: false };
+  if (scenario.kind === 'projection_root') {
+    return {
+      label: `Projection from ${scenario.year - 1}`,
+      caveat: `Contains no transactions from ${scenario.year}.`,
+      isProjection: true,
+    };
   }
+  // The tabs open on the baseline, so edits land on it unless the user forks first.
+  const isActuals = scenario.kind === 'baseline' && Object.keys(scenario.overrides).length === 0;
+  return { label: isActuals ? 'Actuals' : 'Actuals + overrides', caveat: null, isProjection: false };
 }

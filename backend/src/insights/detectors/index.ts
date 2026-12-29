@@ -34,13 +34,15 @@ export type DetectorTransaction = {
   receiptCount: number;
 };
 
-export type DetectorSettlement = {
+/** What one contact owes in one currency, after split spend AND settlements. */
+export type DetectorPartnerBalance = {
   contactId: number;
   contactName: string;
-  direction: 'i_paid_partner' | 'partner_paid_me';
   currency: string;
-  /** Settlements are always stored positive — direction encodes the sign. */
-  amount: number;
+  /** Positive = the contact owes me, negative = I owe them (`partnerMath`). */
+  net: number;
+  /** The non-shared split transactions the balance includes. */
+  privateTransactionIds: number[];
 };
 
 export type DetectedInsight = {
@@ -102,10 +104,13 @@ function formatCurrency(amount: number, currency: string): string {
   return `${amount.toFixed(2)} ${currency}`;
 }
 
-/** Cap on contributing-transaction-id lists embedded in metadata, so a
- *  merchant/category with a huge number of matching rows doesn't bloat the
- *  stored payload. Callers also emit a `*Total` count alongside the capped
- *  list so the UI can render "and N more" instead of silently truncating. */
+/** Cap on the contributing-transaction-id lists the UI renders as links.
+ *  Callers also emit a `*Total` count alongside the capped list so the UI can
+ *  render "and N more" instead of silently truncating.
+ *
+ *  Never cap `metadata.transactionIds`: that list decides who may read the
+ *  insight (`insights/visibility.ts`), so it must name EVERY transaction the
+ *  finding was computed from, comparison months included. */
 const MAX_METADATA_IDS = 20;
 
 function capIds(ids: number[]): { ids: number[]; total: number } {
@@ -190,40 +195,61 @@ export function detectDuplicateTransactions(
   return out;
 }
 
-// ---- detectMerchantSpendSpike ------------------------------------------
+// ---- spend spikes (shared by merchant and category) --------------------
 
 const SPIKE_HISTORY_MONTHS = 3;
-export const SPIKE_MULT = 2; // current > 2× prior avg
-export const SPIKE_MIN_CURRENT = 100;
 
-export function detectMerchantSpendSpike(
+type SpendSpike = {
+  /** The merchant or category, spelled as on its first transaction. */
+  name: string;
+  currency: string;
+  multiplier: number;
+  /** "Spent X ... vs Y/mo average over the prior N month(s)" ready to quote. */
+  summary: (where: string) => string;
+  /** The metadata both detectors store, minus the name of the group. */
+  metadata: Record<string, unknown>;
+};
+
+type SpikeBucket = {
+  name: string;
+  currency: string;
+  current: number;
+  currentIds: number[];
+  priorIds: number[];
+  priorByMonth: Map<string, number>;
+};
+
+/**
+ * Spend of this month and the prior ones, grouped by `nameOf` and currency. A
+ * `null` or empty name is skipped.
+ */
+function spikeBuckets(
   rows: DetectorTransaction[],
-  opts: DetectorOptions,
-): DetectedInsight[] {
-  const currentKey = currentMonthKey(opts.now);
-  const priorKeys = new Set(priorMonthKeys(opts.now, SPIKE_HISTORY_MONTHS));
-
-  type Bucket = {
-    merchant: string;
-    currency: string;
-    current: number;
-    currentIds: number[];
-    priorByMonth: Map<string, number>;
-  };
-  const buckets = new Map<string, Bucket>();
+  now: Date,
+  nameOf: (row: DetectorTransaction) => string | null,
+): SpikeBucket[] {
+  const currentMonth = currentMonthKey(now);
+  const priorKeys = new Set(priorMonthKeys(now, SPIKE_HISTORY_MONTHS));
+  const buckets = new Map<string, SpikeBucket>();
 
   for (const row of rows) {
     if (row.amount >= 0) continue;
-    const merch = row.merchantClean.trim();
-    if (!merch) continue;
+    const name = nameOf(row);
+    if (!name) continue;
     const month = monthKey(row.date);
-    const isCurrent = month === currentKey;
-    const isPrior = priorKeys.has(month);
-    if (!isCurrent && !isPrior) continue;
-    const key = `${row.currency}|${merch.toLowerCase()}`;
+    const isCurrent = month === currentMonth;
+    if (!isCurrent && !priorKeys.has(month)) continue;
+    const key = `${row.currency}|${name.toLowerCase()}`;
     let bucket = buckets.get(key);
     if (!bucket) {
-      bucket = { merchant: merch, currency: row.currency, current: 0, currentIds: [], priorByMonth: new Map() };
+      bucket = {
+        name,
+        currency: row.currency,
+        current: 0,
+        currentIds: [],
+        priorIds: [],
+        priorByMonth: new Map(),
+      };
       buckets.set(key, bucket);
     }
     const absAmt = Math.abs(row.amount);
@@ -231,45 +257,85 @@ export function detectMerchantSpendSpike(
       bucket.current += absAmt;
       bucket.currentIds.push(row.id);
     } else {
+      bucket.priorIds.push(row.id);
       bucket.priorByMonth.set(month, (bucket.priorByMonth.get(month) ?? 0) + absAmt);
     }
   }
+  return [...buckets.values()];
+}
 
-  const out: DetectedInsight[] = [];
-  for (const bucket of buckets.values()) {
-    if (bucket.current < SPIKE_MIN_CURRENT) continue;
-    if (bucket.priorByMonth.size === 0) continue;
-    let priorSum = 0;
-    for (const v of bucket.priorByMonth.values()) priorSum += v;
-    const priorAvg = priorSum / bucket.priorByMonth.size;
-    if (priorAvg <= 0) continue;
-    if (bucket.current <= SPIKE_MULT * priorAvg) continue;
-    const multiplier = bucket.current / priorAvg;
-    const severity: InsightSeverity = multiplier >= 4 ? 'critical' : 'warning';
-    const cappedCurrentIds = capIds(bucket.currentIds);
+/**
+ * The groups that reached `minCurrent` this month AND more than `multiplier`
+ * times their average over the prior months that had any spend.
+ */
+function findSpendSpikes(
+  rows: DetectorTransaction[],
+  now: Date,
+  threshold: { multiplier: number; minCurrent: number },
+  nameOf: (row: DetectorTransaction) => string | null,
+): SpendSpike[] {
+  const currentMonth = currentMonthKey(now);
+  const out: SpendSpike[] = [];
+  for (const bucket of spikeBuckets(rows, now, nameOf)) {
+    const { name, currency, current, currentIds, priorIds, priorByMonth } = bucket;
+    if (current < threshold.minCurrent || priorByMonth.size === 0) continue;
+    const priorSum = [...priorByMonth.values()].reduce((sum, v) => sum + v, 0);
+    const priorAvg = priorSum / priorByMonth.size;
+    if (priorAvg <= 0 || current <= threshold.multiplier * priorAvg) continue;
+    const multiplier = current / priorAvg;
+    const cappedCurrentIds = capIds(currentIds);
     out.push({
-      type: 'merchant_spend_spike',
-      severity,
-      title: `Spending up at ${bucket.merchant}`,
-      description: `Spent ${formatCurrency(bucket.current, bucket.currency)} at ${bucket.merchant} this month vs ${formatCurrency(priorAvg, bucket.currency)}/mo average over the prior ${bucket.priorByMonth.size} month(s).`,
-      entityType: null,
-      entityId: null,
-      fingerprint: `spike:${bucket.currency}:${bucket.merchant.toLowerCase()}:${currentKey}`,
+      name,
+      currency,
+      multiplier,
+      summary: (where) =>
+        `Spent ${formatCurrency(current, currency)} ${where} this month vs ${formatCurrency(priorAvg, currency)}/mo average over the prior ${priorByMonth.size} month(s).`,
       metadata: {
-        merchant: bucket.merchant,
-        currency: bucket.currency,
-        currentMonth: currentKey,
-        currentAmount: bucket.current,
+        currency,
+        currentMonth,
+        currentAmount: current,
         priorAvg,
         multiplier,
-        priorMonths: priorMonthsArray(bucket.priorByMonth),
+        priorMonths: priorMonthsArray(priorByMonth),
+        transactionIds: [...currentIds, ...priorIds],
         currentIds: cappedCurrentIds.ids,
         currentIdsTotal: cappedCurrentIds.total,
-        threshold: { multiplier: SPIKE_MULT, minCurrent: SPIKE_MIN_CURRENT },
+        threshold,
       },
     });
   }
   return out;
+}
+
+/** 4x the average or more is critical. */
+function spikeSeverity(multiplier: number): InsightSeverity {
+  return multiplier >= 4 ? 'critical' : 'warning';
+}
+
+// ---- detectMerchantSpendSpike ------------------------------------------
+
+export const SPIKE_MULT = 2; // current > 2× prior avg
+export const SPIKE_MIN_CURRENT = 100;
+
+export function detectMerchantSpendSpike(
+  rows: DetectorTransaction[],
+  opts: DetectorOptions,
+): DetectedInsight[] {
+  return findSpendSpikes(
+    rows,
+    opts.now,
+    { multiplier: SPIKE_MULT, minCurrent: SPIKE_MIN_CURRENT },
+    (row) => row.merchantClean.trim(),
+  ).map((spike) => ({
+    type: 'merchant_spend_spike',
+    severity: spikeSeverity(spike.multiplier),
+    title: `Spending up at ${spike.name}`,
+    description: spike.summary(`at ${spike.name}`),
+    entityType: null,
+    entityId: null,
+    fingerprint: `spike:${spike.currency}:${spike.name.toLowerCase()}:${currentMonthKey(opts.now)}`,
+    metadata: { merchant: spike.name, ...spike.metadata },
+  }));
 }
 
 // ---- detectRecurringIncrease -------------------------------------------
@@ -368,6 +434,7 @@ export function detectRecurringIncrease(
         priorAmount: priorAvg,
         currentAmount: currentBucket.sum,
         currentMonth: currentKey,
+        transactionIds: [...bucket.byMonth.values()].flatMap((m) => m.ids),
         supportingTransactionIds: cappedCurrentIds.ids,
         supportingTransactionIdsTotal: cappedCurrentIds.total,
         priorMonths,
@@ -421,7 +488,6 @@ export function detectMissingReceipt(
 
 // ---- detectUnusualCategorySpend ----------------------------------------
 
-const CATEGORY_HISTORY_MONTHS = 3;
 export const CATEGORY_MULT = 2;
 export const CATEGORY_MIN_CURRENT = 100;
 
@@ -429,80 +495,21 @@ export function detectUnusualCategorySpend(
   rows: DetectorTransaction[],
   opts: DetectorOptions,
 ): DetectedInsight[] {
-  const currentKey = currentMonthKey(opts.now);
-  const priorKeys = new Set(priorMonthKeys(opts.now, CATEGORY_HISTORY_MONTHS));
-
-  type Bucket = {
-    category: string;
-    currency: string;
-    current: number;
-    currentIds: number[];
-    priorByMonth: Map<string, number>;
-  };
-  const buckets = new Map<string, Bucket>();
-
-  for (const row of rows) {
-    if (row.amount >= 0) continue;
-    if (!row.finalCategory) continue;
-    const month = monthKey(row.date);
-    const isCurrent = month === currentKey;
-    const isPrior = priorKeys.has(month);
-    if (!isCurrent && !isPrior) continue;
-    const key = `${row.currency}|${row.finalCategory.toLowerCase()}`;
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = {
-        category: row.finalCategory,
-        currency: row.currency,
-        current: 0,
-        currentIds: [],
-        priorByMonth: new Map(),
-      };
-      buckets.set(key, bucket);
-    }
-    const absAmt = Math.abs(row.amount);
-    if (isCurrent) {
-      bucket.current += absAmt;
-      bucket.currentIds.push(row.id);
-    } else {
-      bucket.priorByMonth.set(month, (bucket.priorByMonth.get(month) ?? 0) + absAmt);
-    }
-  }
-
-  const out: DetectedInsight[] = [];
-  for (const bucket of buckets.values()) {
-    if (bucket.current < CATEGORY_MIN_CURRENT) continue;
-    if (bucket.priorByMonth.size === 0) continue;
-    let priorSum = 0;
-    for (const v of bucket.priorByMonth.values()) priorSum += v;
-    const priorAvg = priorSum / bucket.priorByMonth.size;
-    if (priorAvg <= 0) continue;
-    if (bucket.current <= CATEGORY_MULT * priorAvg) continue;
-    const multiplier = bucket.current / priorAvg;
-    const cappedCurrentIds = capIds(bucket.currentIds);
-    out.push({
-      type: 'unusual_category_spend',
-      severity: multiplier >= 4 ? 'critical' : 'warning',
-      title: `Unusual ${bucket.category} spend this month`,
-      description: `Spent ${formatCurrency(bucket.current, bucket.currency)} on ${bucket.category} this month vs ${formatCurrency(priorAvg, bucket.currency)}/mo average over the prior ${bucket.priorByMonth.size} month(s).`,
-      entityType: null,
-      entityId: null,
-      fingerprint: `category-spike:${bucket.currency}:${bucket.category.toLowerCase()}:${currentKey}`,
-      metadata: {
-        category: bucket.category,
-        currency: bucket.currency,
-        currentMonth: currentKey,
-        currentAmount: bucket.current,
-        priorAvg,
-        multiplier,
-        priorMonths: priorMonthsArray(bucket.priorByMonth),
-        currentIds: cappedCurrentIds.ids,
-        currentIdsTotal: cappedCurrentIds.total,
-        threshold: { multiplier: CATEGORY_MULT, minCurrent: CATEGORY_MIN_CURRENT },
-      },
-    });
-  }
-  return out;
+  return findSpendSpikes(
+    rows,
+    opts.now,
+    { multiplier: CATEGORY_MULT, minCurrent: CATEGORY_MIN_CURRENT },
+    (row) => row.finalCategory,
+  ).map((spike) => ({
+    type: 'unusual_category_spend',
+    severity: spikeSeverity(spike.multiplier),
+    title: `Unusual ${spike.name} spend this month`,
+    description: spike.summary(`on ${spike.name}`),
+    entityType: null,
+    entityId: null,
+    fingerprint: `category-spike:${spike.currency}:${spike.name.toLowerCase()}:${currentMonthKey(opts.now)}`,
+    metadata: { category: spike.name, ...spike.metadata },
+  }));
 }
 
 // ---- detectCashRunwayLow -----------------------------------------------
@@ -511,7 +518,7 @@ export function detectUnusualCategorySpend(
  * One day of the projected cash-balance series the forecast engine produces
  * (`buildForecast().dailyPoints`). The orchestrator computes this per currency
  * and passes it in as plain rows so the detector stays DB-free — mirroring how
- * `loadTransactions`/`loadSettlements` shape DB data into detector inputs.
+ * `loadTransactions`/`loadPartnerBalances` shape DB data into detector inputs.
  */
 export type DetectorRunwayPoint = {
   /** ISO YYYY-MM-DD. */
@@ -635,7 +642,7 @@ export function detectCategoryTrend(
   const windowSet = new Set(windowKeys);
   const windowEndKey = windowKeys[windowKeys.length - 1];
 
-  type Bucket = { category: string; currency: string; byMonth: Map<string, number> };
+  type Bucket = { category: string; currency: string; ids: number[]; byMonth: Map<string, number> };
   const buckets = new Map<string, Bucket>();
 
   for (const row of rows) {
@@ -646,9 +653,10 @@ export function detectCategoryTrend(
     const key = `${row.currency}|${row.finalCategory.toLowerCase()}`;
     let bucket = buckets.get(key);
     if (!bucket) {
-      bucket = { category: row.finalCategory, currency: row.currency, byMonth: new Map() };
+      bucket = { category: row.finalCategory, currency: row.currency, ids: [], byMonth: new Map() };
       buckets.set(key, bucket);
     }
+    bucket.ids.push(row.id);
     bucket.byMonth.set(month, (bucket.byMonth.get(month) ?? 0) + Math.abs(row.amount));
   }
 
@@ -707,6 +715,7 @@ export function detectCategoryTrend(
         category: bucket.category,
         currency: bucket.currency,
         windowEndMonth: windowEndKey,
+        transactionIds: bucket.ids,
         monthlyTotals: series,
         risePct: pct,
         slope,
@@ -726,49 +735,41 @@ export function detectCategoryTrend(
 export const SETTLEMENT_MIN_NET = 100;
 export const SETTLEMENT_CRITICAL_NET = 1000;
 
+/**
+ * Flags a partner balance that is large enough to be worth settling.
+ *
+ * Takes the real balance (split spend net of settlements), never settlement
+ * rows on their own: a payment that squares a debt is not itself a debt.
+ */
 export function detectSettlementImbalance(
-  rows: DetectorSettlement[],
+  balances: DetectorPartnerBalance[],
 ): DetectedInsight[] {
-  type Bucket = { contactId: number; contactName: string; currency: string; net: number };
-  const buckets = new Map<string, Bucket>();
-  for (const row of rows) {
-    const key = `${row.contactId}|${row.currency}`;
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = {
-        contactId: row.contactId,
-        contactName: row.contactName,
-        currency: row.currency,
-        net: 0,
-      };
-      buckets.set(key, bucket);
-    }
-    const signed = row.direction === 'i_paid_partner' ? row.amount : -row.amount;
-    bucket.net += signed;
-  }
   const out: DetectedInsight[] = [];
-  for (const bucket of buckets.values()) {
-    const absNet = Math.abs(bucket.net);
+  for (const balance of balances) {
+    const absNet = Math.abs(balance.net);
     if (absNet < SETTLEMENT_MIN_NET) continue;
-    const direction = bucket.net > 0 ? 'partner_owes_you' : 'you_owe_partner';
+    const direction = balance.net > 0 ? 'partner_owes_you' : 'you_owe_partner';
     const severity: InsightSeverity = absNet >= SETTLEMENT_CRITICAL_NET ? 'critical' : 'warning';
     const phrase = direction === 'partner_owes_you'
-      ? `${bucket.contactName} owes you ${formatCurrency(absNet, bucket.currency)} net`
-      : `You owe ${bucket.contactName} ${formatCurrency(absNet, bucket.currency)} net`;
+      ? `${balance.contactName} owes you ${formatCurrency(absNet, balance.currency)} net`
+      : `You owe ${balance.contactName} ${formatCurrency(absNet, balance.currency)} net`;
     out.push({
       type: 'settlement_imbalance',
       severity,
-      title: `Settlement imbalance with ${bucket.contactName}`,
+      title: `Settlement imbalance with ${balance.contactName}`,
       description: `${phrase}. Review your partner settlements to record the offsetting payment.`,
       entityType: 'contact',
-      entityId: bucket.contactId,
-      fingerprint: `settlement:${bucket.contactId}:${bucket.currency}`,
+      entityId: balance.contactId,
+      fingerprint: `settlement:${balance.contactId}:${balance.currency}`,
       metadata: {
-        contactId: bucket.contactId,
-        contactName: bucket.contactName,
-        currency: bucket.currency,
+        contactId: balance.contactId,
+        contactName: balance.contactName,
+        currency: balance.currency,
         netAmount: absNet,
         direction,
+        // Only the private splits, not every split ever made: they alone
+        // decide who may read this, and the balance covers all history.
+        transactionIds: balance.privateTransactionIds,
         threshold: { minNet: SETTLEMENT_MIN_NET, criticalNet: SETTLEMENT_CRITICAL_NET },
       },
     });

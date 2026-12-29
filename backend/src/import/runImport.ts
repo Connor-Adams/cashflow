@@ -11,13 +11,10 @@ import {
 } from '../models';
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { upsertAccountCardIdentifier } from '../models/AccountCardIdentifier';
-import {
-  hashContent,
-  rowFingerprint,
-  stableFingerprint,
-  stableIdentityFingerprint,
-} from './fingerprint';
-import { findExistingForDedup, nearDuplicateWarnings } from './dedupExisting';
+import { hashContent, rowFingerprint, stableFingerprint } from './fingerprint';
+import { DROPPED_REPEATS_NOTE, findDroppedRepeats } from './droppedRepeats';
+import { findPriorImports, importedElsewhereWarnings, openImportRun } from './importRun';
+import { planCashRows } from './planCashRows';
 import { loadAllRules } from './applyRules';
 import { resolveProfileIdForImport } from './inferProfile';
 import { parseCsvRecords } from './csvParse';
@@ -34,6 +31,7 @@ import {
   commitStatementImport,
   findOrCreateSecurity,
 } from './commitStatementImport';
+import { isActivitiesExportHeaders } from './wealthsimpleActivitiesExportParse';
 import { parseWsHoldingsCsv } from './wealthsimpleHoldingsParse';
 import { wsRecordsHaveSecurityActivity } from './wealthsimpleInvestParse';
 import { assertUnderRoot } from './pathUtils';
@@ -151,6 +149,55 @@ export type ImportCsvFileOpts = {
 };
 
 /**
+ * Import a file that only `parseStatementFile` can read (a PDF, a Wealthsimple
+ * activities export) through the statement commit path.
+ *
+ * TODO(import-pdf-audit-gap): commitStatementImport is called without a
+ * try/catch, so if it throws (a DB error, a constraint violation) no
+ * ImportHistory record is written. Only parser errors leave a 'failed' one.
+ * Fix: catch, write a 'failed' ImportHistory, rethrow.
+ */
+async function importThroughStatementParser(
+  opts: ImportCsvFileOpts,
+  file: {
+    fileName: string;
+    contentHash: string;
+    accountId: number;
+    alreadyImported: boolean;
+    failure: { batchLabel: string; reason: string };
+  },
+): Promise<Record<string, unknown>> {
+  const { fileName, contentHash, accountId, alreadyImported, failure } = file;
+  const parsed = await parseStatementFile({
+    buffer: opts.buffer,
+    fileName,
+    accountId,
+    batchLabel: opts.batchLabel,
+    householdId: opts.householdId,
+  });
+  if ('error' in parsed) {
+    // Write an audit record so import history reflects the failure (mirrors CSV parse-failure path).
+    await ImportHistory.create({
+      fileName,
+      filePathSafe: fileName,
+      contentHash,
+      batchLabel: failure.batchLabel,
+      status: 'failed',
+      rowCount: 0,
+      errorMessage: parsed.error,
+      startedAt: new Date(),
+      finishedAt: new Date(),
+      householdId: opts.householdId ?? null,
+      createdByUserId: opts.userId ?? null,
+    });
+    return { file: fileName, skipped: true, reason: failure.reason, message: parsed.error };
+  }
+  return commitStatementImport(parsed, opts.userId ?? null, opts.householdId ?? null, {
+    onlyDroppedRepeats: alreadyImported,
+  });
+}
+
+/**
  * Import one CSV from memory. Either pass `accountId` (web upload) or rely on
  * `CardName_YYYY_MM.csv` filename (folder scan).
  */
@@ -159,12 +206,13 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   const buf = opts.buffer;
   const contentHash = hashContent(buf);
 
-  const prior = await ImportHistory.findOne({
-    where: {
-      contentHash,
-      status: 'success',
-      ...(opts.householdId != null ? { householdId: opts.householdId } : {}),
-    },
+  const chosenAccountId =
+    opts.accountId != null && opts.accountId !== '' ? Number(opts.accountId) : NaN;
+  const { here: prior, elsewhere, droppableRepeats } = await findPriorImports({
+    contentHash,
+    householdId: opts.householdId,
+    accountId: Number.isNaN(chosenAccountId) ? null : chosenAccountId,
+    statuses: ['success'],
   });
   const priorRows = prior?.rowCount;
   // TODO(import-all-dups-rerun): re-importing a file whose first run dedup'd
@@ -174,65 +222,35 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   // but the audit log accumulates noise. Fix: short-circuit when prior exists
   // regardless of rowCount, or treat (status='success', rowCount=0) as
   // "already imported, nothing to do" and update prior.updatedAt instead.
-  if (prior != null && priorRows != null && priorRows > 0) {
-    return {
-      file: name,
-      skipped: true,
-      reason: 'already_imported',
-      contentHash,
-      message:
-        'This file was already imported. Change the CSV or clear duplicate import history to try again.',
-    };
-  }
+  const alreadyImported = prior != null && priorRows != null && priorRows > 0;
+  const alreadyImportedResult: Record<string, unknown> = {
+    file: name,
+    skipped: true,
+    reason: 'already_imported',
+    contentHash,
+    message:
+      'This file was already imported. Change the CSV or clear duplicate import history to try again.',
+  };
+  // The one thing a second import of a file may add is a repeat charge the first
+  // one dropped.
+  if (alreadyImported && droppableRepeats === 0) return alreadyImportedResult;
 
   // Delegate PDF files to parseStatementFile + commitStatementImport.
   // Note: /api/import/upload calls importCsvFile directly (not parseStatementFile), so PDF
   // delegation lives here rather than in the route handler or a separate entry point.
   const ext = path.extname(name).toLowerCase();
   if (ext === '.pdf') {
-    const accountIdNum =
-      opts.accountId != null && opts.accountId !== '' ? Number(opts.accountId) : NaN;
-    if (Number.isNaN(accountIdNum)) {
+    if (Number.isNaN(chosenAccountId)) {
       return { file: name, skipped: true, reason: 'invalid_account', error: 'Invalid accountId for PDF' };
     }
-    const parsed = await parseStatementFile({
-      buffer: opts.buffer,
+    const result = await importThroughStatementParser(opts, {
       fileName: name,
-      accountId: accountIdNum,
-      batchLabel: opts.batchLabel,
-      householdId: opts.householdId,
+      contentHash,
+      accountId: chosenAccountId,
+      alreadyImported,
+      failure: { batchLabel: 'pdf-parse-error', reason: 'pdf_parse_error' },
     });
-    if ('error' in parsed) {
-      // Write an audit record so import history reflects the failure (mirrors CSV parse-failure path).
-      await ImportHistory.create({
-        fileName: name,
-        filePathSafe: name,
-        contentHash,
-        batchLabel: 'pdf-parse-error',
-        status: 'failed',
-        rowCount: 0,
-        errorMessage: parsed.error,
-        startedAt: new Date(),
-        finishedAt: new Date(),
-        householdId: opts.householdId ?? null,
-        createdByUserId: opts.userId ?? null,
-      });
-      return {
-        file: name,
-        skipped: true,
-        reason: 'pdf_parse_error',
-        message: parsed.error,
-      };
-    }
-    // TODO(import-pdf-audit-gap): commitStatementImport is called without a
-    // try/catch — if it throws (e.g., DB error, constraint violation, transient
-    // failure), the function unwinds and NO ImportHistory record is written.
-    // The CSV path writes a 'failed' ImportHistory for parser errors; the PDF
-    // path only writes one for parser errors (above) but not commit-time
-    // failures. Fix: wrap in try/catch and write a 'failed' ImportHistory with
-    // batchLabel='pdf-commit-error' on throw, mirroring the parse-error path.
-    const result = await commitStatementImport(parsed, opts.userId ?? null, opts.householdId ?? null);
-    return result;
+    return alreadyImported && result.inserted === 0 ? alreadyImportedResult : result;
   }
 
   const rules = await loadAllRules(opts.householdId);
@@ -381,6 +399,19 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
     }
   }
 
+  if (isActivitiesExportHeaders(headers)) {
+    // None of the CSV profiles below fit this format, which holds trades and
+    // dividends for several accounts rather than one account's cash rows.
+    const result = await importThroughStatementParser(opts, {
+      fileName: name,
+      contentHash,
+      accountId: account.id,
+      alreadyImported,
+      failure: { batchLabel: 'parse-error', reason: 'parse_error' },
+    });
+    return alreadyImported && result.inserted === 0 ? alreadyImportedResult : result;
+  }
+
   const defaultCurrency =
     account.defaultCurrency || env.defaultCurrency || 'CAD';
 
@@ -403,69 +434,60 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   // decide how ambiguous ones ('03/04') parse instead of per-row fallback.
   const dateOrdering = inferCsvDateOrdering(records, headers, profileId);
 
-  /**
-   * Existing transaction ids the narrative-rename dedup tier may no longer
-   * claim: rows an earlier incoming row already matched, plus rows this commit
-   * inserted. That tier keys on (account, date, amount, currency) with the
-   * merchant text excluded, and the key is not unique, so without this set two
-   * incoming rows sharing it would both absorb the SAME existing row (or the
-   * second would absorb the first, freshly inserted, row) and a real cash event
-   * would be silently dropped. Same role as `excludeIds` in the investment
-   * fuzzy matcher.
-   */
-  const consumedExistingIds = new Set<number>();
-  /** Date-shifted near-misses dedup declined, one entry per incoming row. */
-  const nearDuplicates: number[][] = [];
+  const parsedRows = records.flatMap((row, i) => {
+    const mapped = mapCsvRow(row, headers, profileId, defaultCurrency, dateOrdering);
+    if ('error' in mapped) {
+      rowErrors += 1;
+      appendParseError(parseErrors, i + 1, mapped.error);
+      return [];
+    }
+    const v = mapped.value;
+    return [{ ...v, sourceRowFingerprint: rowFingerprint({ accountId: account.id, ...v }) }];
+  });
+  /** What this run wants the user to check. */
+  const planWarnings: string[] = importedElsewhereWarnings(elsewhere);
+  let mappedRows = parsedRows;
+  if (alreadyImported) {
+    mappedRows = await findDroppedRepeats(account.id, parsedRows, droppableRepeats);
+    if (mappedRows.length === 0) return alreadyImportedResult;
+    skippedDup = parsedRows.length - mappedRows.length;
+    planWarnings.push(DROPPED_REPEATS_NOTE);
+  }
+  let nearDuplicateNotes: string[] = [];
 
   await sequelize.transaction(async (t) => {
-    for (let i = 0; i < records.length; i++) {
-      const row = records[i];
-      const mapped = mapCsvRow(row, headers, profileId, defaultCurrency, dateOrdering);
-      if ('error' in mapped) {
-        rowErrors += 1;
-        appendParseError(parseErrors, i + 1, mapped.error);
-        continue;
-      }
-      const v = mapped.value;
-      const fp = rowFingerprint({
+    const history = await openImportRun(
+      {
+        fileName: name,
+        contentHash,
+        batchLabel: importBatch,
+        startedAt,
+        householdId: opts.householdId ?? account.householdId ?? null,
+        createdByUserId: opts.userId ?? account.ownerUserId ?? null,
+        // #231: structured batch metadata so the batch detail view can
+        // surface account + profile + per-stage counts without rebuilding
+        // them from the wire.
         accountId: account.id,
-        date: v.date,
-        amount: v.amount,
-        currency: v.currency,
-        merchantRaw: v.merchantRaw,
-        sourceReference: v.sourceReference,
-      });
-      const identityFp = stableIdentityFingerprint({
-        accountId: account.id,
-        date: v.date,
-        amount: v.amount,
-        currency: v.currency,
-        merchantRaw: v.merchantRaw,
-      });
-
-      const dedup = await findExistingForDedup({
-        accountId: account.id,
-        sourceIdentityFingerprint: identityFp,
-        sourceReference: normalizeSourceRef(v.sourceReference),
-        t,
-        // CSV-imported rows default to status 'posted' (see Transaction model).
-        // Threading the posted-row context lets the cross-parser merchant-drift
-        // fallback in findExistingForDedup catch a statement re-imported in a
-        // different format (CSV then PDF) where the same charge's merchantRaw is
-        // reconstructed slightly differently and flips the identity fingerprint.
-        incomingStatus: 'posted',
-        incomingDate: v.date,
-        incomingAmount: v.amount,
-        incomingCurrency: v.currency,
-        incomingMerchantRaw: v.merchantRaw,
-        consumedExistingIds,
-      });
-      if (dedup.kind !== 'no-match') {
-        consumedExistingIds.add(dedup.existingId);
+        profileId,
+        ...(alreadyImported ? { rowScope: 'repeats' as const } : {}),
+      },
+      t,
+    );
+    const plan = await planCashRows({
+      accountId: account.id,
+      rows: mappedRows,
+      sourceTier: 'authoritative',
+      importHistoryId: history.id,
+      t,
+    });
+    planWarnings.push(...plan.warnings);
+    nearDuplicateNotes = plan.nearDuplicateWarnings;
+    for (const [i, v] of mappedRows.entries()) {
+      const rowPlan = plan.rows[i];
+      if (rowPlan.action === 'skip') {
         skippedDup += 1;
         continue;
       }
-      if (dedup.nearMissCandidateIds) nearDuplicates.push(dedup.nearMissCandidateIds);
 
       // All three reads thread `t`: on Postgres an un-threaded raw query runs
       // on a separate pooled connection and cannot see rows inserted earlier
@@ -523,8 +545,8 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
         amount: v.amount,
         currency: v.currency,
         sourceReference: v.sourceReference,
-        sourceRowFingerprint: fp,
-        sourceIdentityFingerprint: identityFp,
+        sourceRowFingerprint: rowPlan.sourceRowFingerprint,
+        sourceIdentityFingerprint: rowPlan.sourceIdentityFingerprint,
       };
       const built = await buildImportedTransaction(
         cashRow,
@@ -534,6 +556,7 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
           householdId: opts.householdId ?? account.householdId ?? null,
           createdByUserId: opts.userId ?? account.ownerUserId ?? null,
           importBatch,
+          importHistoryId: history.id,
           solePartnerContactId: solePartnerId,
           accountIsCorp: accountEntity?.kind === 'corp',
         },
@@ -557,7 +580,6 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
           ),
         );
         inserted += 1;
-        consumedExistingIds.add(built.txn.id);
         const cold = coldRowFor(built, enriched, cashRow, memory);
         if (cold) coldRows.push(cold);
       } catch (e) {
@@ -578,29 +600,17 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
     const errMsg =
       rowErrors > 0 ? `${rowErrors} row(s) could not be parsed` : null;
 
-    await ImportHistory.create(
+    await history.update(
       {
-        fileName: name,
-        filePathSafe: name,
-        contentHash,
-        batchLabel: importBatch,
         status,
         rowCount: inserted,
         errorMessage: errMsg,
-        startedAt,
         finishedAt: new Date(),
-        householdId: opts.householdId ?? account.householdId ?? null,
-        createdByUserId: opts.userId ?? account.ownerUserId ?? null,
-        // #231: structured batch metadata so the batch detail view can
-        // surface account + profile + per-stage counts without rebuilding
-        // them from the wire.
-        accountId: account.id,
-        profileId,
         insertedCount: inserted,
         skippedDuplicateCount: skippedDup,
         rowErrorsCount: rowErrors,
       },
-      { transaction: t }
+      { transaction: t },
     );
   });
 
@@ -652,8 +662,8 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   // as the statement path, from the same shared builder.
   const fallbackWarnings = coldRowFallbackWarnings(embeddingMatch.summary, aiEnhanced);
   if (fallbackWarnings.length > 0) out.enrichmentWarnings = fallbackWarnings;
-  const nearDuplicateNotes = nearDuplicateWarnings(nearDuplicates);
   if (nearDuplicateNotes.length > 0) out.nearDuplicateWarnings = nearDuplicateNotes;
+  if (planWarnings.length > 0) out.warnings = planWarnings;
   if (aiEnhanced.attempted) {
     out.aiBatch = {
       coldRows: aiEnhanced.coldRowCount,
@@ -1216,6 +1226,21 @@ export async function importWsHoldingsFile(opts: {
   const accountsTouched = new Set<number>();
 
   await sequelize.transaction(async (t) => {
+    const history = await openImportRun(
+      {
+        fileName: file,
+        contentHash,
+        batchLabel: importBatch,
+        startedAt,
+        householdId: opts.householdId,
+        createdByUserId: opts.userId,
+        // #231: holdings imports target many accounts in a single batch, so no
+        // single account owns it.
+        accountId: null,
+        profileId: null,
+      },
+      t,
+    );
     for (const row of rows) {
       const account = await resolveByShortCode(row.accountShortCode);
       if (!account) {
@@ -1265,6 +1290,8 @@ export async function importWsHoldingsFile(opts: {
           row.unrealizedGainLoss == null ? null : String(row.unrealizedGainLoss);
         existing.currency = row.currency;
         existing.importBatch = importBatch;
+        // importHistoryId stays with the import that created the snapshot:
+        // rolling this one back must not delete what was there before it.
         await existing.save({ transaction: t });
         updated += 1;
       } else {
@@ -1287,6 +1314,7 @@ export async function importWsHoldingsFile(opts: {
             sourceReference: null,
             sourceRowFingerprint: fingerprint,
             importBatch,
+            importHistoryId: history.id,
           },
           { transaction: t },
         );
@@ -1295,25 +1323,14 @@ export async function importWsHoldingsFile(opts: {
       accountsTouched.add(account.id);
     }
 
-    await ImportHistory.create(
+    await history.update(
       {
-        fileName: file,
-        filePathSafe: file,
-        contentHash,
-        batchLabel: importBatch,
         status: errors.length > 0 ? 'partial' : 'success',
         rowCount: inserted + updated,
         errorMessage: errors.length > 0 ? errors.join('; ') : null,
-        startedAt,
         finishedAt: new Date(),
-        householdId: opts.householdId,
-        createdByUserId: opts.userId,
-        // #231: holdings imports target many accounts in a single batch; we
-        // capture skippedUnknownAccount as the duplicate-equivalent and
-        // leave accountId NULL because no single account owns the batch.
-        accountId: null,
-        profileId: null,
         insertedCount: inserted + updated,
+        // Rows for accounts we do not have stand in for duplicates here.
         skippedDuplicateCount: skippedUnknownAccount,
         rowErrorsCount: errors.length,
       },

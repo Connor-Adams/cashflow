@@ -131,7 +131,10 @@ export interface RuleScalarEffects {
 
 /** The split types `splitAmount` knows. Anything else falls through to 50/50 there. */
 export const SPLIT_TYPES = ['me', 'partner', 'shared'] as const;
-const VALID_SPLIT_TYPES: ReadonlySet<string> = new Set(SPLIT_TYPES);
+
+export function isSplitType(value: unknown): value is (typeof SPLIT_TYPES)[number] {
+  return (SPLIT_TYPES as readonly unknown[]).includes(value);
+}
 
 /**
  * Build the `actions` array from a rule's scalar columns — the exact mapping
@@ -256,7 +259,7 @@ export function validateActions(
       }
       case 'set_split': {
         const splitType = typeof payload.splitType === 'string' ? payload.splitType : '';
-        if (!VALID_SPLIT_TYPES.has(splitType)) {
+        if (!isSplitType(splitType)) {
           return { ok: false, error: 'INVALID_SPLIT', message: `unknown splitType "${splitType}"`, index: i };
         }
         const pctMe = payload.pctMe != null ? String(payload.pctMe) : null;

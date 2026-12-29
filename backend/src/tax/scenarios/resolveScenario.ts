@@ -2,7 +2,7 @@
 import { buildPersonalFacts } from '../builders/buildPersonalFacts';
 import { applyOverrides } from './applyOverrides';
 // projectPersonalFactsFromPrevYear is reached through a port (not imported
-// directly) to break the resolve<->project import cycle: projectPersonal imports
+// directly) to break the resolve<->project import cycle: projectPersonal reaches
 // resolveScenario, so resolveScenario must not import projectPersonal back. The
 // projector registers itself with the port at module load. See projectionPorts.ts.
 import { projectPersonalFactsViaPort } from './projectionPorts';

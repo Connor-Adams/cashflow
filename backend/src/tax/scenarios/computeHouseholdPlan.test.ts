@@ -1,14 +1,16 @@
-// backend/test/tax/scenarios/computeHouseholdPlan.test.ts
+// backend/src/tax/scenarios/computeHouseholdPlan.test.ts
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { sequelize } from '../../db';
 import { resetTestDb } from '../../../test/helpers/resetTestDb';
 import {
-  Account, Entity, Household, HouseholdPlan, Scenario, ShareholderLoan, TaxSlip, Transaction,
+  Account, Carryforward, Category, Entity, Household, HouseholdPlan, Scenario, ShareholderLoan, TaxSlip, Transaction,
 } from '../../models';
 import { D } from '../util/decimal';
 import { computeHouseholdPlan } from './computeHouseholdPlan';
-import { ensureCorpBaselineScenario } from './resolveCorpScenario';
+import { computeCorpScenario } from './computeCorpScenario';
+import { computeScenario } from './computeScenario';
+import { ensureCorpBaselineScenario, resolveCorpScenario } from './resolveCorpScenario';
 import { ensureBaselineScenario } from './resolveScenario';
 
 beforeEach(async () => {
@@ -538,4 +540,242 @@ test('manual ownerComp override wins over the dividend ledger', async () => {
   const nonEligDiv = result.integration.byShareholder[personalEntity.id]?.nonEligibleDividends;
   assert.ok(nonEligDiv, 'expected nonEligibleDividends routed to personal entity');
   assert.equal(nonEligDiv.toString(), '5000');
+});
+
+// ---------------------------------------------------------------------------
+// A corp with a linked owner, both baselines in one plan. Shared by the
+// dividend-routing and owner-compensation tests below.
+// ---------------------------------------------------------------------------
+
+async function seedOwnedCorp() {
+  const household = await Household.create({ name: 'Owned' });
+  const owner = await Entity.create({
+    householdId: household.id, kind: 'personal', legalName: 'Owner',
+    jurisdiction: 'CA-ON', fiscalYearEnd: null,
+  });
+  const corp = await Entity.create({
+    householdId: household.id, kind: 'corp', legalName: 'Opco',
+    jurisdiction: 'CA-ON', fiscalYearEnd: '12-31', ownerEntityId: owner.id,
+  });
+  const corpAccount = await Account.create({
+    name: 'Corp Chq', householdId: household.id, accountType: 'checking',
+    entityId: corp.id, taxStatus: 'non_registered', defaultCurrency: 'CAD',
+  } as never);
+  const ownerAccount = await Account.create({
+    name: 'Owner Chq', householdId: household.id, accountType: 'checking',
+    entityId: owner.id, taxStatus: 'non_registered', defaultCurrency: 'CAD',
+  } as never);
+  const plan = await HouseholdPlan.create({
+    householdId: household.id, name: 'Plan', notes: null,
+  });
+  const corpBaseline = await ensureCorpBaselineScenario(corp.id, 2025);
+  const ownerBaseline = await ensureBaselineScenario(owner.id, 2025);
+  await corpBaseline.update({ householdPlanId: plan.id });
+  await ownerBaseline.update({ householdPlanId: plan.id });
+
+  let n = 0;
+  const addTxn = (side: 'corp' | 'owner', over: Record<string, unknown>) => {
+    n += 1;
+    return Transaction.create({
+      accountId: side === 'corp' ? corpAccount.id : ownerAccount.id,
+      entityId: side === 'corp' ? corp.id : owner.id,
+      householdId: household.id, date: '2025-06-01', currency: 'CAD',
+      merchantRaw: 'Transfer', merchantClean: 'Transfer', importBatch: 'seed',
+      sourceRowFingerprint: `fp-${n}`, sourceIdentityFingerprint: `sif-${n}`,
+      ...over,
+    } as never);
+  };
+  /** A corp→owner transfer with both legs imported and linked. */
+  const addTransfer = async (
+    amount: number,
+    corpOver: Record<string, unknown> = {},
+    ownerOver: Record<string, unknown> = {},
+  ) => {
+    const out = await addTxn('corp', { amount: String(-amount), ...corpOver });
+    const inn = await addTxn('owner', { amount: String(amount), linkedTransactionId: out.id, ...ownerOver });
+    return { out, inn };
+  };
+  return { household, owner, corp, plan, corpBaseline, ownerBaseline, addTxn, addTransfer };
+}
+
+function lineOf(entry: { computed: { lines: unknown } } | undefined, code: string): string {
+  const line = (entry?.computed.lines as Array<{ code: string; amount: string }>)
+    ?.find((l) => l.code === code);
+  return D(line?.amount ?? '0').toFixed(2);
+}
+
+test('a dividend classified on both transfer legs is taxed once in a plan, as it is alone', async () => {
+  const s = await seedOwnedCorp();
+  const div = { taxTreatmentOverride: 'non_eligible_dividend' };
+  const { out, inn } = await s.addTransfer(50000, div, div);
+  await out.update({ linkedTransactionId: inn.id });
+
+  const alone = await computeScenario(s.ownerBaseline.id);
+  assert.equal(lineOf({ computed: alone.result }, 'L12010'), '57500.00');
+
+  const inPlan = await computeHouseholdPlan(s.plan.id);
+  assert.equal(lineOf(inPlan.personal[0], 'L12010'), '57500.00');
+  assert.equal(
+    D(inPlan.personal[0].computed.totals.totalPayable as string).toFixed(2),
+    D(alone.result.totals.totalPayable as string).toFixed(2),
+  );
+});
+
+test('the owner leg counts as reported however it is linked, classified or dated', async () => {
+  const s = await seedOwnedCorp();
+  const div = { taxTreatmentOverride: 'eligible_dividend' };
+  // Only the owner's row carries the link, and it settles in the next tax year.
+  await s.addTransfer(10000, div, { ...div, date: '2026-01-02' });
+  // The owner's row is classified through its category, not an override.
+  const category = await Category.create({
+    householdId: s.household.id, name: 'Dividends from Opco', taxTreatment: 'eligible_dividend',
+  } as never);
+  await s.addTransfer(20000, div, { finalCategoryId: category.id, finalCategory: category.name });
+
+  const plan = await computeHouseholdPlan(s.plan.id);
+  assert.deepEqual(Object.keys(plan.integration.byShareholder), [], 'nothing left to route');
+});
+
+test('a corp dividend whose owner leg is missing or unclassified still routes to the owner', async () => {
+  const s = await seedOwnedCorp();
+  await s.addTxn('corp', { amount: '-7000', taxTreatmentOverride: 'non_eligible_dividend' });
+  await s.addTransfer(3000, { taxTreatmentOverride: 'non_eligible_dividend' });
+
+  const plan = await computeHouseholdPlan(s.plan.id);
+  assert.equal(plan.integration.byShareholder[s.owner.id].nonEligibleDividends.toFixed(2), '10000.00');
+  assert.equal(lineOf(plan.personal[0], 'L12010'), '11500.00'); // 10,000 × 1.15, once
+});
+
+// ---------------------------------------------------------------------------
+// Owner-compensation levers reach the corporation's return, not only the T1.
+// ---------------------------------------------------------------------------
+
+function totalOf(entry: { computed: { totals: Record<string, unknown> } } | undefined, key: string): string {
+  return D(String(entry?.computed.totals[key] ?? '0')).toFixed(2);
+}
+
+/** `seedOwnedCorp` with 300,000 of revenue, and helpers to move its levers. */
+async function seedLevers(corpOverrides: Record<string, unknown> = {}) {
+  const s = await seedOwnedCorp();
+  await s.addTxn('corp', {
+    amount: '300000', txnType: 'income', merchantRaw: 'CLIENT', merchantClean: 'CLIENT',
+  });
+  const lever = (field: string, shareholderId = s.owner.id) => `ownerComp.${shareholderId}.${field}`;
+  await s.corpBaseline.update({ overrides: corpOverrides });
+  const setLevers = (levers: Record<string, unknown>) =>
+    s.corpBaseline.update({ overrides: { ...corpOverrides, ...levers } });
+  return { ...s, lever, setLevers };
+}
+
+test('salary and bonus levers are deducted on the T2 and taxed on the T1', async () => {
+  const s = await seedLevers();
+  const before = await computeHouseholdPlan(s.plan.id);
+  assert.equal(totalOf(before.corp[0], 'taxableIncome'), '300000.00');
+
+  await s.setLevers({ [s.lever('salary')]: 80000, [s.lever('bonus')]: 20000 });
+  const after = await computeHouseholdPlan(s.plan.id);
+  assert.equal(totalOf(after.corp[0], 'taxableIncome'), '200000.00');
+  assert.equal(totalOf(after.corp[0], 'netTaxPayable'), '24400.00'); // 200,000 × 12.2%
+  assert.equal(lineOf(after.personal[0], 'L10100'), '100000.00');
+
+  // The corporation's own tab shows the same return as the plan.
+  const alone = await computeCorpScenario(s.corpBaseline.id);
+  assert.equal(alone.result.totals.netTaxPayable, after.corp[0].computed.totals.netTaxPayable);
+});
+
+test('a salary lever adds to salary already paid; corp.salaryPaid is the total and is not added to', async () => {
+  const s = await seedLevers();
+  // A classified salary transfer: already on the owner's T1, already deducted.
+  await s.addTransfer(
+    30000, { taxTreatmentOverride: 'salary' }, { taxTreatmentOverride: 'salary' },
+  );
+  await s.setLevers({ [s.lever('salary')]: 50000 });
+  const added = await computeHouseholdPlan(s.plan.id);
+  assert.equal(totalOf(added.corp[0], 'taxableIncome'), '220000.00');
+  assert.equal(lineOf(added.personal[0], 'L10100'), '80000.00');
+
+  await s.setLevers({ [s.lever('salary')]: 60000, 'corp.salaryPaid': 60000 });
+  const total = await computeHouseholdPlan(s.plan.id);
+  assert.equal(totalOf(total.corp[0], 'taxableIncome'), '240000.00');
+
+  await s.setLevers({ [s.lever('salary')]: 90000, 'corp.salaryPaid': 60000 });
+  const short = await computeHouseholdPlan(s.plan.id);
+  assert.equal(totalOf(short.corp[0], 'taxableIncome'), '210000.00', 'the total cannot be below the levers');
+});
+
+test('a dividend lever triggers the refund and draws down the pools', async () => {
+  const s = await seedLevers({ 'corp.openingGrip': 100000, 'corp.openingCda': 30000 });
+  await Carryforward.create({
+    entityId: s.corp.id, kind: 'nerdtoh', asOfYear: 2024, amount: '10000',
+  } as never);
+  await s.setLevers({
+    [s.lever('eligibleDividend')]: 80000,
+    [s.lever('nonEligibleDividend')]: 20000,
+    [s.lever('capitalDividend')]: 25000,
+  });
+  const plan = await computeHouseholdPlan(s.plan.id);
+  assert.equal(totalOf(plan.corp[0], 'dividendRefund'), '7666.00'); // 20,000 × 38.33%
+  assert.equal(totalOf(plan.corp[0], 'nerdtohEnding'), '2334.00');
+  assert.equal(totalOf(plan.corp[0], 'gripEnding'), '20000.00');
+  assert.equal(totalOf(plan.corp[0], 'cdaEnding'), '5000.00');
+  assert.deepEqual(plan.integration.warnings, [], 'both pools cover what was paid');
+});
+
+test('dividends within GRIP raise no warning, whether a lever or the ledger pays them', async () => {
+  const s = await seedLevers({ 'corp.openingGrip': 50000 });
+  await s.addTxn('corp', { amount: '-40000', taxTreatmentOverride: 'eligible_dividend' });
+  const within = await computeHouseholdPlan(s.plan.id);
+  assert.equal(totalOf(within.corp[0], 'gripEnding'), '10000.00');
+  assert.deepEqual(within.integration.warnings, []);
+
+  // One more, already on the owner's T1, takes the pool past its balance.
+  const div = { taxTreatmentOverride: 'eligible_dividend' };
+  await s.addTransfer(20000, div, div);
+  const over = await computeHouseholdPlan(s.plan.id);
+  assert.equal(over.integration.warnings.length, 1);
+  assert.match(over.integration.warnings[0].message, /GRIP balance \(30000\.00\)/);
+});
+
+test('a lever replaces the ledger dividends it stands in for, on both returns', async () => {
+  const s = await seedLevers();
+  await ShareholderLoan.create({
+    entityId: s.corp.id, kind: 'dividend_credit', amount: '23000', date: '2025-06-01', description: null,
+  });
+  const div = { taxTreatmentOverride: 'non_eligible_dividend' };
+  await s.addTransfer(4000, div, div); // on the owner's T1 already, so it stays
+  await s.setLevers({ [s.lever('nonEligibleDividend')]: 5000 });
+
+  const facts = await resolveCorpScenario(s.corpBaseline.id);
+  const paid = facts.dividendsPaid.map((d) => d.amount.toFixed(2)).sort();
+  assert.deepEqual(paid, ['4000.00', '5000.00']);
+  const plan = await computeHouseholdPlan(s.plan.id);
+  assert.equal(lineOf(plan.personal[0], 'L12010'), '10350.00'); // 9,000 × 1.15
+});
+
+test("another shareholder's lever is paid by the corporation but not routed to the owner", async () => {
+  const s = await seedLevers();
+  const spouse = await Entity.create({
+    householdId: s.household.id, kind: 'personal', legalName: 'Spouse',
+    jurisdiction: 'CA-ON', fiscalYearEnd: null,
+  });
+  await s.addTxn('corp', { amount: '-7000', taxTreatmentOverride: 'non_eligible_dividend' });
+  await s.setLevers({ [s.lever('nonEligibleDividend', spouse.id)]: 5000 });
+
+  const plan = await computeHouseholdPlan(s.plan.id);
+  const { byShareholder } = plan.integration;
+  assert.equal(byShareholder[spouse.id].nonEligibleDividends.toFixed(2), '5000.00');
+  assert.equal(byShareholder[s.owner.id].nonEligibleDividends.toFixed(2), '7000.00');
+});
+
+test('a fork inherits the levers of the scenario it was forked from', async () => {
+  const s = await seedLevers();
+  await s.setLevers({ [s.lever('salary')]: 80000 });
+  await s.corpBaseline.update({ householdPlanId: null });
+  await Scenario.create({
+    parentId: s.corpBaseline.id, householdPlanId: s.plan.id, entityId: s.corp.id, year: 2025,
+    name: 'Child', kind: 'fork', overrides: {}, assumptions: {}, nextYearId: null, notes: null,
+  });
+  const plan = await computeHouseholdPlan(s.plan.id);
+  assert.equal(totalOf(plan.corp[0], 'taxableIncome'), '220000.00');
+  assert.equal(lineOf(plan.personal[0], 'L10100'), '80000.00');
 });

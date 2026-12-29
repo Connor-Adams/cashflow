@@ -26,6 +26,7 @@ type UploadResult = {
   batchLabel?: string | null
   warning?: string
   warnings?: string[]
+  nearDuplicateWarnings?: string[]
   skipped?: boolean
   reason?: string | null
   message?: string | null
@@ -41,6 +42,7 @@ type PdfBatchItem = {
   insertedInvestmentActivities: number
   insertedHoldings: number
   skippedDuplicates: number
+  warnings: string[]
   error: string | null
 }
 
@@ -103,6 +105,11 @@ function wsBundleFeedback(results: WsBundleFileResult[]) {
     title: `WS bundle: ${ok}/${results.length} imported · ${inserted} row(s)`,
     lines: [...results.slice(0, 8).map(wsBundleLine), ...warnings.slice(0, 5)],
   }
+}
+
+/** What the import did that the user should check. */
+function uploadWarnings(result: UploadResult): string[] {
+  return [...(result.warnings ?? []), ...(result.nearDuplicateWarnings ?? [])]
 }
 
 type MultiUploadResponse = { results: UploadResult[] }
@@ -358,7 +365,7 @@ export function ImportModal({
           const fb = singleImportFeedback(result, profileId)
           setFeedback({
             ...fb,
-            lines: result.parseErrors?.length ? formatParseErrorLines(result.parseErrors) : undefined,
+            lines: [...uploadWarnings(result), ...formatParseErrorLines(result.parseErrors ?? [])],
           })
           // Keep the staged file on a hard failure so the user can switch the
           // CSV profile and re-import without re-selecting it.
@@ -371,7 +378,10 @@ export function ImportModal({
           setFeedback({
             variant: 'success',
             title: `Imported ${inserted} row(s) across ${imported}/${out.results.length} file(s)`,
-            lines: out.results.slice(0, 8).map((r) => `${r.file}: ${r.skipped ? `skipped (${r.reason ?? 'unknown'})` : `${r.inserted ?? 0} row(s)`}`),
+            lines: [
+              ...out.results.slice(0, 8).map((r) => `${r.file}: ${r.skipped ? `skipped (${r.reason ?? 'unknown'})` : `${r.inserted ?? 0} row(s)`}`),
+              ...out.results.flatMap((r) => uploadWarnings(r).map((w) => `${r.file}: ${w}`)),
+            ],
           })
         }
         onCommitted()
@@ -579,6 +589,11 @@ export function ImportModal({
                     {it.fileName} → {it.accountName ?? '—'} · {it.status}
                     {it.status === 'done' ? ` (txn=${it.insertedTransactions} act=${it.insertedInvestmentActivities} hld=${it.insertedHoldings} skip=${it.skippedDuplicates})` : ''}
                     {it.error ? ` · ERR: ${it.error}` : ''}
+                    {it.warnings.map((warning) => (
+                      <span key={warning} className="block whitespace-normal text-warning">
+                        {warning}
+                      </span>
+                    ))}
                   </li>
                 ))}
               </ul>

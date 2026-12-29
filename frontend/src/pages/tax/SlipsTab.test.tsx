@@ -13,6 +13,9 @@ vi.mock('../../hooks/useTaxEntities', () => ({
 vi.mock('../../hooks/useTaxSlips', () => ({
   useTaxSlips: () => ({ slips: [], error: null, create, refresh: vi.fn() }),
 }))
+vi.mock('../../hooks/useCarryforwards', () => ({
+  useCarryforwards: () => ({ carryforwards: [], error: null, save: vi.fn(), remove: vi.fn() }),
+}))
 
 import { SlipsTab } from './SlipsTab'
 
@@ -24,7 +27,7 @@ describe('SlipsTab submit', () => {
         <SlipsTab year={2025} />
       </ToastProvider>,
     )
-    const issuer = screen.getAllByRole('textbox')[0] as HTMLInputElement
+    const issuer = screen.getByLabelText('Issuer') as HTMLInputElement
     fireEvent.change(issuer, { target: { value: 'Acme Payroll' } })
     fireEvent.click(screen.getByRole('button', { name: 'Add slip' }))
     expect(await screen.findByText('Failed to save slip')).toBeInTheDocument()

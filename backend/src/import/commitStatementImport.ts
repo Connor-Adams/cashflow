@@ -1,26 +1,27 @@
-import { Op } from 'sequelize';
 import type { Transaction as SequelizeTransaction } from 'sequelize';
 import {
   Account,
   AccountRatePeriod,
   HoldingSnapshot,
-  ImportHistory,
+  type ImportHistory,
   InvestmentActivity,
   Security,
   sequelize,
 } from '../models';
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { loadAllRules } from './applyRules';
-import { findExistingForDedup, nearDuplicateWarnings } from './dedupExisting';
+import { DROPPED_REPEATS_NOTE, findDroppedRepeats } from './droppedRepeats';
+import { findPriorImports, importedElsewhereWarnings, openImportRun, rowsSeen } from './importRun';
+import { planCashRows } from './planCashRows';
 import { normalizeSourceRef } from './normalizeSourceRef';
 import { findExistingInvestmentByFuzzyMatch } from './fuzzyDedupInvestmentActivity';
-import { stableIdentityFingerprint } from './fingerprint';
 import { findMerchantMemory } from '../ai/merchantMemory';
 import { enrichTransaction } from './enrich';
 import {
   convertIncomeActivityToAccountCurrency,
   type ConvertedActivityCurrency,
 } from './convertActivityCurrency';
+import { WS_ACTIVITIES_EXPORT_PROFILE } from './wealthsimpleActivitiesExportParse';
 import { ensureFxRate } from '../fx/bankOfCanada';
 import { assertStatementReconciles } from './reconciliationGate';
 import { captureStatementBalance } from './captureStatementBalance';
@@ -142,11 +143,14 @@ async function resolveActivityCurrencies(
   return out;
 }
 
+/** What every row this import writes carries: its display label and its id. */
+type RowSource = { importBatch: string; importHistoryId: number };
+
 async function createInvestmentActivity(
   row: NormalizedInvestmentActivity,
   conv: ConvertedActivityCurrency,
   account: Account,
-  preview: StatementPreview,
+  source: RowSource,
   t: SequelizeTransaction
 ): Promise<InvestmentActivity | 'duplicate'> {
   const security = row.security
@@ -177,7 +181,7 @@ async function createInvestmentActivity(
           currency: conv.currency ?? row.currency,
           sourceReference: normalizeSourceRef(row.sourceReference),
           sourceRowFingerprint: row.sourceRowFingerprint,
-          importBatch: preview.importBatch,
+          ...source,
         },
         { transaction: sp }
       )
@@ -191,7 +195,7 @@ async function createInvestmentActivity(
 async function createHolding(
   row: NormalizedHoldingSnapshot,
   account: Account,
-  preview: StatementPreview,
+  source: RowSource,
   t: SequelizeTransaction
 ): Promise<'inserted' | 'duplicate'> {
   const security = await findOrCreateSecurity(row.security, account.householdId, t);
@@ -215,7 +219,7 @@ async function createHolding(
           currency: row.currency,
           sourceReference: normalizeSourceRef(row.sourceReference),
           sourceRowFingerprint: row.sourceRowFingerprint,
-          importBatch: preview.importBatch,
+          ...source,
         },
         { transaction: sp }
       );
@@ -377,6 +381,13 @@ export type CommitStatementImportOptions = {
    * after seeing the refusal.
    */
   acceptUnreconciled?: boolean;
+  /**
+   * When the file was imported before, add its dropped repeats and nothing else,
+   * even if the parser now reads rows it used to miss. For a plain upload, where
+   * nobody reviews the rows first: importing the whole file would also bring back
+   * the ones the user has deleted.
+   */
+  onlyDroppedRepeats?: boolean;
 };
 
 /**
@@ -400,19 +411,42 @@ export type CommitStatementImportDeps = {
  * ones. Otherwise a parser fix could never reach an already-imported statement.
  */
 function isAlreadyFullyImported(
-  prior: { rowCount?: number | null; skippedDuplicateCount?: number | null },
+  prior: ImportHistory,
   preview: StatementPreview,
 ): boolean {
-  const inserted = prior.rowCount ?? 0;
-  if (inserted <= 0) return false;
-  const priorRowsSeen = inserted + (prior.skippedDuplicateCount ?? 0);
-  const parsedRows =
-    preview.transactions.length + preview.investmentActivities.length + preview.holdings.length;
-  return parsedRows <= priorRowsSeen;
+  return (prior.rowCount ?? 0) > 0 && parsedRowCount(preview) <= rowsSeen(prior);
+}
+
+function parsedRowCount(preview: StatementPreview): number {
+  return (
+    preview.transactions.length + preview.investmentActivities.length + preview.holdings.length
+  );
+}
+
+/**
+ * The part of an already-imported statement still worth importing: the repeat
+ * charges its first import dropped. Null when there are none. A bank feed has no
+ * file to upload again, so it never has any.
+ */
+async function droppedRepeatsOnly(
+  preview: StatementPreview,
+  accountId: number,
+  droppableRepeats: number,
+): Promise<StatementPreview | null> {
+  if (preview.sourceTier === 'provisional') return null;
+  const repeats = await findDroppedRepeats(accountId, preview.transactions, droppableRepeats);
+  if (repeats.length === 0) return null;
+  return {
+    ...preview,
+    transactions: repeats,
+    investmentActivities: [],
+    holdings: [],
+    warnings: [...preview.warnings, DROPPED_REPEATS_NOTE],
+  };
 }
 
 export async function commitStatementImport(
-  preview: StatementPreview,
+  statement: StatementPreview,
   userId: number | null,
   householdId: number | null,
   options: CommitStatementImportOptions = {},
@@ -438,6 +472,7 @@ export async function commitStatementImport(
   usedProfileId?: string;
   profileInferred?: boolean;
 }> {
+  let preview = statement;
   // Reconciliation gate FIRST — before the account lookup, before the
   // already-imported short-circuit, before any write. A statement whose
   // arithmetic does not add up must leave no trace at all: no transactions,
@@ -458,14 +493,19 @@ export async function commitStatementImport(
   if (!account) {
     throw Object.assign(new Error('Account no longer exists'), { status: 404 });
   }
-  const prior = await ImportHistory.findOne({
-    where: {
-      contentHash: preview.contentHash,
-      status: { [Op.in]: ['success', 'partial'] },
-      ...(account.householdId != null ? { householdId: account.householdId } : {}),
-    },
+  const { here: prior, elsewhere, droppableRepeats } = await findPriorImports({
+    contentHash: preview.contentHash,
+    householdId: account.householdId,
+    accountId: account.id,
+    statuses: ['success', 'partial'],
   });
-  if (prior && isAlreadyFullyImported(prior, preview)) {
+  const alreadyImported =
+    prior != null &&
+    (options.onlyDroppedRepeats === true || isAlreadyFullyImported(prior, preview));
+  const repeatsOnly = alreadyImported
+    ? await droppedRepeatsOnly(preview, account.id, droppableRepeats)
+    : null;
+  if (alreadyImported && !repeatsOnly) {
     // Transactions are what this short-circuit exists to suppress, and it
     // still suppresses every one of them. Rate windows are not transactions:
     // they are idempotent reference data keyed by UNIQUE(account_id,
@@ -508,6 +548,13 @@ export async function commitStatementImport(
     };
   }
 
+  // Rows left out because the first import dealt with them. They count as skipped.
+  let skippedDuplicates = 0;
+  if (repeatsOnly) {
+    skippedDuplicates = parsedRowCount(preview) - parsedRowCount(repeatsOnly);
+    preview = repeatsOnly;
+  }
+
   const rules = await loadAllRules(account.householdId);
   const amazonOrdersCache = await loadAmazonOrdersCache(account.householdId ?? null);
   const householdAccountIds = await loadHouseholdAccountIds(account.id, account.householdId ?? null);
@@ -520,20 +567,11 @@ export async function commitStatementImport(
   let insertedTransactions = 0;
   let insertedInvestmentActivities = 0;
   let insertedHoldings = 0;
-  let skippedDuplicates = 0;
-  /**
-   * Existing transaction ids the narrative-rename dedup tier may no longer
-   * claim: rows an earlier incoming row already matched, plus rows this commit
-   * inserted. That tier keys on (account, date, amount, currency) with the
-   * merchant text excluded, and the key is not unique, so without this set two
-   * incoming rows sharing it would both absorb the SAME existing row (or the
-   * second would absorb the first, freshly inserted, row) and a real cash event
-   * would be silently dropped. Same role as `excludeIds` in the investment
-   * fuzzy matcher.
-   */
-  const consumedExistingIds = new Set<number>();
-  /** Date-shifted near-misses dedup declined, one entry per incoming row. */
-  const nearDuplicates: number[][] = [];
+  /** What this run wants the user to check, besides what the parser found. */
+  const planWarnings: string[] =
+    preview.usedProfileId === WS_ACTIVITIES_EXPORT_PROFILE
+      ? [] // meant to be imported once per account
+      : importedElsewhereWarnings(elsewhere);
   let ratePeriodsWritten = 0;
   /**
    * Rows the deterministic stages could not resolve (review_flag still true),
@@ -551,32 +589,38 @@ export async function commitStatementImport(
   );
 
   await sequelize.transaction(async (t) => {
-    for (const row of preview.transactions) {
-      const identityFp = stableIdentityFingerprint({
+    const history = await openImportRun(
+      {
+        fileName: preview.fileName,
+        contentHash: preview.contentHash,
+        batchLabel: preview.importBatch,
+        startedAt,
+        householdId: account.householdId,
+        createdByUserId: userId ?? account.ownerUserId,
+        // #231: structured batch metadata. usedProfileId / accountId come
+        // from the preview record (CSV preview path) or are null for PDF.
         accountId: account.id,
-        date: row.date,
-        amount: row.amount,
-        currency: row.currency,
-        merchantRaw: row.merchantRaw,
-      });
-      const dedup = await findExistingForDedup({
-        accountId: account.id,
-        sourceIdentityFingerprint: identityFp,
-        sourceReference: normalizeSourceRef(row.sourceReference),
-        t,
-        incomingStatus: 'posted',
-        incomingDate: row.date,
-        incomingAmount: row.amount,
-        incomingCurrency: row.currency,
-        incomingMerchantRaw: row.merchantRaw,
-        consumedExistingIds,
-      });
-      if (dedup.kind !== 'no-match') {
-        consumedExistingIds.add(dedup.existingId);
+        profileId: preview.usedProfileId ?? null,
+        ...(repeatsOnly ? { rowScope: 'repeats' as const } : {}),
+      },
+      t,
+    );
+    const source: RowSource = { importBatch: preview.importBatch, importHistoryId: history.id };
+    const plan = await planCashRows({
+      accountId: account.id,
+      rows: preview.transactions,
+      sourceTier: preview.sourceTier ?? 'authoritative',
+      coveredRows: preview.coveredTransactions,
+      importHistoryId: history.id,
+      t,
+    });
+    planWarnings.push(...plan.warnings, ...plan.nearDuplicateWarnings);
+    for (const [i, row] of preview.transactions.entries()) {
+      const rowPlan = plan.rows[i];
+      if (rowPlan.action === 'skip') {
         skippedDuplicates += 1;
         continue;
       }
-      if (dedup.nearMissCandidateIds) nearDuplicates.push(dedup.nearMissCandidateIds);
       // All three reads thread `t` — see the matching comment in runImport.ts:
       // un-threaded raw queries cannot see rows inserted earlier in this same
       // import on Postgres (READ COMMITTED, separate pooled connection).
@@ -637,8 +681,8 @@ export async function commitStatementImport(
         amount: row.amount,
         currency: row.currency,
         sourceReference: row.sourceReference,
-        sourceRowFingerprint: row.sourceRowFingerprint,
-        sourceIdentityFingerprint: identityFp,
+        sourceRowFingerprint: rowPlan.sourceRowFingerprint,
+        sourceIdentityFingerprint: rowPlan.sourceIdentityFingerprint,
         overrideTxnType: row.overrideTxnType ?? null,
         txnTypeHint: row.txnTypeHint ?? null,
       };
@@ -649,7 +693,7 @@ export async function commitStatementImport(
           account,
           householdId: account.householdId ?? null,
           createdByUserId: userId ?? account.ownerUserId,
-          importBatch: preview.importBatch,
+          ...source,
           overrideBusiness,
           accountIsCorp: accountEntity?.kind === 'corp',
           sourceTier: preview.sourceTier,
@@ -670,7 +714,6 @@ export async function commitStatementImport(
           persistImportedTransaction(built.txn, enriched, account.householdId ?? null, sp),
         );
         insertedTransactions += 1;
-        consumedExistingIds.add(built.txn.id);
         const cold = coldRowFor(built, enriched, cashRow, memory);
         if (cold) coldRows.push(cold);
       } catch (e) {
@@ -688,6 +731,8 @@ export async function commitStatementImport(
     // are distinct events, and letting both consume the same candidate
     // silently drops the second one.
     const consumedActivityIds = new Set<number>();
+    const insertedActivityFingerprints = new Set<string>();
+    let identicalActivities = 0;
     for (const row of preview.investmentActivities) {
       // When the preview was produced by a multi-source importer
       // (activities-export), run the fuzzy-window matcher BEFORE attempting
@@ -735,16 +780,29 @@ export async function commitStatementImport(
       }
       const conv = activityCurrencies.get(row);
       if (!conv) throw new Error('activity currency not resolved before the import transaction');
-      const created = await createInvestmentActivity(row, conv, account, preview, t);
+      const created = await createInvestmentActivity(row, conv, account, source, t);
       if (created === 'duplicate') {
         skippedDuplicates += 1;
+        if (insertedActivityFingerprints.has(row.sourceRowFingerprint)) identicalActivities += 1;
       } else {
         insertedInvestmentActivities += 1;
         consumedActivityIds.add(created.id);
+        insertedActivityFingerprints.add(row.sourceRowFingerprint);
       }
     }
+    // Cash rows get a repeat fingerprint instead (planCashRows). Investment rows
+    // still collapse on the unique index: nobody has checked whether a brokerage
+    // parser can read one event out of two sections of a statement, and storing
+    // both would then double a position. So say what was collapsed.
+    if (identicalActivities > 0) {
+      preview.warnings.push(
+        `${identicalActivities} investment row(s) in this file are identical to another row in ` +
+          'it and were stored once. If they are separate trades or payments, add the missing ' +
+          'one by hand.',
+      );
+    }
     for (const row of preview.holdings) {
-      const status = await createHolding(row, account, preview, t);
+      const status = await createHolding(row, account, source, t);
       if (status === 'inserted') insertedHoldings += 1;
       else skippedDuplicates += 1;
     }
@@ -786,29 +844,18 @@ export async function commitStatementImport(
           overriddenBlockingErrors.map((e) => e.message).join('; '),
       );
     }
-    await ImportHistory.create(
+    await history.update(
       {
-        fileName: preview.fileName,
-        filePathSafe: preview.fileName,
-        contentHash: preview.contentHash,
-        batchLabel: preview.importBatch,
         status: historyStatus,
         rowCount: inserted,
         errorMessage: errorParts.length > 0 ? errorParts.join(' | ') : null,
         acceptedUnreconciled,
-        startedAt,
         finishedAt: new Date(),
-        householdId: account.householdId,
-        createdByUserId: userId ?? account.ownerUserId,
-        // #231: structured batch metadata. usedProfileId / accountId come
-        // from the preview record (CSV preview path) or are null for PDF.
-        accountId: account.id,
-        profileId: preview.usedProfileId ?? null,
         insertedCount: inserted,
         skippedDuplicateCount: skippedDuplicates,
         rowErrorsCount: preview.rowErrors,
       },
-      { transaction: t }
+      { transaction: t },
     );
   });
 
@@ -851,7 +898,7 @@ export async function commitStatementImport(
     rowErrors: preview.rowErrors,
     parseErrors: preview.parseErrors,
     acceptedUnreconciled,
-    warnings: [...preview.warnings, ...nearDuplicateWarnings(nearDuplicates)],
+    warnings: [...preview.warnings, ...planWarnings],
     usedParser: preview.usedParser,
     usedProfileId: preview.usedProfileId,
     profileInferred: preview.profileInferred,

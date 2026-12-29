@@ -206,14 +206,15 @@ export async function processBudget(
 
   // One shared pipeline with the /status route — see `budgets/budgetSpend.ts`.
   // This used to be a ~90-line copy of the route's query sequence, and had
-  // already drifted from it. `loadBudgetSpend` scopes itself by
-  // `budget.householdId`, so the route and this cron now agree for every caller
-  // role.
+  // already drifted from it. The recipient is the viewer, so the alert quotes
+  // the figure a member finds on the budgets page (a superadmin's page also
+  // counts the other member's private spending).
   const tree = await loadCategoryTree(budget.householdId);
   const { bounds, progress } = await loadBudgetSpend({
     budget: toBudgetSpendInput(budget),
     tree,
     now,
+    viewerUserId: recipientUserId,
   });
   const percentUsed = progress.percentUsed;
   const periodKeyValue = periodKey(budget.period, now);

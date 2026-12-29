@@ -17,6 +17,7 @@ import { setupPgTestDb, teardownPgTestDb, type PgTestDb } from './_setup/pgTestD
 let app: import('express').Express;
 let primaryAgent: ReturnType<typeof request.agent>;
 let primaryHouseholdId: number;
+let primaryUserId: number;
 let otherAgent: ReturnType<typeof request.agent>;
 let otherHouseholdId: number;
 let primaryAccountId: number;
@@ -65,6 +66,7 @@ async function seed(emailPrefix: string): Promise<Seeded> {
 
 type TxOverrides = {
   visibility?: string;
+  createdByUserId?: number;
   ownershipType?: string;
   finalBusiness?: boolean;
 };
@@ -112,7 +114,7 @@ async function createTransaction(
     finalPctPartner: null,
     reviewFlag: false,
     reviewedAt: null,
-    createdByUserId: null,
+    createdByUserId: overrides.createdByUserId ?? null,
   });
   return row.id;
 }
@@ -133,6 +135,7 @@ before(async () => {
 
   const primary = await seed('Primary');
   primaryHouseholdId = primary.householdId;
+  primaryUserId = primary.userId;
   primaryAccountId = primary.accountId;
   primaryAgent = testAgent(app);
   primaryAgent.jar.setCookie(`cashflow_session=${primary.token}; Path=/`);
@@ -422,7 +425,7 @@ test('GET /api/budgets/status: personal scope filters out shared spend', async (
     'Personal-Scope-Test',
     -20,
     'CAD',
-    { visibility: 'private' }
+    { visibility: 'private', createdByUserId: primaryUserId }
   );
 
   const res = await primaryAgent.get('/api/budgets/status');
