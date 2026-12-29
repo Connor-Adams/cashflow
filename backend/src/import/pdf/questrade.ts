@@ -2,6 +2,7 @@ import type { PdfLine, PdfParser, PdfParseResult, PdfStatementHeader } from './t
 import { normalizeMerchant } from '../normalizeMerchant';
 import { parseLongDate, toIso } from './dateHelpers';
 import type { NormalizedHoldingSnapshot, NormalizedInvestmentActivity } from '../statementTypes';
+import type { TxnType } from '../enrichment/types';
 
 /**
  * Questrade Account Statement parser — handles all Questrade individual
@@ -262,6 +263,35 @@ function classifyActivity(
   return 'other';
 }
 
+/**
+ * Activity cells that move cash in or out of the account, and the type the row
+ * gets in the ledger. The cell settles it: left to the narrative, "WDR" and an
+ * outgoing "Contribution" match nothing, and a negative row nobody recognises
+ * is filed as a purchase.
+ *
+ * Kept apart from `classifyActivity` because that value is part of the stored
+ * activity's fingerprint. Changing it would store the same activity twice when
+ * a statement is imported again.
+ */
+const LEDGER_TYPES: Record<string, TxnType> = {
+  contribution: 'transfer',
+  dep: 'transfer',
+  deposit: 'transfer',
+  eft: 'transfer',
+  tfh: 'transfer',
+  trf: 'transfer',
+  wdr: 'transfer',
+  // Income tax Questrade keeps back from a withdrawal and sends to the CRA. The
+  // withdrawal row is net of it, so without this row the money just disappears.
+  fed: 'purchase',
+};
+
+/** Names for cells that mean nothing on their own, when the row has no description. */
+const LEDGER_NAMES: Record<string, string> = {
+  fed: 'Federal tax withheld',
+  tfh: 'Transfer to another institution',
+};
+
 type ActivityRow = {
   tradeDate: string;
   settlementDate: string;
@@ -407,11 +437,12 @@ function parseActivities(
 
     // Cash-side mirror for deposit/withdrawal-like activities so they appear
     // in the cashflow ledger.
-    if (
-      (activityType === 'cash_movement' || activityType === 'transfer') &&
-      leg.net !== null
-    ) {
-      const merchant = desc || parsed.activityCell || 'Questrade transfer';
+    const cell = parsed.activityCell?.toLowerCase() ?? '';
+    const movesCash = activityType === 'cash_movement' || activityType === 'transfer';
+    const ledgerType = LEDGER_TYPES[cell] ?? (movesCash ? 'transfer' : null);
+    if (ledgerType && leg.net !== null) {
+      const merchant =
+        desc || LEDGER_NAMES[cell] || parsed.activityCell || 'Questrade transfer';
       transactions.push({
         date: parsed.tradeDate,
         merchantRaw: merchant,
@@ -419,6 +450,7 @@ function parseActivities(
         amount: leg.net,
         currency,
         sourceReference: null,
+        overrideTxnType: ledgerType,
       });
     }
   }

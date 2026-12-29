@@ -262,3 +262,49 @@ test('parse handles FHSA Contribution as cash_movement', () => {
   assert.equal(result.transactions.length, 1);
   assert.equal(result.transactions[0].amount, 7000);
 });
+
+/** One activity row of a Questrade statement, on its own. */
+function activityLines(row: string): PdfLine[] {
+  return [
+    mk('QUESTRADE'),
+    mk('Order execution only account'),
+    mk('Account #: 12345678   Current month: November 30, 2023'),
+    mk('Type: Individual Tax-Free First Home Savings'),
+    mk('Trans Date.  Settle Date.  Activity type  Symbol  Description', 13, 393.4),
+    mk(row, 13, 292.3),
+  ];
+}
+
+const CASH_ROWS: Array<[string, string, number, string, string]> = [
+  ['a withdrawal', 'WDR   -   -   -   -   -   (1,800.00)', -1800, 'WDR', 'transfer'],
+  ['a contribution leaving another account', 'Contribution   -   -   -   -   -   (1,000.00)', -1000, 'Contribution', 'transfer'],
+  ['a contribution arriving', 'Contribution   -   -   -   -   -   1,000.00', 1000, 'Contribution', 'transfer'],
+  ['a deposit', 'Deposit   -   -   -   -   -   500.00', 500, 'Deposit', 'transfer'],
+  ['a withdrawal to a bank', 'EFT   -   -   -   -   -   (640.00)', -640, 'EFT', 'transfer'],
+  ['a transfer to another institution', 'TFH   -   -   -   -   -   (9,000.00)', -9000, 'Transfer to another institution', 'transfer'],
+  ['tax withheld from a withdrawal', 'FED   -   -   -   -   -   (200.00)', -200, 'Federal tax withheld', 'purchase'],
+];
+for (const [label, cells, amount, merchant, txnType] of CASH_ROWS) {
+  test(`parse puts ${label} in the ledger as a ${txnType}`, () => {
+    const result = questradeParser.parse(
+      activityLines(`11-07-2023   11-07-2023   ${cells}   -   -   -   -`),
+      { defaultCurrency: 'CAD' },
+    );
+    assert.deepEqual(
+      result.transactions.map((t) => [t.amount, t.merchantRaw, t.overrideTxnType]),
+      [[amount, merchant, txnType]],
+    );
+  });
+}
+
+test('parse keeps the stored activity type of the rows it now puts in the ledger', () => {
+  // The activity type is part of the activity's fingerprint: a different one
+  // would store the same activity again when the statement is re-imported.
+  for (const cell of ['Deposit', 'EFT', 'TFH', 'FED']) {
+    const result = questradeParser.parse(
+      activityLines(`11-07-2023   11-07-2023   ${cell}   -   -   -   -   -   (200.00)   -   -   -   -`),
+      { defaultCurrency: 'CAD' },
+    );
+    assert.equal(result.investmentActivities![0].activityType, 'other', cell);
+  }
+});
