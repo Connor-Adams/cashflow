@@ -27,7 +27,7 @@ export function safePct(
   const shouldClamp = opts?.clamp !== false
   const v = safeNum(n)
   if (v === null) return fallback
-  if (process.env.NODE_ENV !== 'production' && (v < 0 || v > 100)) {
+  if (import.meta.env.DEV && (v < 0 || v > 100)) {
     console.warn(`safePct: value ${v} out of [0, 100] range, clamping`)
   }
   const clamped = shouldClamp ? Math.min(100, Math.max(0, v)) : v

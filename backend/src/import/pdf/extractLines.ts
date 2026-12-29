@@ -135,7 +135,7 @@ async function extractPageLines(page: any, pageNum: number): Promise<PdfLine[]> 
  * overall wall-clock time are capped so a crafted PDF cannot exhaust CPU or heap.
  * Truncation is logged, not thrown — a partial parse is better than a 500.
  *
- * Uses a dynamic import because pdfjs-dist v5 is ESM-only and the backend is
+ * Uses a dynamic import because pdfjs-dist is ESM-only and the backend is
  * compiled to CommonJS (tsconfig.json `module: commonjs`). Dynamic import works
  * in both module systems and lets `tsx` do the right thing at runtime.
  */
@@ -150,8 +150,9 @@ export async function extractPdfLines(buffer: Buffer): Promise<PdfLine[]> {
   // ArrayBuffer are not collateral-detached.
   const data = new Uint8Array(buffer.byteLength);
   data.set(buffer);
-  const doc = await pdfjs.getDocument({ data, useSystemFonts: true, disableFontFace: true }).promise;
+  const loading = pdfjs.getDocument({ data, useSystemFonts: true, disableFontFace: true });
   try {
+    const doc = await loading.promise;
     const out: PdfLine[] = [];
     const pageCount = doc.numPages;
     const pageLimit = Math.min(pageCount, MAX_PAGES);
@@ -176,6 +177,6 @@ export async function extractPdfLines(buffer: Buffer): Promise<PdfLine[]> {
     }
     return out;
   } finally {
-    await doc.destroy();
+    await loading.destroy();
   }
 }
