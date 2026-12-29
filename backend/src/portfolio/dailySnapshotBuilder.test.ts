@@ -339,6 +339,36 @@ test('idempotent: re-running same range produces same row count', async () => {
   assert.equal(rows.length, 1);
 });
 
+test('a day is stored for every account or for none', async () => {
+  await seedHousehold(1);
+  const first = await seedAccount({ householdId: 1 });
+  const second = await seedAccount({ householdId: 1, id: 2 });
+  const sec = await seedSecurity({ symbol: 'VFV', currency: 'CAD', householdId: 1 });
+  await seedFlatPrices(sec.id, '2026-05-10', 3, 100);
+  for (const account of [first, second]) {
+    await seedBuyActivity({ accountId: account.id, securityId: sec.id, tradeDate: '2026-05-10', quantity: '10' });
+  }
+  // Stands in for the process being stopped between the two accounts of a day.
+  await models.sequelize.query(
+    `CREATE TRIGGER stop_midway BEFORE INSERT ON portfolio_daily_snapshots
+     WHEN NEW.account_id = ${second.id} AND NEW.date = '2026-05-12'
+     BEGIN SELECT RAISE(ABORT, 'stopped'); END`,
+  );
+  try {
+    const result = await builder.buildDailySnapshotsForHousehold({
+      householdId: 1, fromDate: '2026-05-10', toDate: '2026-05-12',
+    });
+    assert.equal(result.errors.length, 1);
+  } finally {
+    await models.sequelize.query('DROP TRIGGER stop_midway');
+  }
+  assert.equal(await models.PortfolioDailySnapshot.count({ where: { date: '2026-05-12' } }), 0);
+
+  // The next run therefore starts at that day instead of after it.
+  await builder.buildDailySnapshotsForHousehold({ householdId: 1, toDate: '2026-05-12' });
+  assert.equal(await models.PortfolioDailySnapshot.count({ where: { date: '2026-05-12' } }), 2);
+});
+
 test('markDailySnapshotsStaleForHousehold deletes rows >= fromDate', async () => {
   const hh = await seedHousehold();
   const acct = await seedAccount({ householdId: hh.id });
