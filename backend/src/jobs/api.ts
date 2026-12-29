@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import cron from 'node-cron';
-import { HouseholdMember, Job } from '../models';
-import { currentAuth } from '../auth/middleware';
+import { Job } from '../models';
+import { isSuperadmin } from '../auth/scope';
 import { aiSuggestLimiter } from '../routes/aiRateLimit';
 import { isTickRunning } from './runner';
 import { listJobs, runJobByName, listDefinitions, listJobRuns } from './registry';
@@ -13,9 +13,10 @@ const manualRuns = new Set<string>();
 // the router per CodeQL guidance. The limiter skips NODE_ENV=test.
 router.use(aiSuggestLimiter);
 
+// Jobs run for every household at once, and their errors name whoever's bank
+// failed, so owning one household is not enough to see or change them.
 router.use((req: Request, res: Response, next) => {
-  const auth = currentAuth(req);
-  if (auth.user.globalRole !== 'superadmin' && auth.role !== 'owner') {
+  if (!isSuperadmin(req)) {
     res.status(403).json({ error: 'forbidden' });
     return;
   }
@@ -89,15 +90,7 @@ router.post('/:name/run', async (req, res) => {
   }
   manualRuns.add(name);
   try {
-    const auth = currentAuth(req);
-    const owners = await HouseholdMember.findAll({
-      where: { householdId: auth.household.id, role: 'owner' },
-      attributes: ['userId'],
-    });
-    const outcome = await runJobByName(name, {
-      failureNotificationUserIds: owners.map((owner) => owner.userId),
-    });
-    res.json(outcome);
+    res.json(await runJobByName(name));
   } finally {
     manualRuns.delete(name);
   }
