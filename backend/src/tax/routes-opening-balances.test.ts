@@ -15,6 +15,7 @@ import {
 import { parseOpeningBalances } from './services/openingBalances';
 
 let authed: ReturnType<typeof request.agent>;
+let asGuest: ReturnType<typeof request.agent>;
 let mineId: number;
 
 before(async () => {
@@ -29,6 +30,9 @@ before(async () => {
   const household = await Household.create({ name: 'Two Filers' });
   await HouseholdMember.create({ householdId: household.id, userId: partner.id, role: 'owner' });
   await HouseholdMember.create({ householdId: household.id, userId: me.id, role: 'member' });
+  // Owns no accounts, so none of the household's returns is theirs.
+  const guest = await mkUser('guest');
+  await HouseholdMember.create({ householdId: household.id, userId: guest.id, role: 'member' });
 
   // The partner's entity comes first, so an unordered lookup would find it.
   const entityFor = async (user: User): Promise<number> => {
@@ -45,12 +49,17 @@ before(async () => {
   await entityFor(partner);
   mineId = await entityFor(me);
 
-  const token = crypto.randomBytes(32).toString('hex');
-  await Session.create({
-    userId: me.id, tokenHash: hashToken(token), expiresAt: new Date(Date.now() + 86_400_000),
-  });
-  authed = request.agent(app);
-  authed.jar.setCookie(`cashflow_session=${token}; Path=/`);
+  const signIn = async (user: User) => {
+    const token = crypto.randomBytes(32).toString('hex');
+    await Session.create({
+      userId: user.id, tokenHash: hashToken(token), expiresAt: new Date(Date.now() + 86_400_000),
+    });
+    const agent = request.agent(app);
+    agent.jar.setCookie(`cashflow_session=${token}; Path=/`);
+    return agent;
+  };
+  authed = await signIn(me);
+  asGuest = await signIn(guest);
 });
 
 after(async () => { await sequelize.close(); });
@@ -73,7 +82,7 @@ test('entered room is stored on my own return and carried into the next year', a
   // No income and no contributions in 2025, so the room is unchanged.
   assert.deepEqual(await stored('rrsp_room', 2025), [20000, 'rolled']);
   assert.deepEqual(await stored('fhsa_lifetime_contribs', 2025), [3000, 'rolled']);
-  assert.equal(await stored('fhsa_room', 2024), null, 'a balance left blank is not stored');
+  assert.equal((await stored('fhsa_room', 2024))?.[1], 'rolled', 'a balance left blank is worked out');
   assert.equal(await Carryforward.count({ where: { entityId: mineId } }), await Carryforward.count());
 });
 
@@ -101,6 +110,44 @@ test('removing a year entered by mistake works it out from the year before', asy
   assert.equal(res.status, 204);
   assert.deepEqual(await stored('rrsp_room', 2025), [20000, 'rolled']);
   assert.equal((await authed.delete('/api/tax/carryforwards/2025')).status, 404, 'calculated balances stay');
+});
+
+test('entering one balance still carries the others into the year it covers', async () => {
+  for (const [kind, amount] of [['cap_loss', '9000'], ['fhsa_lifetime_contribs', '40000']] as const) {
+    await Carryforward.create({ entityId: mineId, kind, asOfYear: 2024, amount } as never);
+  }
+  await enter(2025, { rrsp_room: '20000' });
+  // Left out, the next return would read a loss of zero and reopen FHSA room.
+  assert.deepEqual(await stored('cap_loss', 2025), [9000, 'rolled']);
+  assert.deepEqual(await stored('fhsa_lifetime_contribs', 2025), [40000, 'rolled']);
+});
+
+test('removing a year leaves entered balances this form does not take', async () => {
+  await Carryforward.create({
+    entityId: mineId, kind: 'cap_loss', asOfYear: 2024, amount: '5000', source: 'entered',
+  } as never);
+  await enter(2024, { rrsp_room: '20000' });
+  assert.equal((await authed.delete('/api/tax/carryforwards/2024')).status, 204);
+  assert.deepEqual(await stored('cap_loss', 2024), [5000, 'entered']);
+});
+
+test('removing the year before the first tax rates corrects the years after it', async () => {
+  await enter(2023, { rrsp_room: '200000' });
+  assert.deepEqual(await stored('rrsp_room', 2025), [200000, 'rolled']);
+  assert.equal((await authed.delete('/api/tax/carryforwards/2023')).status, 204);
+  assert.equal(await stored('rrsp_room', 2023), null);
+  assert.deepEqual(await stored('rrsp_room', 2024), [0, 'rolled']);
+  assert.deepEqual(await stored('rrsp_room', 2025), [0, 'rolled']);
+});
+
+test('a member with no return of their own cannot change someone else\'s', async () => {
+  await enter(2024, { rrsp_room: '20000' });
+  const res = await asGuest.post('/api/tax/carryforwards')
+    .send({ asOfYear: 2024, balances: { rrsp_room: '1' } });
+  assert.equal(res.status, 404);
+  assert.equal((await asGuest.delete('/api/tax/carryforwards/2024')).status, 404);
+  assert.deepEqual(await stored('rrsp_room', 2024), [20000, 'entered']);
+  assert.equal(await Carryforward.count({ where: { source: 'entered' } }), 1);
 });
 
 test('a bad entry is refused and nothing is stored', async () => {

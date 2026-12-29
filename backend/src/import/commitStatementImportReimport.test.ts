@@ -152,7 +152,10 @@ async function importDroppingTheRepeat(
     null,
     householdId,
   );
-  await models.ImportHistory.update({ skippedDuplicateCount: 1 }, { where: { contentHash: hash } });
+  await models.ImportHistory.update(
+    { skippedDuplicateCount: 1, rowScope: null },
+    { where: { contentHash: hash } },
+  );
 }
 
 const amountsIn = async (accountId: number): Promise<number[]> =>
@@ -240,7 +243,7 @@ test('uploading a card CSV again adds a dropped repeat, then reports it as alrea
   });
   await copies[1].destroy();
   await models.ImportHistory.update(
-    { rowCount: 2, insertedCount: 2, skippedDuplicateCount: 1 },
+    { rowCount: 2, insertedCount: 2, skippedDuplicateCount: 1, rowScope: null },
     { where: { accountId } },
   );
 
@@ -252,4 +255,66 @@ test('uploading a card CSV again adds a dropped repeat, then reports it as alrea
   const third = await upload();
   assert.equal(third.reason, 'already_imported');
   assert.equal((await amountsIn(accountId)).length, 3);
+});
+
+test('a repeat deleted after a re-import added it stays deleted', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  await importDroppingTheRepeat(accountId, householdId, hash);
+  const upload = () =>
+    commitStatementImport(preview(accountId, householdId, hash, WITH_REPEAT), null, householdId);
+  assert.equal((await upload()).insertedTransactions, 1);
+  const copies = await models.Transaction.findAll({ where: { accountId, amount: -45 } });
+  await copies[1].destroy();
+
+  assert.equal((await upload()).inserted, 0);
+  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, 2.27]);
+});
+
+test('a repeat stays deleted when the import that kept it skipped another file\'s row', async () => {
+  const { householdId, accountId } = await seedAccount();
+  await commitStatementImport(
+    preview(accountId, householdId, `hash-${Math.random()}`, [KNOWN[0]]), null, householdId,
+  );
+  const hash = `hash-${Math.random()}`;
+  const upload = () =>
+    commitStatementImport(preview(accountId, householdId, hash, WITH_REPEAT), null, householdId);
+  assert.equal((await upload()).skippedDuplicates, 1);
+  const copies = await models.Transaction.findAll({ where: { accountId, amount: -45 } });
+  await copies[1].destroy();
+
+  assert.equal((await upload()).inserted, 0);
+  assert.equal((await amountsIn(accountId)).length, 3);
+});
+
+test('adding dropped repeats does not stop the file being imported after a rollback', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  await importDroppingTheRepeat(accountId, householdId, hash);
+  const upload = () =>
+    commitStatementImport(preview(accountId, householdId, hash, WITH_REPEAT), null, householdId);
+  await upload();
+  // What rolling back the first import leaves: its rows gone, its run marked.
+  const [first] = await models.ImportHistory.findAll({ where: { accountId }, order: [['id', 'ASC']] });
+  await models.Transaction.destroy({ where: { accountId, importHistoryId: first.id } });
+  await first.update({ status: 'rolled_back' });
+  assert.deepEqual(await amountsIn(accountId), [-45]);
+
+  await upload();
+  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45, 2.27]);
+});
+
+test('a plain upload adds dropped repeats only, even if the file now reads as longer', async () => {
+  const { householdId, accountId } = await seedAccount();
+  const hash = `hash-${Math.random()}`;
+  await importDroppingTheRepeat(accountId, householdId, hash);
+  await models.Transaction.destroy({ where: { accountId, amount: 2.27 } });
+  const longer = [...WITH_REPEAT, row('2026-09-20', 'New to the parser', -9)];
+
+  const out = await commitStatementImport(
+    preview(accountId, householdId, hash, longer), null, householdId, { onlyDroppedRepeats: true },
+  );
+
+  assert.equal(out.insertedTransactions, 1);
+  assert.deepEqual(await amountsIn(accountId), [-4738.22, -45, -45]);
 });

@@ -17,7 +17,7 @@ import { rollPersonalCarryforwards } from '../tax/services/rollPersonalCarryforw
 import { rollCorpCarryforwards } from '../tax/services/rollCorpCarryforwards';
 import { buildReconciliationReport } from '../tax/reconciliation/buildReport';
 import { computeShareholderLoanBalance } from '../tax/services/shareholderLoanBalance';
-import { resolvePersonalEntity } from '../tax/services/personalEntityOwner';
+import { resolveOwnPersonalEntity, resolvePersonalEntity } from '../tax/services/personalEntityOwner';
 import {
   parseOpeningBalances,
   removeOpeningBalances,
@@ -675,11 +675,11 @@ router.post('/carryforwards', apiWriteLimiter, async (req, res, next) => {
       res.status(400).json({ error: 'invalid_balance', message: parsed.error });
       return;
     }
-    const entity = await resolvePersonalEntity(household.id, user.id);
+    const entity = await resolveOwnPersonalEntity(household.id, user.id);
     if (!entity) {
       res.status(404).json({
         error: 'no_personal_entity',
-        message: 'No Personal entity for this household.',
+        message: 'You have no personal tax return in this household.',
       });
       return;
     }
@@ -695,7 +695,7 @@ router.delete('/carryforwards/:year', apiWriteLimiter, async (req, res, next) =>
   try {
     const { household, user } = currentAuth(req);
     const year = Number(req.params.year);
-    const entity = await resolvePersonalEntity(household.id, user.id);
+    const entity = await resolveOwnPersonalEntity(household.id, user.id);
     if (!Number.isInteger(year) || !entity || !(await removeOpeningBalances(entity.id, year))) {
       res.status(404).json({ error: 'not_found', message: 'No balances were entered for that year.' });
       return;

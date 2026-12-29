@@ -24,16 +24,16 @@ export const DROPPED_REPEATS_NOTE =
  * including the copies already stored: `planCashRows` needs those to see that
  * just the remaining ones are new.
  *
- * `skippedBefore` is how many rows the earlier import skipped as duplicates. A
- * repeat it dropped is among them, so when more copies are missing than were
- * skipped, some were deleted since and there is no telling which.
+ * `droppable` is how many the earlier imports can have dropped (see
+ * `findPriorImports`). When more copies are missing than that, some were deleted
+ * since and there is no telling which.
  */
 export async function findDroppedRepeats<T extends PlannableCashRow>(
   accountId: number,
   rows: T[],
-  skippedBefore: number | null | undefined,
+  droppable: number,
 ): Promise<T[]> {
-  if (!skippedBefore) return [];
+  if (droppable === 0) return [];
   const copies = new Map<string, T[]>();
   for (const row of rows) {
     const identity = stableIdentityFingerprint({ accountId, ...row });
@@ -55,6 +55,6 @@ export async function findDroppedRepeats<T extends PlannableCashRow>(
   };
   const incomplete = repeated.filter((entry) => missingFrom(entry) > 0);
   const missing = incomplete.reduce((sum, entry) => sum + missingFrom(entry), 0);
-  if (missing > skippedBefore) return [];
+  if (missing > droppable) return [];
   return incomplete.flatMap(([, group]) => group);
 }

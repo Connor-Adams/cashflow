@@ -53,7 +53,13 @@ export function parseOpeningBalances(
   return { value: { asOfYear, balances } };
 }
 
-/** Store the balances and carry them forward. Returns the last year carried to. */
+/**
+ * Store the balances and carry them forward. Returns the last year carried to.
+ *
+ * The entered year is closed too. The roll keeps what was entered, and without it
+ * the balances left blank would be missing for the next year, which reads them
+ * as zero.
+ */
 export async function saveOpeningBalances(
   entityId: number,
   { asOfYear, balances }: OpeningBalances,
@@ -67,7 +73,7 @@ export async function saveOpeningBalances(
       );
     }
   });
-  return carryForward(entityId, asOfYear + 1, now);
+  return carryForward(entityId, asOfYear, now);
 }
 
 /**
@@ -80,7 +86,10 @@ export async function removeOpeningBalances(
   asOfYear: number,
   now = new Date(),
 ): Promise<boolean> {
-  const removed = await Carryforward.destroy({ where: { entityId, asOfYear, source: 'entered' } });
+  // Only the kinds the form takes: anything else could not be entered again.
+  const removed = await Carryforward.destroy({
+    where: { entityId, asOfYear, source: 'entered', kind: [...OPENING_BALANCE_KINDS] },
+  });
   if (removed === 0) return false;
   await carryForward(entityId, asOfYear, now);
   return true;
@@ -88,11 +97,13 @@ export async function removeOpeningBalances(
 
 /**
  * Close each year from `fromYear` to the last finished one again. Balances
- * already stored for those years were worked out from the old opening one.
+ * already stored for those years were worked out from the old opening one. The
+ * year before the first tax rates can be entered but not closed, so it is skipped.
  */
 async function carryForward(entityId: number, fromYear: number, now: Date): Promise<number> {
-  let through = fromYear - 1;
-  for (let year = fromYear; year <= lastFinishedYear(now); year += 1) {
+  let through = fromYear;
+  const first = Math.max(fromYear, supportedYears()[0]);
+  for (let year = first; year <= lastFinishedYear(now); year += 1) {
     try {
       const rates = ratesFor(year);
       // One at a time: each year opens on the balances the one before closed on.

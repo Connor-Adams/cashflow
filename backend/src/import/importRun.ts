@@ -12,6 +12,8 @@ export interface ImportRunFields {
   /** NULL when one file covers several accounts (a holdings report). */
   accountId: number | null;
   profileId: string | null;
+  /** Leave out for a run over the whole file. */
+  rowScope?: 'repeats';
 }
 
 /**
@@ -52,11 +54,22 @@ export async function openImportRun(
   );
 }
 
+/** How many of its file's rows an import accounted for, stored or already there. */
+export function rowsSeen(run: ImportHistory): number {
+  return (run.rowCount ?? 0) + (run.skippedDuplicateCount ?? 0);
+}
+
 export interface PriorImports {
-  /** An import of the same file into this account. */
+  /** The import of the same file into this account that got the most out of it. */
   here: ImportHistory | null;
   /** When there is none here: one into a different account of the household. */
   elsewhere: ImportHistory | null;
+  /**
+   * How many repeat charges an import of this file into this account can have
+   * dropped: the rows the old importer skipped. Zero once any run here has kept
+   * them, because a repeat missing after that was deleted by the user.
+   */
+  droppableRepeats: number;
 }
 
 /**
@@ -66,6 +79,9 @@ export interface PriorImports {
  * export is imported once for each. Imports from before the account was recorded
  * have none, and count for every account. Pass a null `accountId` when the file
  * itself picks the account, which makes the same file the same account.
+ *
+ * A run that only added dropped repeats is not an import of the file: once the
+ * full one is rolled back, the file has to be importable again.
  */
 export async function findPriorImports(args: {
   contentHash: string;
@@ -79,21 +95,28 @@ export async function findPriorImports(args: {
     status: { [Op.in]: statuses },
     ...(householdId != null ? { householdId } : {}),
   };
-  if (accountId == null) {
-    return { here: await ImportHistory.findOne({ where: sameFile }), elsewhere: null };
-  }
-  const here = await ImportHistory.findOne({
+  const runs = await ImportHistory.findAll({
     where: {
       ...sameFile,
-      accountId: { [Op.or]: [{ [Op.is]: null }, accountId] },
+      ...(accountId != null ? { accountId: { [Op.or]: [{ [Op.is]: null }, accountId] } } : {}),
     } as WhereOptions,
+    order: [['id', 'ASC']],
   });
+  // One that stored something comes first: the rest only met rows already there.
+  const [here = null] = runs
+    .filter((run) => run.rowScope !== 'repeats')
+    .sort((a, b) =>
+      Number((b.rowCount ?? 0) > 0) - Number((a.rowCount ?? 0) > 0) || rowsSeen(b) - rowsSeen(a));
+  const droppableRepeats = runs.some((run) => run.rowScope != null)
+    ? 0
+    : Math.max(0, ...runs.map((run) => run.skippedDuplicateCount ?? 0));
+  if (accountId == null) return { here, elsewhere: null, droppableRepeats };
   const elsewhere = here
     ? null
     : await ImportHistory.findOne({
         where: { ...sameFile, accountId: { [Op.ne]: accountId }, rowCount: { [Op.gt]: 0 } },
       });
-  return { here, elsewhere };
+  return { here, elsewhere, droppableRepeats };
 }
 
 /**

@@ -163,10 +163,11 @@ async function importThroughStatementParser(
     fileName: string;
     contentHash: string;
     accountId: number;
+    alreadyImported: boolean;
     failure: { batchLabel: string; reason: string };
   },
 ): Promise<Record<string, unknown>> {
-  const { fileName, contentHash, accountId, failure } = file;
+  const { fileName, contentHash, accountId, alreadyImported, failure } = file;
   const parsed = await parseStatementFile({
     buffer: opts.buffer,
     fileName,
@@ -191,7 +192,9 @@ async function importThroughStatementParser(
     });
     return { file: fileName, skipped: true, reason: failure.reason, message: parsed.error };
   }
-  return commitStatementImport(parsed, opts.userId ?? null, opts.householdId ?? null);
+  return commitStatementImport(parsed, opts.userId ?? null, opts.householdId ?? null, {
+    onlyDroppedRepeats: alreadyImported,
+  });
 }
 
 /**
@@ -205,7 +208,7 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
 
   const chosenAccountId =
     opts.accountId != null && opts.accountId !== '' ? Number(opts.accountId) : NaN;
-  const { here: prior, elsewhere } = await findPriorImports({
+  const { here: prior, elsewhere, droppableRepeats } = await findPriorImports({
     contentHash,
     householdId: opts.householdId,
     accountId: Number.isNaN(chosenAccountId) ? null : chosenAccountId,
@@ -229,8 +232,8 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
       'This file was already imported. Change the CSV or clear duplicate import history to try again.',
   };
   // The one thing a second import of a file may add is a repeat charge the first
-  // one dropped, and it can only have dropped one if it skipped something.
-  if (alreadyImported && !prior.skippedDuplicateCount) return alreadyImportedResult;
+  // one dropped.
+  if (alreadyImported && droppableRepeats === 0) return alreadyImportedResult;
 
   // Delegate PDF files to parseStatementFile + commitStatementImport.
   // Note: /api/import/upload calls importCsvFile directly (not parseStatementFile), so PDF
@@ -244,6 +247,7 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
       fileName: name,
       contentHash,
       accountId: chosenAccountId,
+      alreadyImported,
       failure: { batchLabel: 'pdf-parse-error', reason: 'pdf_parse_error' },
     });
     return alreadyImported && result.inserted === 0 ? alreadyImportedResult : result;
@@ -402,6 +406,7 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
       fileName: name,
       contentHash,
       accountId: account.id,
+      alreadyImported,
       failure: { batchLabel: 'parse-error', reason: 'parse_error' },
     });
     return alreadyImported && result.inserted === 0 ? alreadyImportedResult : result;
@@ -443,7 +448,7 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
   const planWarnings: string[] = importedElsewhereWarnings(elsewhere);
   let mappedRows = parsedRows;
   if (alreadyImported) {
-    mappedRows = await findDroppedRepeats(account.id, parsedRows, prior.skippedDuplicateCount);
+    mappedRows = await findDroppedRepeats(account.id, parsedRows, droppableRepeats);
     if (mappedRows.length === 0) return alreadyImportedResult;
     skippedDup = parsedRows.length - mappedRows.length;
     planWarnings.push(DROPPED_REPEATS_NOTE);
@@ -464,6 +469,7 @@ export async function importCsvFile(opts: ImportCsvFileOpts) {
         // them from the wire.
         accountId: account.id,
         profileId,
+        ...(alreadyImported ? { rowScope: 'repeats' as const } : {}),
       },
       t,
     );
