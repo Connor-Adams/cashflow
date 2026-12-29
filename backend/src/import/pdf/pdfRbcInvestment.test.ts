@@ -67,63 +67,223 @@ test('savings deposit section with only opening/closing balances emits no transa
   assert.deepEqual(out.transactions, []);
 });
 
-// ─── fund activity (all values below are made up) ───────────────────────────
+// ---- Fund activity. The numbers and the label of one row are extracted as two
+// lines about 1.1 units apart, and either can come first. ----
 
-/** An RDSP statement whose fund activity section holds `rows`. */
-function rdspActivity(...rows: string[]) {
-  const lines: PdfLine[] = [
-    mkGlued('Your investment statement', 1, 780),
-    mkGlued('April 1, 2027 to June 30, 2027', 1, 760),
-    mkGlued('Your account number  400000001', 1, 700),
-    mkGlued('Registered Disability Savings Plan', 1, 680),
-    mkGlued('Your investment activity with Royal Mutual Funds Inc.', 2, 600),
-    mkGlued('Example Growth Portfolio - Sr. A (RBF999)', 2, 588),
-    ...rows.map((text, i) => mkGlued(text, 2, 576 - i)),
-    mkGlued('How to reach us', 2, 100),
+function fundStatement(...activityRows: string[]): PdfLine[] {
+  const texts = [
+    'Your investment activity with Royal Mutual Funds Inc.',
+    'Transaction                 transaction ($)   price ($)           of units    units you own   Total value ($)',
+    'Example Growth Portfolio - Sr. A (RBF999)',
+    ...activityRows,
+    'Page 6 of 8',
+    'How to reach us   How to invest with us',
   ];
-  const out = rbcInvestmentParser.parse(lines, { defaultCurrency: 'CAD' });
-  return (out.investmentActivities ?? []).map((a) => [
-    a.tradeDate,
-    a.activityType,
-    a.description,
-    a.quantity,
-    a.price,
-    a.amount,
-  ]);
+  return [
+    mkGlued('Your investment statement', 1, 780),
+    mkGlued('April 1, 2026 to June 30, 2026', 1, 760),
+    mkGlued('Your account number  100000001', 1, 700),
+    mkGlued('Registered Disability Savings Plan', 1, 680),
+    ...texts.map((text, i) => mkGlued(text, 6, 600 - i * 12)),
+  ];
 }
 
-test('fund activity: the row label may sit on the line below its numbers', () => {
-  assert.deepEqual(
-    rdspActivity(
-      '40.0000   1,000.000   40,000.00',
-      'Opening Balance',
-      'Apr 23 2027                           410.00   41.0000   10.000   1,010.000   41,410.00',
-      'Income Reinvested',
-      'Jun 30 2027                                   42.0000   1,010.000   42,420.00',
-      'Closing Balance',
-    ),
-    [['2027-04-23', 'reinvestment', 'Income Reinvested — Example Growth Portfolio - Sr. A', 10, 41, 410]],
+function fundActivities(...activityRows: string[]) {
+  const out = rbcInvestmentParser.parse(fundStatement(...activityRows), { defaultCurrency: 'CAD' });
+  return {
+    warnings: out.warnings,
+    rows: (out.investmentActivities ?? []).map((a) => ({
+      type: a.activityType,
+      date: a.tradeDate,
+      description: a.description,
+      quantity: a.quantity,
+      price: a.price,
+      amount: a.amount,
+    })),
+  };
+}
+
+const OPENING = ['10.0000   100.000   1,000.00', 'Opening Balance'];
+const CLOSING = ['Jun 30 2026                              12.0000   110.000   1,320.00', 'Closing Balance'];
+
+test('fund activity: a switch into the fund with its label on the next line is a purchase', () => {
+  const { rows, warnings } = fundActivities(
+    ...OPENING,
+    'Jun 03 2026                       110.00   11.0000   10.000   110.000   1,210.00',
+    'Investment Switch',
+    ...CLOSING,
   );
+  assert.deepEqual(rows, [{
+    type: 'buy',
+    date: '2026-06-03',
+    description: 'Investment Switch — Example Growth Portfolio - Sr. A',
+    quantity: 10,
+    price: 11,
+    amount: -110,
+  }]);
+  assert.deepEqual(warnings, []);
 });
 
-test('fund activity: numbers above the label still parse', () => {
-  assert.deepEqual(
-    rdspActivity('410.00   41.0000   10.000   1,010.000   41,410.00', 'Apr 23 2027   Income Reinvested'),
-    [['2027-04-23', 'reinvestment', 'Income Reinvested — Example Growth Portfolio - Sr. A', 10, 41, 410]],
-  );
+test('fund activity: a closing balance with its label on the next line is not an activity', () => {
+  assert.deepEqual(fundActivities(...OPENING, ...CLOSING).rows, []);
 });
 
-test('fund activity: an investment switch is a buy or a sell by the way the units move', () => {
-  assert.deepEqual(
-    rdspActivity(
-      'May 03 2027                       800.00   40.0000   20.000   1,020.000   40,800.00',
-      'Investment Switch',
-      'May 04 2027                       -400.00   40.0000   -10.000   1,010.000   40,400.00',
-      'Investment Switch',
-    ),
-    [
-      ['2027-05-03', 'buy', 'Investment Switch — Example Growth Portfolio - Sr. A', 20, 40, -800],
-      ['2027-05-04', 'sell', 'Investment Switch — Example Growth Portfolio - Sr. A', 10, 40, 400],
-    ],
+test('fund activity: reinvested income reads the same whichever line comes first', () => {
+  const numbers = '55.00   11.0000   5.000   105.000   1,155.00';
+  const expected = [{
+    type: 'reinvestment',
+    date: '2026-06-23',
+    description: 'Income Reinvested — Example Growth Portfolio - Sr. A',
+    quantity: 5,
+    price: 11,
+    amount: 55,
+  }];
+  const labelLast = fundActivities(
+    ...OPENING,
+    'Jun 23 2026   Income Record Date Holdings   100.000',
+    `Jun 23 2026                           ${numbers}`,
+    'Income Reinvested',
+    '0.0000   0.000',
+    '( 0.5500000 per Unit )',
+    ...CLOSING,
   );
+  const numbersFirst = fundActivities(
+    ...OPENING,
+    'Jun 23 2026   Income Record Date Holdings   100.000',
+    numbers,
+    'Jun 23 2026   Income Reinvested',
+    '0.0000   0.000',
+    '( 0.5500000 per Unit )',
+    '12.0000   105.000   1,260.00',
+    'Jun 30 2026   Closing Balance',
+  );
+  assert.deepEqual(labelLast.rows, expected);
+  assert.deepEqual(numbersFirst.rows, expected);
+});
+
+test('fund activity: a switch out of the fund is a sale', () => {
+  const { rows } = fundActivities(
+    ...OPENING,
+    'Jun 03 2026                       -110.00   11.0000   -10.000   90.000   990.00',
+    'Investment Switch',
+    ...CLOSING,
+  );
+  assert.deepEqual(rows.map((r) => [r.type, r.quantity, r.amount]), [['sell', 10, 110]]);
+});
+
+test('fund activity: an unfamiliar label that moves units is still money in or out', () => {
+  const { rows } = fundActivities(
+    ...OPENING,
+    'Jun 03 2026                       110.00   11.0000   10.000   110.000   1,210.00',
+    'Government Grant',
+    ...CLOSING,
+  );
+  assert.deepEqual(rows.map((r) => [r.type, r.quantity, r.amount]), [['buy', 10, -110]]);
+});
+
+test('fund activity: return of capital, which moves no units, is left as it was', () => {
+  const { rows } = fundActivities(
+    'Jun 01 2026   Return of Capital   30.00',
+    '(0.0800000)',
+    ...OPENING,
+    ...CLOSING,
+  );
+  assert.deepEqual(rows, [{
+    type: 'other',
+    date: '2026-06-01',
+    description: 'Return of Capital — Example Growth Portfolio - Sr. A',
+    quantity: null,
+    price: null,
+    amount: 30,
+  }]);
+});
+
+test('fund activity: a row with no label is reported, never guessed at', () => {
+  const { rows, warnings } = fundActivities(
+    ...OPENING,
+    'Jun 03 2026                       110.00   11.0000   10.000   110.000   1,210.00',
+    'Jun 05 2026                       220.00   11.0000   20.000   130.000   1,430.00',
+    'Purchase',
+    ...CLOSING,
+  );
+  assert.deepEqual(rows.map((r) => [r.type, r.date]), [['buy', '2026-06-05']]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /2026-06-03/);
+});
+
+// ---- Savings deposit rows split into two lines the same way. ----
+
+function savingsDeposit(...rows: string[]) {
+  const texts = [
+    'Your investment activity with Royal Bank of Canada',
+    'Your savings deposit activity',
+    'Amount of',
+    'Transaction                                        transaction ($)   Total value ($)',
+    'RBC Savings Deposit',
+    ...rows,
+    'Page 4 of 8',
+  ];
+  const lines = [
+    ...fundStatement(...OPENING, ...CLOSING).slice(0, 4),
+    ...texts.map((text, i) => mkGlued(text, 4, 690 - i * 12)),
+    ...fundStatement(...OPENING, ...CLOSING).slice(4),
+  ];
+  const out = rbcInvestmentParser.parse(lines, { defaultCurrency: 'CAD' });
+  return {
+    warnings: out.warnings,
+    rows: out.transactions.map((t) => ({
+      date: t.date,
+      text: t.merchantRaw,
+      amount: t.amount,
+      type: t.overrideTxnType ?? null,
+      hint: t.txnTypeHint ?? null,
+    })),
+  };
+}
+
+const INTEREST = { date: '2026-06-03', text: 'Interest Reinvested', amount: 1.25, type: 'interest', hint: null };
+const SWITCH = { date: '2026-06-03', text: 'Investment Switch', amount: -501.25, type: 'investment', hint: null };
+
+test('savings deposit: rows with their numbers on the line above are read', () => {
+  const { rows, warnings } = savingsDeposit(
+    '500.00',
+    'Opening Balance',
+    '1.25   501.25',
+    'Jun 03 2026   Interest Reinvested',
+    '-501.25   0.00',
+    'Jun 03 2026   Investment Switch',
+    '0.00',
+    'Jun 30 2026   Closing Balance',
+  );
+  assert.deepEqual(rows, [INTEREST, SWITCH]);
+  assert.deepEqual(warnings, []);
+});
+
+test('savings deposit: rows with their label on the line below are read the same', () => {
+  const { rows, warnings } = savingsDeposit(
+    '500.00',
+    'Opening Balance',
+    'Jun 03 2026                       1.25   501.25',
+    'Interest Reinvested',
+    'Jun 03 2026                       -501.25   0.00',
+    'Investment Switch',
+    'Jun 30 2026                       0.00',
+    'Closing Balance',
+  );
+  assert.deepEqual(rows, [INTEREST, SWITCH]);
+  assert.deepEqual(warnings, []);
+});
+
+test('savings deposit: money going out is never left to be guessed as spending', () => {
+  const { rows } = savingsDeposit('-40.00   460.00', 'Jun 10 2026   Withdrawal');
+  assert.deepEqual(rows, [
+    { date: '2026-06-10', text: 'Withdrawal', amount: -40, type: null, hint: 'transfer' },
+  ]);
+});
+
+test('a row with a label but no amount is reported, not dropped in silence', () => {
+  const { rows, warnings } = savingsDeposit('Jun 10 2026   Contribution', '500.00', 'Jun 30 2026   Closing Balance');
+  assert.deepEqual(rows, []);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /2026-06-10/);
 });
