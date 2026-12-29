@@ -15,9 +15,16 @@ function fmtPct(x: number): string {
   return `${x.toFixed(2)}%`
 }
 
-function fmtDelta(x: number): string {
+function fmtDelta(x: number | null): string {
+  if (x == null) return 'not available'
   const sign = x >= 0 ? '+' : ''
   return `${sign}${x.toFixed(2)}%`
+}
+
+/** Green and red are for a measured return; no data gets neither. */
+function returnTone(twrPct: number | null): string {
+  if (twrPct == null) return 'text-muted-foreground'
+  return twrPct >= 0 ? 'text-positive' : 'text-negative'
 }
 
 const KEYS: Array<keyof PerformanceStatsRowProps['presetStats']> = ['1M', '3M', 'YTD', '1Y', 'All']
@@ -27,12 +34,11 @@ export function PerformanceStatsRow({ presetStats }: PerformanceStatsRowProps) {
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
       {KEYS.map((k) => {
         const stat = presetStats[k]
-        const positive = stat.twrPct >= 0
         return (
           <Card key={k}>
             <p className="text-sm text-muted-foreground">{k}</p>
-            <p className={`text-2xl font-semibold ${positive ? 'text-positive' : 'text-negative'}`}>
-              {fmtPct(stat.twrPct)}
+            <p className={`text-2xl font-semibold ${returnTone(stat.twrPct)}`}>
+              {stat.twrPct == null ? 'Not available' : fmtPct(stat.twrPct)}
             </p>
             <p className="text-xs text-muted-foreground mt-1">
               vs benchmark: {fmtDelta(stat.vsBenchmarkDeltaPct)}

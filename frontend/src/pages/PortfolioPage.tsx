@@ -1190,7 +1190,7 @@ function RealizedPanel() {
   return (
     <DateRangePanel
       state={state}
-      isEmpty={(d) => d.events.length === 0}
+      isEmpty={(d) => d.events.length === 0 && d.unmatchedSells === 0}
       emptyMessage="No realized SELL events yet. Realized gain/loss appears here after a sell activity is imported."
     >
       {(data, loading) => <RealizedBody data={data} loading={loading} />}
@@ -1224,6 +1224,11 @@ function RealizedBody({
   return (
     <>
       <RealizedTotalsSection totals={data.totals} loading={loading} />
+      {data.unmatchedSells > 0 && (
+        <p className="mt-2 text-sm text-muted-foreground">
+          {`${data.unmatchedSells} ${data.unmatchedSells === 1 ? 'sell is' : 'sells are'} not included: no matching purchase was found.`}
+        </p>
+      )}
       <RealizedBySecurityTable rows={data.bySecurity} />
       <RealizedEventsTable events={eventsWithRunning} />
     </>
@@ -1269,7 +1274,7 @@ function RealizedBySecurityTable({ rows }: { rows: RealizedBySecurityRowData[] }
       </TableHeader>
       <TableBody>
         {rows.map((row) => (
-          <TableRow key={`${row.securityId}|${row.currency}`}>
+          <TableRow key={`${row.securityId ?? row.symbol}|${row.currency}`}>
             <TableCell>
               <SymbolLink
                 securityId={row.securityId}

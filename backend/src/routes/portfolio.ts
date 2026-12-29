@@ -1,4 +1,4 @@
-import { Router, type Request } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { Op, col, fn } from 'sequelize';
 import { logger } from '../observability/logger';
 import {
@@ -21,14 +21,18 @@ import {
   computeWeightPct,
   computeTotalReturnPct,
   computeUnifiedTodayDelta,
+  previousClose,
+  quoteDay,
 } from '../portfolio/metrics';
+import { parseOptionContract } from '../portfolio/optionContract';
 import { currentAuth } from '../auth/middleware';
 import { visibleAccountWhere } from '../auth/scope';
 import { resolveHouseholdToday } from '../time/householdToday';
 import { apiReadLimiter } from './apiRateLimit';
 import { computeAcb, type AcbActivity, type AcbResult } from '../portfolio/acb';
 import { latestActivePositions } from '../portfolio/latestHoldings';
-import { resolveHoldingMarketValue } from '../portfolio/valuation';
+import { inOneCurrency, quoteForHolding, valueHolding, type ValuedHolding } from '../portfolio/valuation';
+import { exchange, loadRatesToCad, type RatesToCad } from '../portfolio/ratesToCad';
 import { normalizeActivitiesToCad } from '../portfolio/normalizeActivitiesCurrency';
 import { ensureFxRate } from '../fx/bankOfCanada';
 import {
@@ -136,6 +140,45 @@ async function buildUnifiedCadTotal(
   return { baseCurrency: 'CAD', marketValue: total, ratesUsed };
 }
 
+/** Every currency these holdings are printed or quoted in. */
+function holdingCurrencies(holdings: HoldingSnapshot[], prices: Map<number, SecurityPrice>): string[] {
+  return [...new Set(holdings.flatMap((h) => [h.currency, prices.get(h.securityId)?.currency ?? h.currency]))];
+}
+
+type RateUsed = { from: string; to: string; rate: number; ratedDate: string };
+
+/** The rates of these currencies, for a response that shows converted amounts. */
+function ratesUsedFor(currencies: Iterable<string>, rates: RatesToCad): RateUsed[] {
+  return [...new Set(currencies)].flatMap((from) => {
+    const rate = from === 'CAD' ? undefined : rates.get(from);
+    return rate ? [{ from, to: 'CAD', ...rate }] : [];
+  });
+}
+
+/** The rates behind the holdings shown in CAD that are printed or quoted in another currency. */
+function holdingRatesUsed(
+  holdings: HoldingSnapshot[],
+  prices: Map<number, SecurityPrice>,
+  shownIn: (holding: HoldingSnapshot) => string | undefined,
+  rates: RatesToCad,
+): RateUsed[] {
+  return ratesUsedFor(holdingCurrencies(holdings.filter((h) => shownIn(h) === 'CAD'), prices), rates);
+}
+
+/** Add the rates the rows were converted at to those of the total. */
+function mergeRates(total: RateUsed[], rows: RateUsed[]): RateUsed[] {
+  return [...total, ...rows.filter((row) => !total.some((used) => used.from === row.from))];
+}
+
+/** Answer 502 when one of the currencies cannot be converted: at parity the figures would be wrong. */
+function refuseWithoutRates(res: Response, currencies: Iterable<string>, rates: RatesToCad): boolean {
+  const missing = [...currencies].find((currency) => currency !== 'CAD' && !rates.has(currency));
+  if (!missing) return false;
+  logger.warn({ fromCurrency: missing, toCurrency: 'CAD', module: 'portfolio' }, 'portfolio_missing_fx_rate');
+  res.status(502).json({ error: `FX rate unavailable for ${missing}→CAD` });
+  return true;
+}
+
 /**
  * Pull the most-recent HoldingSnapshot row for every (account, security)
  * tuple in the caller's visible scope. Returns the rows AND a parallel
@@ -179,37 +222,28 @@ router.get('/', apiReadLimiter, async (req, res, next) => {
       ...new Set(latestHoldings.map((h) => h.securityId)),
     ]);
     const securityIds = [...new Set(latestHoldings.map((h) => h.securityId))];
-    const currencies = [...new Set(latestHoldings.map((h) => {
-      const lp = prices.get(h.securityId);
-      return (lp?.currency ?? h.currency) as string;
-    }))];
     const accountIdsForCtx = accounts.map((a) => a.id);
     const metricsCtx = await loadMetricsContext({
       securityIds,
-      currencies,
+      currencies: holdingCurrencies(latestHoldings, prices),
       accountIds: accountIdsForCtx,
     });
 
     const totals = new Map<string, number>();
     const holdingDtos = latestHoldings.map((holding) => {
       const security = holding.get('security') as Security | undefined;
-      const latestPrice = prices.get(holding.securityId);
+      const latestPrice = quoteForHolding(holding, prices.get(holding.securityId));
       const quantity = n(holding.quantity) ?? 0;
-      const importedValue = n(holding.marketValue);
-      const quotePrice = n(latestPrice?.price);
-      const { marketValue } = resolveHoldingMarketValue({
-        quantity,
-        importedValue,
-        importedPrice: n(holding.price),
-        quotePrice,
-      });
-      const cur = latestPrice?.currency || holding.currency;
+      const { marketValue, costBasis, currency: cur } = valueHolding(
+        holding, prices.get(holding.securityId), metricsCtx.fxRates,
+      );
       totals.set(cur, (totals.get(cur) ?? 0) + marketValue);
       const rowMetrics = computeRowMetrics({
         ctx: metricsCtx,
         securityId: holding.securityId,
         qty: quantity,
-        costBasis: n(holding.costBasis),
+        costBasis,
+        currency: cur,
       });
       return {
         id: holding.id,
@@ -219,9 +253,11 @@ router.get('/', apiReadLimiter, async (req, res, next) => {
         quantity,
         price: n(holding.price),
         marketValue,
-        importedMarketValue: importedValue,
-        costBasis: n(holding.costBasis),
-        unrealizedGainLoss: n(holding.unrealizedGainLoss),
+        importedMarketValue: n(holding.marketValue),
+        costBasis,
+        // From the market value beside it. The broker's own figure is as old as
+        // the statement and would not add up with a live price.
+        unrealizedGainLoss: costBasis != null ? marketValue - costBasis : null,
         currency: cur,
         sourceReference: holding.sourceReference,
         importBatch: holding.importBatch,
@@ -275,10 +311,8 @@ router.get('/', apiReadLimiter, async (req, res, next) => {
     // Per-row weight pct now that unifiedTotal is known.
     if (unifiedTotal) {
       for (const dto of holdingDtos) {
-        const fxRate =
-          dto.currency === 'CAD' ? 1 : metricsCtx.fxRates.get(dto.currency);
-        if (fxRate == null) continue;
-        const cadMV = dto.marketValue * fxRate;
+        const cadMV = exchange(dto.marketValue, dto.currency, 'CAD', metricsCtx.fxRates);
+        if (cadMV == null) continue;
         dto.weightPct = computeWeightPct({
           ctx: metricsCtx,
           cadMarketValue: cadMV,
@@ -289,17 +323,17 @@ router.get('/', apiReadLimiter, async (req, res, next) => {
 
     const todayDelta = computeUnifiedTodayDelta({
       ctx: metricsCtx,
-      holdings: latestHoldings.map((h) => {
-        const lp = prices.get(h.securityId);
-        return {
-          securityId: h.securityId,
-          quantity: n(h.quantity) ?? 0,
-          currency: lp?.currency ?? h.currency,
-        };
-      }),
+      holdings: latestHoldings.map((h) => ({ securityId: h.securityId, quantity: n(h.quantity) ?? 0 })),
     });
+    const shownIn = new Map(holdingDtos.map((dto) => [dto.id, dto.currency]));
+    const rowRates = holdingRatesUsed(latestHoldings, prices, (h) => shownIn.get(h.id), metricsCtx.fxRates);
     const unifiedTotalWithDelta = unifiedTotal
-      ? { ...unifiedTotal, todayChangePct: todayDelta.todayChangePct, todayChangeCad: todayDelta.todayChangeCad }
+      ? {
+          ...unifiedTotal,
+          ratesUsed: mergeRates(unifiedTotal.ratesUsed, rowRates),
+          todayChangePct: todayDelta.todayChangePct,
+          todayChangeCad: todayDelta.todayChangeCad,
+        }
       : null;
 
     res.json({
@@ -344,28 +378,6 @@ router.get('/', apiReadLimiter, async (req, res, next) => {
 });
 
 /**
- * Compute current market value for one HoldingSnapshot row using the
- * latest quote when available, falling back to the imported broker
- * market value. Returns { marketValue, currency }.
- */
-function valueHolding(
-  holding: HoldingSnapshot,
-  latestPrice?: SecurityPrice
-): { marketValue: number; currency: string } {
-  const quantity = n(holding.quantity) ?? 0;
-  const quotePrice = n(latestPrice?.price);
-  const importedValue = n(holding.marketValue);
-  const { marketValue } = resolveHoldingMarketValue({
-    quantity,
-    importedValue,
-    importedPrice: n(holding.price),
-    quotePrice,
-  });
-  const currency = latestPrice?.currency || holding.currency;
-  return { marketValue, currency };
-}
-
-/**
  * GET /api/portfolio/allocation — current asset allocation by asset
  * type, security, and account. Percentages are computed per currency
  * bucket so we never mix CAD and USD into one denominator.
@@ -378,16 +390,18 @@ router.get('/allocation', async (req, res, next) => {
     ]);
     const accountById = new Map(accounts.map((a) => [a.id, a]));
 
-    type ValuedHolding = {
-      holding: HoldingSnapshot;
-      security: Security | undefined;
-      marketValue: number;
-      currency: string;
-    };
-    const valued: ValuedHolding[] = latestHoldings.map((holding) => {
+    // Rates only for the holdings whose statement and quote disagree.
+    const mixed = latestHoldings
+      .map((h) => holdingCurrencies([h], prices))
+      .filter((currencies) => currencies.length > 1)
+      .flat();
+    const rates = await loadRatesToCad(
+      mixed.filter((currency) => currency !== 'CAD'),
+      resolveHouseholdToday(currentAuth(req).household),
+    );
+    const valued = latestHoldings.map((holding) => {
       const security = holding.get('security') as Security | undefined;
-      const latestPrice = prices.get(holding.securityId);
-      const { marketValue, currency } = valueHolding(holding, latestPrice);
+      const { marketValue, currency } = valueHolding(holding, prices.get(holding.securityId), rates);
       return { holding, security, marketValue, currency };
     });
 
@@ -695,14 +709,34 @@ router.get('/by-security', apiReadLimiter, async (req, res, next) => {
       } | null;
     };
 
+    // Slice A — metrics enrichment
+    const securityIds = [...new Set(latestHoldings.map((h) => h.securityId))];
+    const accountIdsForCtx = accounts.map((a) => a.id);
+    const metricsCtx = await loadMetricsContext({
+      securityIds,
+      currencies: holdingCurrencies(latestHoldings, prices),
+      accountIds: accountIdsForCtx,
+    });
+
+    // One row adds up several accounts, so their amounts must be in one currency.
+    const valuedById = new Map<number, ValuedHolding>();
+    for (const securityId of securityIds) {
+      const held = latestHoldings.filter((h) => h.securityId === securityId);
+      const valued = inOneCurrency(
+        held.map((h) => valueHolding(h, prices.get(securityId), metricsCtx.fxRates)), metricsCtx.fxRates,
+      );
+      if (valued) held.forEach((h, i) => valuedById.set(h.id, valued[i]));
+      else if (refuseWithoutRates(res, holdingCurrencies(held, prices), metricsCtx.fxRates)) return;
+    }
+
     const map = new Map<number, Row>();
     for (const holding of latestHoldings) {
       const security = holding.get('security') as Security | undefined;
-      if (!security) continue;
+      const valued = valuedById.get(holding.id);
+      if (!security || !valued) continue;
       const latestPrice = prices.get(holding.securityId);
-      const { marketValue, currency } = valueHolding(holding, latestPrice);
+      const { marketValue, costBasis: cost, currency } = valued;
       const qty = n(holding.quantity) ?? 0;
-      const cost = n(holding.costBasis);
       const accountName = accountById.get(holding.accountId)?.name ?? String(holding.accountId);
 
       const existing = map.get(security.id);
@@ -766,16 +800,6 @@ router.get('/by-security', apiReadLimiter, async (req, res, next) => {
     }
     rows.sort((a, b) => b.totalMarketValue - a.totalMarketValue);
 
-    // Slice A — metrics enrichment
-    const securityIds = rows.map((r) => r.securityId);
-    const currencies = [...new Set(rows.map((r) => r.currency))];
-    const accountIdsForCtx = accounts.map((a) => a.id);
-    const metricsCtx = await loadMetricsContext({
-      securityIds,
-      currencies,
-      accountIds: accountIdsForCtx,
-    });
-
     // Populate realizedBySec by computing ACB per security
     for (const row of rows) {
       const acts = await InvestmentActivity.findAll({
@@ -797,7 +821,10 @@ router.get('/by-security', apiReadLimiter, async (req, res, next) => {
       }));
       const { normalized } = await normalizeActivitiesToCad(acbInput);
       const acb = computeAcb(normalized);
-      metricsCtx.realizedBySec.set(row.securityId, acb.realizedTotal);
+      const own = metricsCtx.securityCurrency.get(row.securityId) ?? acb.currency;
+      metricsCtx.realizedBySec.set(
+        row.securityId, exchange(acb.realizedTotal, acb.currency || own, own, metricsCtx.fxRates),
+      );
     }
 
     // Build totals-by-currency map for unifiedTotal
@@ -814,14 +841,13 @@ router.get('/by-security', apiReadLimiter, async (req, res, next) => {
 
     // Per-row metrics + weightPct + totalReturnPct
     const rowsWithMetrics = rows.map((row) => {
-      const fxRate =
-        row.currency === 'CAD' ? 1 : metricsCtx.fxRates.get(row.currency);
-      const cadMV = fxRate != null ? row.totalMarketValue * fxRate : null;
+      const cadMV = exchange(row.totalMarketValue, row.currency, 'CAD', metricsCtx.fxRates);
       const m = computeRowMetrics({
         ctx: metricsCtx,
         securityId: row.securityId,
         qty: row.totalQuantity,
         costBasis: row.totalCostBasis,
+        currency: row.currency,
       });
       return {
         ...row,
@@ -840,6 +866,7 @@ router.get('/by-security', apiReadLimiter, async (req, res, next) => {
           securityId: row.securityId,
           currentMV: row.totalMarketValue,
           costBasis: row.totalCostBasis,
+          currency: row.currency,
         }),
       };
     });
@@ -849,11 +876,18 @@ router.get('/by-security', apiReadLimiter, async (req, res, next) => {
       holdings: rows.map((r) => ({
         securityId: r.securityId,
         quantity: r.totalQuantity,
-        currency: r.currency,
       })),
     });
+    const rowRates = holdingRatesUsed(
+      latestHoldings, prices, (h) => valuedById.get(h.id)?.currency, metricsCtx.fxRates,
+    );
     const unifiedTotalWithDelta = unifiedTotal
-      ? { ...unifiedTotal, todayChangePct: todayDelta.todayChangePct, todayChangeCad: todayDelta.todayChangeCad }
+      ? {
+          ...unifiedTotal,
+          ratesUsed: mergeRates(unifiedTotal.ratesUsed, rowRates),
+          todayChangePct: todayDelta.todayChangePct,
+          todayChangeCad: todayDelta.todayChangeCad,
+        }
       : null;
 
     res.json({ rows: rowsWithMetrics, unifiedTotal: unifiedTotalWithDelta });
@@ -862,27 +896,32 @@ router.get('/by-security', apiReadLimiter, async (req, res, next) => {
   }
 });
 
-/**
- * Run the ACB engine once per (accountId, securityId) pair that has
- * at least one SELL within scope. Returns the realized events plus
- * lookups for symbol/account name.
- */
 type RealizedRunRow = {
   accountId: number;
   accountName: string;
-  securityId: number;
+  /** Null for an option contract: its trades are not linked to a security. */
+  securityId: number | null;
   symbol: string;
   name: string | null;
   acb: AcbResult;
 };
 
+/** Trades of one position: one security, or one option contract, in one account. */
+type RealizedGroup = Omit<RealizedRunRow, 'acb' | 'accountName'> & { rows: InvestmentActivity[] };
+
+/**
+ * Run the ACB engine once per position (security or option contract, per
+ * account) that has at least one SELL within scope. Returns the realized events
+ * plus lookups for symbol/account name, and how many sells without a security
+ * were left out because no purchase could be matched to them.
+ */
 async function runAcbForSells(
   accounts: Account[],
   dateFrom: string | null,
   dateTo: string | null
-): Promise<RealizedRunRow[]> {
+): Promise<{ runs: RealizedRunRow[]; unmatchedSells: number }> {
   const accountIds = accounts.map((a) => a.id);
-  if (accountIds.length === 0) return [];
+  if (accountIds.length === 0) return { runs: [], unmatchedSells: 0 };
   const accountById = new Map(accounts.map((a) => [a.id, a]));
 
   // We need ALL buy+sell activities for any (account, security) pair
@@ -893,7 +932,6 @@ async function runAcbForSells(
   const sellWhere: Record<string, unknown> = {
     accountId: accountIds,
     activityType: 'sell',
-    securityId: { [Op.ne]: null },
   };
   if (dateFrom || dateTo) {
     const cond: Record<symbol, string> = {};
@@ -902,18 +940,16 @@ async function runAcbForSells(
     sellWhere.tradeDate = cond;
   }
   const sells = await InvestmentActivity.findAll({ where: sellWhere });
-  const pairs = new Set<string>();
-  for (const s of sells) {
-    if (s.securityId == null) continue;
-    pairs.add(`${s.accountId}:${s.securityId}`);
-  }
-  if (pairs.size === 0) return [];
+  if (sells.length === 0) return { runs: [], unmatchedSells: 0 };
+  // Rows without a security come in per account and are told apart by contract
+  // below, so buys of different contracts are never pooled into one cost.
+  const pairs = new Set(sells.map((s) => `${s.accountId}:${s.securityId ?? ''}`));
 
   // Load every BUY+SELL activity for those pairs (no date filter, so
   // ACB walks from the start of the position).
   const conditions = [...pairs].map((p) => {
-    const [a, s] = p.split(':').map(Number);
-    return { accountId: a, securityId: s };
+    const [a, s] = p.split(':');
+    return { accountId: Number(a), securityId: s === '' ? null : Number(s) };
   });
   const allActivities = await InvestmentActivity.findAll({
     where: {
@@ -935,21 +971,32 @@ async function runAcbForSells(
     ],
   });
 
-  // Group by (account, security) and run ACB.
-  const grouped = new Map<string, InvestmentActivity[]>();
+  // Group by (account, security or contract) and run ACB.
+  const inRange = (date: string) => (!dateFrom || date >= dateFrom) && (!dateTo || date <= dateTo);
+  let unmatchedSells = 0;
+  const grouped = new Map<string, RealizedGroup>();
   for (const row of allActivities) {
-    if (row.securityId == null) continue;
-    const key = `${row.accountId}:${row.securityId}`;
-    const existing = grouped.get(key);
-    if (existing) existing.push(row);
-    else grouped.set(key, [row]);
+    const security = row.get('security') as Security | undefined;
+    const contract = row.securityId == null ? parseOptionContract(row.description) : null;
+    if (row.securityId == null && !contract) {
+      if (row.activityType === 'sell' && inRange(row.tradeDate)) unmatchedSells += 1;
+      continue;
+    }
+    if (row.securityId != null && !security) continue;
+    const key = `${row.accountId}:${row.securityId ?? contract?.key}`;
+    const group = grouped.get(key) ?? {
+      accountId: row.accountId,
+      securityId: row.securityId,
+      symbol: security?.symbol ?? contract?.label ?? '',
+      name: security?.name ?? null,
+      rows: [],
+    };
+    group.rows.push(row);
+    grouped.set(key, group);
   }
 
   const out: RealizedRunRow[] = [];
-  for (const [key, rows] of grouped) {
-    const [accId, secId] = key.split(':').map(Number);
-    const security = rows[0].get('security') as Security | undefined;
-    if (!security) continue;
+  for (const { rows, ...position } of grouped.values()) {
     const acbInput: AcbActivity[] = rows.map((r) => ({
       id: r.id,
       tradeDate: r.tradeDate,
@@ -968,24 +1015,24 @@ async function runAcbForSells(
     const acb = computeAcb(normalized);
     acb.warnings.push(...fxWarnings);
     // Filter realized events by date range, if requested.
-    if (dateFrom || dateTo) {
-      acb.realizedEvents = acb.realizedEvents.filter((e) => {
-        if (dateFrom && e.tradeDate < dateFrom) return false;
-        if (dateTo && e.tradeDate > dateTo) return false;
-        return true;
-      });
-      acb.realizedTotal = acb.realizedEvents.reduce((sum, e) => sum + e.realizedGain, 0);
+    acb.realizedEvents = acb.realizedEvents.filter((e) => inRange(e.tradeDate));
+    if (position.securityId == null) {
+      // An option sold without enough bought was written, or its purchase was
+      // never imported. Its proceeds are not a gain either way.
+      const soldQty = new Map(rows.map((r) => [r.id, n(r.quantity) ?? 0]));
+      const matched = acb.realizedEvents.filter((e) => (soldQty.get(e.activityId) ?? 0) <= e.qtySold + 1e-9);
+      const sold = rows.filter((r) => r.activityType === 'sell' && inRange(r.tradeDate));
+      unmatchedSells += sold.length - matched.length;
+      acb.realizedEvents = matched;
     }
+    acb.realizedTotal = acb.realizedEvents.reduce((sum, e) => sum + e.realizedGain, 0);
     out.push({
-      accountId: accId,
-      accountName: accountById.get(accId)?.name ?? String(accId),
-      securityId: secId,
-      symbol: security.symbol,
-      name: security.name,
+      ...position,
+      accountName: accountById.get(position.accountId)?.name ?? String(position.accountId),
       acb,
     });
   }
-  return out;
+  return { runs: out, unmatchedSells };
 }
 
 /**
@@ -998,12 +1045,12 @@ router.get('/realized', async (req, res, next) => {
       order: [['name', 'ASC']],
     });
     const { dateFrom, dateTo } = parseDateRange(req);
-    const runs = await runAcbForSells(accounts, dateFrom, dateTo);
+    const { runs, unmatchedSells } = await runAcbForSells(accounts, dateFrom, dateTo);
 
     type Totals = { currency: string; realizedGain: number; eventCount: number };
     const totals = new Map<string, Totals>();
     type SecRow = {
-      securityId: number;
+      securityId: number | null;
       symbol: string;
       name: string | null;
       currency: string;
@@ -1013,7 +1060,7 @@ router.get('/realized', async (req, res, next) => {
     const bySec = new Map<string, SecRow>();
     const events: Array<{
       activityId: number;
-      securityId: number;
+      securityId: number | null;
       symbol: string;
       tradeDate: string;
       qtySold: number;
@@ -1036,7 +1083,7 @@ router.get('/realized', async (req, res, next) => {
         t.eventCount += 1;
         totals.set(e.currency, t);
 
-        const secKey = `${run.securityId}|${e.currency}`;
+        const secKey = `${run.securityId ?? run.symbol}|${e.currency}`;
         const sr = bySec.get(secKey) ?? {
           securityId: run.securityId,
           symbol: run.symbol,
@@ -1071,6 +1118,7 @@ router.get('/realized', async (req, res, next) => {
       totals: [...totals.values()].sort((a, b) => a.currency.localeCompare(b.currency)),
       bySecurity: [...bySec.values()].sort((a, b) => b.realizedGain - a.realizedGain),
       events,
+      unmatchedSells,
     });
   } catch (e) {
     next(e);
@@ -1537,8 +1585,12 @@ router.get('/security/:id', async (req, res, next) => {
     // newest statement was absent from that statement, i.e. fully sold
     // (imports write no zero-quantity tombstones; same inference as
     // latestActivePositions). Judged per account so a newer statement on one
-    // account never zeroes another's position.
-    const staleAccountIds = new Set<number>();
+    // account never zeroes another's position. A closed account holds nothing
+    // now either, as in loadVisibleLatestHoldings.
+    const today = resolveHouseholdToday(currentAuth(req).household);
+    const staleAccountIds = new Set(
+      accounts.filter((a) => a.closedAt != null && a.closedAt <= today).map((a) => a.id),
+    );
     if (latestByAccount.size > 0) {
       const newestRows = (await HoldingSnapshot.findAll({
         attributes: [
@@ -1577,8 +1629,44 @@ router.get('/security/:id', async (req, res, next) => {
       currentMarketValue: number;
       currentCostBasis: number;
       currentUnrealizedGainLoss: number | null;
+      /** Of the value, the cost and the gain. The ACB history has its own. */
+      currency: string;
       acb: AcbResult;
     };
+
+    // The page adds up accounts, income and realized gains. When they are not all
+    // in the security's currency, everything is converted to CAD.
+    const held = [...latestByAccount.values()].filter((h) => !staleAccountIds.has(h.accountId));
+    const incomeActivities = allActivities.filter((a) => a.activityType === 'dividend' || a.activityType === 'interest');
+    const cutoff365 = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10);
+    const divs365 = await SecurityDividend.findAll({
+      where: { securityId, exDividendDate: { [Op.gte]: cutoff365 } },
+    });
+    const currencies = new Set([
+      security.currency,
+      ...holdingCurrencies(held, priceMap),
+      ...incomeActivities.map((a) => a.currency),
+      ...divs365.map((d) => d.currency),
+      // A realized gain is in the currency of the account's first activity.
+      ...[...actsByAccount.values()].map(([first]) => first.currency),
+    ]);
+    const isMixed = currencies.size > 1;
+    currencies.delete('CAD');
+    const rates = await loadRatesToCad(isMixed ? currencies : [], today);
+    if (isMixed && refuseWithoutRates(res, currencies, rates)) return;
+    const combinedCurrency = isMixed ? 'CAD' : security.currency;
+    const convertedFrom = new Set<string>();
+    const convert = (amount: number, from: string): number => {
+      if (amount === 0 || !from || from === combinedCurrency) return amount;
+      convertedFrom.add(from);
+      return exchange(amount, from, combinedCurrency, rates) ?? 0;
+    };
+
+    const valuedByAccount = new Map(held.map((h) => {
+      const { marketValue, costBasis, currency } = valueHolding(h, latestPrice, rates);
+      return [h.accountId, { marketValue: convert(marketValue, currency), costBasis: convert(costBasis ?? 0, currency) }];
+    }));
+
     const perAccount: PerAccount[] = [];
     let combinedQty = 0;
     let combinedMv = 0;
@@ -1586,7 +1674,6 @@ router.get('/security/:id', async (req, res, next) => {
     let combinedRealized = 0;
     let combinedDividend = 0;
     let combinedInterest = 0;
-    let combinedCurrency = security.currency;
 
     for (const accId of involvedAccountIds) {
       const acctName = accountById.get(accId)?.name ?? String(accId);
@@ -1614,10 +1701,9 @@ router.get('/security/:id', async (req, res, next) => {
       acb.warnings.push(...fxWarnings);
 
       const currentQuantity = latestHolding ? n(latestHolding.quantity) ?? 0 : 0;
-      const { marketValue: currentMarketValue, currency: holdingCurrency } = latestHolding
-        ? valueHolding(latestHolding, latestPrice)
-        : { marketValue: 0, currency: security.currency };
-      const currentCostBasis = latestHolding ? n(latestHolding.costBasis) ?? 0 : 0;
+      const current = valuedByAccount.get(accId);
+      const currentMarketValue = current?.marketValue ?? 0;
+      const currentCostBasis = current?.costBasis ?? 0;
       const currentUnrealizedGainLoss =
         latestHolding && currentCostBasis !== 0
           ? currentMarketValue - currentCostBasis
@@ -1630,22 +1716,20 @@ router.get('/security/:id', async (req, res, next) => {
         currentMarketValue,
         currentCostBasis,
         currentUnrealizedGainLoss,
+        currency: combinedCurrency,
         acb,
       });
 
       combinedQty += currentQuantity;
       combinedMv += currentMarketValue;
       combinedCost += currentCostBasis;
-      // TODO(acb-fx-followup): combinedRealized naively sums across currencies;
-      // mixed-currency positions need per-currency rollup. Out of scope here.
-      combinedRealized += acb.realizedTotal;
-      if (holdingCurrency) combinedCurrency = holdingCurrency;
-      for (const r of acts) {
-        // Preserve sign so interest charges aren't counted as income (#554).
-        const amt = n(r.amount) ?? 0;
-        if (r.activityType === 'dividend') combinedDividend += amt;
-        else if (r.activityType === 'interest') combinedInterest += amt;
-      }
+      combinedRealized += convert(acb.realizedTotal, acb.currency);
+    }
+    for (const a of incomeActivities) {
+      // Preserve sign so interest charges aren't counted as income (#554).
+      const amt = convert(n(a.amount) ?? 0, a.currency);
+      if (a.activityType === 'dividend') combinedDividend += amt;
+      else combinedInterest += amt;
     }
 
     const activitiesDto = allActivities.map((a) => ({
@@ -1675,15 +1759,25 @@ router.get('/security/:id', async (req, res, next) => {
       currency: h.currency,
     }));
 
-    // Today change %: needs current price + prevClose. Use latest SecurityPrice quote
-    // (refreshed via /prices/refresh). prevClose comes from yesterday's adj_close.
-    const dailyForToday = await SecurityDailyPrice.findAll({
+    // Today change %: the latest SecurityPrice quote (refreshed via /prices/refresh)
+    // against the close before the quote's own day.
+    const latestDaily = await SecurityDailyPrice.findOne({
       where: { securityId },
       order: [['date', 'DESC']],
-      limit: 2,
     });
     const todayPriceQuote = latestPrice ? Number(latestPrice.price) : null;
-    const prevClose = dailyForToday[0] ? Number(dailyForToday[0].adjClose) : null;
+    const quotedOn = latestPrice ? quoteDay(latestPrice.pricedAt, security.assetType) : null;
+    const closeBeforeQuote = quotedOn
+      ? previousClose(
+          await SecurityDailyPrice.findAll({
+            where: { securityId, date: { [Op.lt]: quotedOn } },
+            order: [['date', 'DESC']],
+            limit: 1,
+          }),
+          quotedOn,
+        )
+      : null;
+    const prevClose = closeBeforeQuote ? Number(closeBeforeQuote.adjClose) : null;
     const todayChangePct =
       todayPriceQuote != null && prevClose != null && prevClose !== 0
         ? ((todayPriceQuote - prevClose) / prevClose) * 100
@@ -1698,22 +1792,21 @@ router.get('/security/:id', async (req, res, next) => {
     const divs30 = await SecurityDividend.findAll({
       where: { securityId, exDividendDate: { [Op.gte]: cutoff30 } },
     });
-    const divPerUnit30 = divs30.reduce((s, d) => s + Number(d.amount), 0);
+    // Per unit, so in the currency of the security's prices.
+    const divPerUnit30 = divs30.reduce(
+      (s, d) => s + (exchange(Number(d.amount), d.currency, security.currency, rates) ?? 0), 0,
+    );
     // Base must be the raw close: adjClose is already deflated by the window's
     // dividends, and divPerUnit30 adds them explicitly (double count otherwise).
     const price30Val = price30 ? Number(price30.close) : null;
-    const todayForReturn = todayPriceQuote ?? (dailyForToday[0] ? Number(dailyForToday[0].adjClose) : null);
+    const todayForReturn = todayPriceQuote ?? (latestDaily ? Number(latestDaily.adjClose) : null);
     const thirtyDayReturnPct =
       price30Val != null && price30Val !== 0 && todayForReturn != null
         ? ((todayForReturn + divPerUnit30 - price30Val) / price30Val) * 100
         : null;
 
     // Yield on cost (TTM)
-    const cutoff365 = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10);
-    const divs365 = await SecurityDividend.findAll({
-      where: { securityId, exDividendDate: { [Op.gte]: cutoff365 } },
-    });
-    const divPerUnit365 = divs365.reduce((s, d) => s + Number(d.amount), 0);
+    const divPerUnit365 = divs365.reduce((s, d) => s + convert(Number(d.amount), d.currency), 0);
     const yieldOnCostPct =
       combinedCost > 0 && combinedQty > 0
         ? ((divPerUnit365 * combinedQty) / combinedCost) * 100
@@ -1738,6 +1831,9 @@ router.get('/security/:id', async (req, res, next) => {
         todayChangePct,
         thirtyDayReturnPct,
         yieldOnCostPct,
+        ratesUsed: mergeRates(
+          holdingRatesUsed(held, priceMap, () => combinedCurrency, rates), ratesUsedFor(convertedFrom, rates),
+        ),
       },
       activities: activitiesDto,
       holdings: holdingsDto,
@@ -2100,7 +2196,7 @@ router.get('/by-account-type', async (req, res, next) => {
       order: [['name', 'ASC']],
     });
     if (accounts.length === 0) {
-      res.json({ buckets: [], warnings: [], harvestCandidates: [] });
+      res.json({ buckets: [], warnings: [], harvestCandidates: [], ratesUsed: [] });
       return;
     }
     const accountIds = accounts.map((a) => a.id);
@@ -2113,13 +2209,9 @@ router.get('/by-account-type', async (req, res, next) => {
     const securityById = new Map(securities.map((s) => [s.id, s]));
 
     const prices = await latestPricesBySecurity(securityIdsRaw);
-    const currencies = [...new Set(latestHoldings.map((h) => {
-      const lp = prices.get(h.securityId);
-      return (lp?.currency ?? h.currency) as string;
-    }))];
     const metricsCtx = await loadMetricsContext({
       securityIds: securityIdsRaw,
-      currencies,
+      currencies: holdingCurrencies(latestHoldings, prices),
       accountIds,
     });
 
@@ -2190,13 +2282,12 @@ router.get('/by-account-type', async (req, res, next) => {
       const bucket = bucketMap.get(acctTaxStatus);
       if (!bucket) continue;
 
-      const latestPrice = prices.get(holding.securityId);
-      const { marketValue, currency } = valueHolding(holding, latestPrice);
+      const { marketValue, costBasis: cost, currency } = valueHolding(
+        holding, prices.get(holding.securityId), metricsCtx.fxRates,
+      );
       const qty = n(holding.quantity) ?? 0;
-      const cost = n(holding.costBasis);
-      const fxRate = currency === 'CAD' ? 1 : metricsCtx.fxRates.get(currency);
-      const marketValueCad = fxRate != null ? marketValue * fxRate : null;
-      const costBasisCad = fxRate != null && cost != null ? cost * fxRate : null;
+      const marketValueCad = exchange(marketValue, currency, 'CAD', metricsCtx.fxRates);
+      const costBasisCad = cost == null ? null : exchange(cost, currency, 'CAD', metricsCtx.fxRates);
       const unrealizedGainCad =
         marketValueCad != null && costBasisCad != null ? marketValueCad - costBasisCad : null;
 
@@ -2339,7 +2430,8 @@ router.get('/by-account-type', async (req, res, next) => {
       };
     });
 
-    res.json({ buckets, warnings, harvestCandidates });
+    const ratesUsed = ratesUsedFor(holdingCurrencies(latestHoldings, prices), metricsCtx.fxRates);
+    res.json({ buckets, warnings, harvestCandidates, ratesUsed });
   } catch (e) {
     next(e);
   }
@@ -2468,8 +2560,6 @@ router.get('/forward-income', async (req, res, next) => {
     interface AcctSecPair { accountId: number; securityId: number; qty: number; mvNative: number; costNative: number; currency: string; taxStatus: string; }
     const pairs: AcctSecPair[] = [];
     const totalQtyBySec = new Map<number, number>();
-    const totalMvBySec = new Map<number, number>();
-    const totalCostBySec = new Map<number, number>();
     for (const h of latestHoldings) {
       const qty = Number(h.quantity);
       if (qty === 0) continue;
@@ -2482,8 +2572,6 @@ router.get('/forward-income', async (req, res, next) => {
         mvNative: mv, costNative: cost, currency: h.currency, taxStatus,
       });
       totalQtyBySec.set(h.securityId, (totalQtyBySec.get(h.securityId) ?? 0) + qty);
-      totalMvBySec.set(h.securityId, (totalMvBySec.get(h.securityId) ?? 0) + mv);
-      totalCostBySec.set(h.securityId, (totalCostBySec.get(h.securityId) ?? 0) + cost);
     }
 
     // 3. Reload after rebuild, for the per-share rates and payment dates of the
@@ -2500,35 +2588,18 @@ router.get('/forward-income', async (req, res, next) => {
           100,
       ) / 100;
 
-    // 4. FX rates per currency (today)
+    // 4. FX rates (today) for what the securities pay in and what the statements
+    // are printed in: a US stock's value and cost can be printed in CAD.
     const asOf = new Date();
-    const asOfDate = asOf.toISOString().slice(0, 10);
-    const fxByCurrency = new Map<string, number>();
-    fxByCurrency.set('CAD', 1);
-    for (const r of rows) {
-      if (r.currency !== 'CAD' && !fxByCurrency.has(r.currency)) {
-        const fx = await ensureFxRate(r.currency, 'CAD', asOfDate);
-        let rate = fx ? Number(fx.rate) : null;
-        if (rate == null) {
-          // BoC unreachable + nothing in the recency window: a stale cached
-          // rate still beats silently valuing the currency at parity (1.0).
-          const nearest = await FxRate.findOne({
-            where: { fromCurrency: r.currency, toCurrency: 'CAD' },
-            order: [['ratedDate', 'DESC']],
-          });
-          rate = nearest ? Number(nearest.rate) : null;
-        }
-        if (rate == null) {
-          logger.warn(
-            { fromCurrency: r.currency, toCurrency: 'CAD', asOfDate, module: 'portfolio' },
-            'portfolio_forward_income_missing_fx_rate',
-          );
-          res.status(502).json({ error: `FX rate unavailable for ${r.currency}→CAD` });
-          return;
-        }
-        fxByCurrency.set(r.currency, rate);
-      }
-    }
+    const paying = new Set(rows.map((r) => r.securityId));
+    const currencies = new Set([
+      ...rows.map((r) => r.currency),
+      ...pairs.filter((p) => paying.has(p.securityId)).map((p) => p.currency),
+    ]);
+    currencies.delete('CAD');
+    const rates = await loadRatesToCad(currencies, asOf.toISOString().slice(0, 10));
+    if (refuseWithoutRates(res, currencies, rates)) return;
+    const convert = (amount: number, from: string, to: string) => exchange(amount, from, to, rates) ?? 0;
 
     // 5. Build per-row output + accumulate totals
     let totalAnnualCad = 0;
@@ -2538,16 +2609,16 @@ router.get('/forward-income', async (req, res, next) => {
     const outRows = rows.map((r) => {
       const sec = secById.get(r.securityId);
       const qty = totalQtyBySec.get(r.securityId) ?? 0;
-      const mvNative = totalMvBySec.get(r.securityId) ?? 0;
-      const costNative = totalCostBySec.get(r.securityId) ?? 0;
-      const fx = fxByCurrency.get(r.currency) ?? 1;
+      const held = pairs.filter((p) => p.securityId === r.securityId);
+      const mvNative = held.reduce((sum, p) => sum + convert(p.mvNative, p.currency, r.currency), 0);
+      const costNative = held.reduce((sum, p) => sum + convert(p.costNative, p.currency, r.currency), 0);
       const projNative = projectedIncomeNative(r);
-      const projCad = projNative * fx;
+      const projCad = convert(projNative, r.currency, 'CAD');
       const forwardYieldPct = mvNative > 0 ? (projNative / mvNative) * 100 : 0;
       const forwardYieldOnCostPct = costNative > 0 ? (projNative / costNative) * 100 : 0;
       totalAnnualCad += projCad;
-      totalMvCad += mvNative * fx;
-      totalCostCad += costNative * fx;
+      totalMvCad += convert(mvNative, r.currency, 'CAD');
+      totalCostCad += convert(costNative, r.currency, 'CAD');
       byCurrencyTotal.set(r.currency, (byCurrencyTotal.get(r.currency) ?? 0) + projNative);
       return {
         securityId: r.securityId,
@@ -2596,16 +2667,15 @@ router.get('/forward-income', async (req, res, next) => {
       if (!assetMap.has(assetType)) assetMap.set(assetType, new Map());
       assetMap.get(assetType)!.set(cur, (assetMap.get(assetType)!.get(cur) ?? 0) + share);
     }
-    const cadConv = (cur: string, amt: number) => amt * (fxByCurrency.get(cur) ?? 1);
     const byTaxStatus = [...taxMap.entries()].map(([taxStatus, byCur]) => ({
       taxStatus: taxStatus as PortfolioForwardIncome['byTaxStatus'][number]['taxStatus'],
       byCurrency: [...byCur.entries()].map(([currency, amount]) => ({ currency, amount })),
-      totalCad: [...byCur.entries()].reduce((s, [c, a]) => s + cadConv(c, a), 0),
+      totalCad: [...byCur.entries()].reduce((s, [c, a]) => s + convert(a, c, 'CAD'), 0),
     }));
     const byAssetType = [...assetMap.entries()].map(([assetType, byCur]) => ({
       assetType,
       byCurrency: [...byCur.entries()].map(([currency, amount]) => ({ currency, amount })),
-      totalCad: [...byCur.entries()].reduce((s, [c, a]) => s + cadConv(c, a), 0),
+      totalCad: [...byCur.entries()].reduce((s, [c, a]) => s + convert(a, c, 'CAD'), 0),
     }));
 
     // 7. upcoming90d (flatten + sort)
@@ -2617,7 +2687,7 @@ router.get('/forward-income', async (req, res, next) => {
           securityId: out.securityId,
           symbol: out.symbol,
           estimatedTotalNative: d.estimatedTotal,
-          estimatedTotalCad: d.estimatedTotal * (fxByCurrency.get(out.currency) ?? 1),
+          estimatedTotalCad: convert(d.estimatedTotal, out.currency, 'CAD'),
           currency: out.currency,
           kind: d.kind,
         });
@@ -2743,7 +2813,11 @@ router.get('/performance', async (req, res, next) => {
       const points: DailyPoint[] = [...byDate.entries()]
         .sort((a, b) => a[0].localeCompare(b[0]))
         .map(([date, v]) => ({ date, marketValueCad: v.mvCad, cashFlowCad: v.cashFlowCad }));
-      const twrPct = computeTwr(points);
+      // A return needs a valued day and a later one. Without them computeTwr
+      // gives 0, which would read as a flat market rather than as no data.
+      const firstValued = points.findIndex((p) => p.marketValueCad !== 0);
+      const measurable = firstValued !== -1 && firstValued < points.length - 1;
+      const twrPct = measurable ? computeTwr(points) : null;
       const aggSnaps: AggregatedDailySnapshot[] = points.map((p) => ({
         date: p.date, marketValueCad: p.marketValueCad, cashFlowCad: p.cashFlowCad,
       }));
@@ -2753,8 +2827,8 @@ router.get('/performance', async (req, res, next) => {
       return {
         twrPct,
         mwrPct,
-        benchmarkTwrPct: 0,
-        vsBenchmarkDeltaPct: twrPct,
+        benchmarkTwrPct: null,
+        vsBenchmarkDeltaPct: null,
         startDate: points[0]?.date ?? from,
         endDate: points[points.length - 1]?.date ?? to,
         startValueCad: points[0]?.marketValueCad ?? 0,
@@ -2790,7 +2864,7 @@ router.get('/performance', async (req, res, next) => {
         .filter((p) => p.date >= from && p.date <= to)
         .map((p) => ({ date: p.date, adjClose: Number(p.adjClose) }));
       const series = computeBenchmarkSeries(inRange, fxByDate, initialCad);
-      if (series.length < 2) return { twr: 0, series };
+      if (series.length < 2) return { twr: null, series };
       const points: DailyPoint[] = series.map((s) => ({
         date: s.date, marketValueCad: s.valueCad, cashFlowCad: 0,
       }));
@@ -2798,8 +2872,10 @@ router.get('/performance', async (req, res, next) => {
     };
 
     const fillBenchmark = (stats: PortfolioPerformanceStats, from: string, to: string): PortfolioPerformanceStats => {
-      const { twr } = computeBenchmarkStats(from, to, stats.startValueCad);
-      return { ...stats, benchmarkTwrPct: twr, vsBenchmarkDeltaPct: stats.twrPct - twr };
+      // The return does not depend on the amount, and a $0 start would erase it.
+      const { twr } = computeBenchmarkStats(from, to, stats.startValueCad || 1);
+      const vsBenchmarkDeltaPct = stats.twrPct != null && twr != null ? stats.twrPct - twr : null;
+      return { ...stats, benchmarkTwrPct: twr, vsBenchmarkDeltaPct };
     };
 
     const presetStats = {

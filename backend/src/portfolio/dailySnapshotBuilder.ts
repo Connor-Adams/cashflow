@@ -235,9 +235,12 @@ export async function buildDailySnapshotsForHousehold(args: BuildDailySnapshotsA
 
   // Running units per `${accountId}:${securityId}`.
   const qty = new Map<string, number>();
-  // Units traded since the position's newest statement. A broker value is as of
-  // its statement date, so later trades have to move it too.
+  // Units traded that the position's newest statement does not count. A broker
+  // value is as of its statement date, so later trades have to move it too.
   const unitsSinceStatement = new Map<string, number>();
+  // Trades with a later settlement date. A broker statement lists settled units,
+  // so one still open on the statement day is not in the statement's count.
+  const unsettled = new Map<string, Array<{ settles: string; units: number }>>();
   // Positions that have been valued since they were opened. A position enters
   // the measured portfolio the first day it can be valued, at that day's value:
   // counting a purchase whose shares add no value would read as a loss, and
@@ -308,6 +311,10 @@ export async function buildDailySnapshotsForHousehold(args: BuildDailySnapshotsA
       // A split renames units rather than trading them.
       if (activity.activityType !== 'split') {
         unitsSinceStatement.set(key, (unitsSinceStatement.get(key) ?? 0) + unitsMoved);
+        const settles = activity.settlementDate;
+        if (settles && settles > d) {
+          unsettled.set(key, [...(unsettled.get(key) ?? []), { settles, units: unitsMoved }]);
+        }
       }
     }
 
@@ -334,7 +341,11 @@ export async function buildDailySnapshotsForHousehold(args: BuildDailySnapshotsA
       let cashFlowCadU = 0;
       for (const key of keysByAccount.get(String(acct.id)) ?? []) {
         const statement = floorByDate(holdingsByKey.get(key), d);
-        if (statement?.date === d) unitsSinceStatement.set(key, 0);
+        if (statement?.date === d) {
+          const open = (unsettled.get(key) ?? []).filter((t) => t.settles > d);
+          unsettled.set(key, open);
+          unitsSinceStatement.set(key, open.reduce((sum, t) => sum + t.units, 0));
+        }
 
         const units = qty.get(key) ?? 0;
         const held = Math.abs(units) > UNITS_EPSILON;

@@ -2,14 +2,14 @@
  * Pure adjusted cost base (ACB) engine for a single security.
  *
  * Canadian CRA-style weighted-average ACB:
- *  - BUY increases position; cost adds at trade amount PLUS any commission/fee
- *    on the trade (CRA requires fees to be included in the cost base).
+ *  - BUY increases position; cost adds at the cash paid, commission included
+ *    (CRA requires it in the cost base). See `tradeCash`.
  *  - DRIP (`reinvestment`) is treated as BUY — new shares from a reinvested
  *    dividend add to position and add to total cost.
  *  - SELL removes qty at the prevailing per-unit ACB (NOT FIFO);
- *    net proceeds (gross proceeds MINUS the sell commission/fee) minus
- *    removed-cost = realized gain. Sell fees reduce the gain, not the ACB.
- *    The `proceeds` field on AcbRealizedEvent is the net (after-fee) figure.
+ *    the cash received (after the sell commission) minus removed-cost =
+ *    realized gain. Sell fees reduce the gain, not the ACB. The `proceeds`
+ *    field on AcbRealizedEvent is the net (after-fee) figure.
  *  - When the position closes (quantity drops to ~0) the per-unit ACB
  *    resets to zero, so the next BUY starts a fresh cost base.
  *  - SPLIT (forward or reverse) preserves totalCost; quantity is
@@ -57,7 +57,7 @@ export type AcbActivity = {
   quantity: number | null;
   amount: number | null;
   currency: string;
-  /** Trade commission / brokerage fee, if any. Added to cost on BUY; subtracted from proceeds on SELL. */
+  /** Trade commission, if the broker breaks it out. Already inside `amount`; see `tradeCash`. */
   fees?: number | null;
   /**
    * Stock-split ratio. Required for `activityType === 'split'`. 2 means
@@ -126,6 +126,17 @@ export type AcbResult = {
 
 const EPS = 1e-9;
 
+/**
+ * The cash a buy or sell moved. Every importer stores the broker's net figure:
+ * Questrade's net amount, the Wealthsimple export's net_cash_amount and OFX
+ * TOTAL all have the commission inside, and `fees` only says how much of it was
+ * commission. Adding `fees` here would charge it twice. Sources that report a
+ * commission apart from the trade store it as its own `fee` activity.
+ */
+export function tradeCash(amount: number): number {
+  return Math.abs(amount);
+}
+
 function zeroState(asOf: string): AcbLotState {
   return { asOf, quantity: 0, totalCost: 0, acbPerUnit: 0 };
 }
@@ -182,7 +193,7 @@ export function computeAcb(activities: AcbActivity[]): AcbResult {
         continue;
       }
       const qty = activity.quantity;
-      const cost = Math.abs(activity.amount) + Math.abs(activity.fees ?? 0);
+      const cost = tradeCash(activity.amount);
       const newQuantity = state.quantity + qty;
       const newTotalCost = state.totalCost + cost;
       const newAcb = newQuantity > EPS ? newTotalCost / newQuantity : 0;
@@ -207,7 +218,7 @@ export function computeAcb(activities: AcbActivity[]): AcbResult {
         );
         qtySold = state.quantity;
       }
-      const proceeds = Math.abs(activity.amount) - Math.abs(activity.fees ?? 0);
+      const proceeds = tradeCash(activity.amount);
       const acbAtSale = state.acbPerUnit;
       const costRemoved = qtySold * acbAtSale;
       const realizedGain = proceeds - costRemoved;

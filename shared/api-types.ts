@@ -1025,7 +1025,8 @@ export type RealizedTotalsRow = {
 }
 
 export type RealizedSecurityRow = {
-  securityId: number
+  /** Null for an option contract; `symbol` then names the contract. */
+  securityId: number | null
   symbol: string
   name: string | null
   currency: string
@@ -1035,7 +1036,8 @@ export type RealizedSecurityRow = {
 
 export type RealizedEvent = {
   activityId: number
-  securityId: number
+  /** Null for an option contract; `symbol` then names the contract. */
+  securityId: number | null
   symbol: string
   tradeDate: string
   qtySold: number
@@ -1052,6 +1054,8 @@ export type PortfolioRealized = {
   totals: RealizedTotalsRow[]
   bySecurity: RealizedSecurityRow[]
   events: RealizedEvent[]
+  /** Sells in range left out of every figure because no purchase matches them. */
+  unmatchedSells: number
 }
 
 /** One state in the per-account ACB timeline (after each buy/sell). */
@@ -1090,6 +1094,8 @@ export type PortfolioPerAccountDetail = {
   currentMarketValue: number
   currentCostBasis: number
   currentUnrealizedGainLoss: number | null
+  /** Of the value, the cost and the gain. `acb.currency` can be another one. */
+  currency: string
   acb: AcbResult
 }
 
@@ -1111,6 +1117,8 @@ export type PortfolioSecurityCombined = {
   todayChangePct: number | null
   thirtyDayReturnPct: number | null
   yieldOnCostPct: number | null
+  /** The rate of every currency that was converted. Empty when nothing was. */
+  ratesUsed: Array<{ from: string; to: string; rate: number; ratedDate: string }>
 }
 
 export type PortfolioSecurityActivity = {
@@ -1593,6 +1601,8 @@ export type PortfolioByAccountType = {
   buckets: PortfolioByAccountTypeBucket[]
   warnings: PortfolioByAccountTypeWarning[]
   harvestCandidates: PortfolioByAccountTypeHarvestCandidate[]
+  /** The rates behind the CAD figures. */
+  ratesUsed: Array<{ from: string; to: string; rate: number; ratedDate: string }>
 }
 
 export type PortfolioForwardIncomeCadence =
@@ -1685,10 +1695,13 @@ export type PortfolioPerformancePoint = {
 };
 
 export type PortfolioPerformanceStats = {
-  twrPct: number;
+  /** Null when the range has nothing to measure. A real 0% is 0. */
+  twrPct: number | null;
   mwrPct: number | null;
-  benchmarkTwrPct: number;
-  vsBenchmarkDeltaPct: number;
+  /** Null when the benchmark has no prices in the range. */
+  benchmarkTwrPct: number | null;
+  /** Null when either side is. */
+  vsBenchmarkDeltaPct: number | null;
   startDate: string;
   endDate: string;
   startValueCad: number;

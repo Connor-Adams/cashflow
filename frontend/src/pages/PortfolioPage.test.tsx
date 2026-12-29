@@ -271,3 +271,58 @@ describe('PortfolioPage table polish', () => {
     expect(container.textContent).toContain('0.45%')
   })
 })
+
+describe('PortfolioPage realized tab', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    _resetAppConfigForTest()
+    window.__APP_CONFIG__ = { logoDevToken: null, quoteProviderConfigured: true }
+  })
+
+  const optionSale = (activityId: number, symbol: string, realizedGain: number) => ({
+    activityId, securityId: null, symbol, tradeDate: '2024-03-01', qtySold: 1, proceeds: 150,
+    acbAtSale: 100, realizedGain, currency: 'CAD', accountId: 1, accountName: 'TFSA',
+  })
+
+  async function openRealized(realized: unknown) {
+    mockApi({
+      '/api/portfolio/realized': realized,
+      '/api/portfolio/sparklines': baseSparks,
+      '/api/portfolio/allocation': baseAllocation,
+      '/api/portfolio/by-security': baseBySec,
+      '/api/portfolio': baseSummary,
+    })
+    const view = render(
+      <MemoryRouter>
+        <PortfolioPage />
+      </MemoryRouter>,
+    )
+    ;(await view.findByText('Realized P&L')).click()
+    return view
+  }
+
+  it('lists each option contract as plain text, and says how many sells were left out', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const contracts = ['CALL ABC 2025-01-17 10', 'CALL ABC 2025-01-17 5']
+    const view = await openRealized({
+      totals: [{ currency: 'CAD', realizedGain: 100, eventCount: 2 }],
+      bySecurity: contracts.map((symbol) => ({
+        securityId: null, symbol, name: null, currency: 'CAD', realizedGain: 50, eventCount: 1,
+      })),
+      events: contracts.map((symbol, i) => optionSale(i + 1, symbol, 50)),
+      unmatchedSells: 2,
+    })
+    for (const symbol of contracts) {
+      const cells = await view.findAllByText(symbol)
+      expect(cells).toHaveLength(2)
+      for (const cell of cells) expect(cell.closest('a')).toBeNull()
+    }
+    expect(view.getByText(/2 sells are not included/)).toBeInTheDocument()
+    expect(errors.mock.calls.filter(([m]) => String(m).includes('same key'))).toEqual([])
+  })
+
+  it('still says so when every sell was left out', async () => {
+    const view = await openRealized({ totals: [], bySecurity: [], events: [], unmatchedSells: 1 })
+    expect(await view.findByText(/1 sell is not included/)).toBeInTheDocument()
+  })
+})

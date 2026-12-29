@@ -21,6 +21,8 @@
  * move several-fold; only an order-of-magnitude gap reliably signals a collision.
  */
 
+import { exchange, type RatesToCad } from './ratesToCad';
+
 /** A quote is distrusted when its per-unit price is < broker/RATIO or > broker*RATIO. */
 export const QUOTE_DIVERGENCE_RATIO = 4;
 
@@ -62,6 +64,19 @@ function brokerPerUnit(input: HoldingValuationInput): number | null {
 }
 
 /**
+ * The quote to value a holding with, or undefined when the statement's own value
+ * is the newer of the two. A security whose quotes stopped would otherwise keep
+ * its last quote over every later statement.
+ */
+export function quoteForHolding<Q extends { pricedAt: Date }>(
+  holding: { statementDate: string; marketValue: string | null },
+  quote: Q | undefined,
+): Q | undefined {
+  if (!quote || holding.marketValue == null) return quote;
+  return quote.pricedAt.toISOString().slice(0, 10) < holding.statementDate ? undefined : quote;
+}
+
+/**
  * Decide a holding's current market value, preferring the live quote but
  * falling back to the broker-imported value when the quote is missing OR
  * diverges implausibly from the broker-imported per-unit price.
@@ -88,4 +103,75 @@ export function resolveHoldingMarketValue(
   }
 
   return { marketValue: quantity * quotePrice, usedQuote: true };
+}
+
+/** What a position is worth and what it cost, both in `currency`. */
+export interface ValuedHolding {
+  marketValue: number;
+  /** Null when the statement has no cost, or there is no rate to convert it. */
+  costBasis: number | null;
+  currency: string;
+}
+
+function toNumber(raw: string | null | undefined): number | null {
+  if (raw == null || raw === '') return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** The same amounts in CAD, or null without a rate for the value. */
+function inCad(valued: ValuedHolding, costCurrency: string, rates: RatesToCad): ValuedHolding | null {
+  const marketValue = exchange(valued.marketValue, valued.currency, 'CAD', rates);
+  if (marketValue == null) return null;
+  const costBasis = valued.costBasis == null ? null : exchange(valued.costBasis, costCurrency, 'CAD', rates);
+  return { marketValue, costBasis, currency: 'CAD' };
+}
+
+/**
+ * Value one position with its newest quote or its statement's own value.
+ *
+ * A statement can print a US stock's value and cost in CAD while its quote is in
+ * USD. A gain needs both in one currency, so when they differ both are converted
+ * to CAD. Without a rate the statement's own value is used.
+ */
+export function valueHolding(
+  holding: {
+    statementDate: string;
+    quantity: string;
+    price: string | null;
+    marketValue: string | null;
+    costBasis: string | null;
+    currency: string;
+  },
+  newestQuote: { price: string | null; currency: string; pricedAt: Date } | undefined,
+  rates: RatesToCad,
+): ValuedHolding {
+  const quote = quoteForHolding(holding, newestQuote);
+  const quotePrice = toNumber(quote?.price);
+  const importedValue = toNumber(holding.marketValue);
+  const costBasis = toNumber(holding.costBasis);
+  const { marketValue, usedQuote } = resolveHoldingMarketValue({
+    quantity: toNumber(holding.quantity) ?? 0,
+    importedValue,
+    importedPrice: toNumber(holding.price),
+    quotePrice,
+  });
+  const fromQuote = quote != null && quotePrice != null && (usedQuote || importedValue == null);
+  const currency = fromQuote ? quote.currency || holding.currency : holding.currency;
+  if (currency === holding.currency) return { marketValue, costBasis, currency };
+
+  const converted = inCad({ marketValue, costBasis, currency }, holding.currency, rates);
+  if (converted) return converted;
+  if (importedValue != null) return { marketValue: importedValue, costBasis, currency: holding.currency };
+  return { marketValue, costBasis: null, currency };
+}
+
+/**
+ * Positions that are about to be added up, in one currency: their own when they
+ * agree, else CAD. Null when a rate is missing, because then they have no sum.
+ */
+export function inOneCurrency(valued: ValuedHolding[], rates: RatesToCad): ValuedHolding[] | null {
+  if (new Set(valued.map((v) => v.currency)).size <= 1) return valued;
+  const converted = valued.map((v) => inCad(v, v.currency, rates));
+  return converted.every((v) => v != null) ? converted : null;
 }

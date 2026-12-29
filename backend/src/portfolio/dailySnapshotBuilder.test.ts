@@ -151,6 +151,7 @@ async function seedActivity(args: {
   quantity?: string | null;
   amount?: string | null;
   splitRatio?: string | null;
+  settlementDate?: string | null;
   currency?: string;
 }) {
   return models.InvestmentActivity.create({
@@ -159,6 +160,7 @@ async function seedActivity(args: {
     securityId: args.securityId,
     activityType: args.activityType,
     tradeDate: args.tradeDate,
+    settlementDate: args.settlementDate ?? null,
     quantity: args.quantity ?? null,
     amount: args.amount ?? null,
     splitRatio: args.splitRatio ?? null,
@@ -863,6 +865,70 @@ test('units traded after a statement move the broker value, so the trade is not 
 
   const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-03'));
   assert.deepEqual(points.map((p) => p.marketValueCad), [5000, 6000, 3000]);
+  approx(computeTwr(points), 0);
+});
+
+test('a trade not settled by the statement day is added to the units the statement lists', async () => {
+  // A broker statement lists settled units. These 30 were bought on the 2nd and
+  // settle on the 5th, so the statement of the 3rd still says 50.
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const fund = await seedSecurity({ symbol: 'FUNDX' });
+  const statement = (statementDate: string, quantity: string, marketValue: string) =>
+    seedHoldingSnapshot({ accountId: acct.id, securityId: fund.id, statementDate, quantity, marketValue });
+  await seedBuyActivity({ accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-01', quantity: '50', amount: '-5000' });
+  await statement('2026-01-01', '50', '5000');
+  await seedActivity({
+    accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-02', settlementDate: '2026-01-05',
+    activityType: 'buy', quantity: '30', amount: '-3000',
+  });
+  await statement('2026-01-03', '50', '5000');
+  await statement('2026-01-06', '80', '8000');
+
+  const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-07'));
+  assert.deepEqual(points.map((p) => p.marketValueCad), [5000, 8000, 8000, 8000, 8000, 8000, 8000]);
+  approx(computeTwr(points), 0);
+});
+
+test('a sale not settled by the statement day is taken off the units the statement lists', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const fund = await seedSecurity({ symbol: 'FUNDX' });
+  await seedBuyActivity({ accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-01', quantity: '50', amount: '-5000' });
+  await seedHoldingSnapshot({
+    accountId: acct.id, securityId: fund.id, statementDate: '2026-01-01', quantity: '50', marketValue: '5000',
+  });
+  await seedActivity({
+    accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-02', settlementDate: '2026-01-04',
+    activityType: 'sell', quantity: '20', amount: '2000',
+  });
+  await seedHoldingSnapshot({
+    accountId: acct.id, securityId: fund.id, statementDate: '2026-01-03', quantity: '50', marketValue: '5000',
+  });
+
+  const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-05'));
+  assert.deepEqual(points.map((p) => p.marketValueCad), [5000, 3000, 3000, 3000, 3000]);
+  approx(computeTwr(points), 0);
+});
+
+test('a trade settling on the statement day is already in the statement', async () => {
+  const hh = await seedHousehold();
+  const acct = await seedAccount({ householdId: hh.id });
+  const fund = await seedSecurity({ symbol: 'FUNDX' });
+  await seedBuyActivity({ accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-01', quantity: '50', amount: '-5000' });
+  await seedHoldingSnapshot({
+    accountId: acct.id, securityId: fund.id, statementDate: '2026-01-01', quantity: '50', marketValue: '5000',
+  });
+  await seedActivity({
+    accountId: acct.id, securityId: fund.id, tradeDate: '2026-01-02', settlementDate: '2026-01-03',
+    activityType: 'buy', quantity: '30', amount: '-3000',
+  });
+  await seedHoldingSnapshot({
+    accountId: acct.id, securityId: fund.id, statementDate: '2026-01-03', quantity: '80', marketValue: '8000',
+  });
+
+  const points = toPoints(await buildAndLoad(hh.id, '2026-01-01', '2026-01-04'));
+  assert.deepEqual(points.map((p) => p.marketValueCad), [5000, 8000, 8000, 8000]);
   approx(computeTwr(points), 0);
 });
 

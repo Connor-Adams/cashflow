@@ -1,7 +1,8 @@
 import React from 'react'
 import { describe, it, expect } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import { PerformanceStatsRow } from './PerformanceStatsRow'
+import type { PortfolioPerformanceStats } from '../../types/api'
 
 const baseStat = {
   twrPct: 5.5, mwrPct: 6.1, benchmarkTwrPct: 4.0, vsBenchmarkDeltaPct: 1.5,
@@ -27,5 +28,25 @@ describe('PerformanceStatsRow', () => {
     }} />)
     expect(screen.getAllByText(/5\.50%/).length).toBeGreaterThan(0)
     expect(screen.getAllByText(/\+1\.50/).length).toBeGreaterThan(0)
+  })
+
+  const cardFor = (stat: PortfolioPerformanceStats) => {
+    render(<PerformanceStatsRow presetStats={{
+      '1M': stat, '3M': baseStat, 'YTD': baseStat, '1Y': baseStat, 'All': baseStat,
+    }} />)
+    return screen.getByText('1M').parentElement as HTMLElement
+  }
+
+  it('says a return is not available instead of a green 0%', () => {
+    const card = cardFor({ ...baseStat, twrPct: null, benchmarkTwrPct: null, vsBenchmarkDeltaPct: null })
+    expect(within(card).getByText('Not available')).not.toHaveClass('text-positive')
+    expect(within(card).getByText('vs benchmark: not available')).toBeInTheDocument()
+    expect(card).not.toHaveTextContent('0.00%')
+  })
+
+  it('keeps a real 0% as a number, with the benchmark not available on its own', () => {
+    const card = cardFor({ ...baseStat, twrPct: 0, benchmarkTwrPct: null, vsBenchmarkDeltaPct: null })
+    expect(within(card).getByText('0.00%')).toBeInTheDocument()
+    expect(within(card).getByText('vs benchmark: not available')).toBeInTheDocument()
   })
 })
