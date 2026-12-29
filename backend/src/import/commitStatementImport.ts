@@ -11,7 +11,13 @@ import {
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { loadAllRules } from './applyRules';
 import { DROPPED_REPEATS_NOTE, findDroppedRepeats } from './droppedRepeats';
-import { findPriorImports, importedElsewhereWarnings, openImportRun, rowsSeen } from './importRun';
+import {
+  findPriorImports,
+  importedElsewhereWarnings,
+  openImportRun,
+  rowsSeen,
+  type PriorImports,
+} from './importRun';
 import { planCashRows } from './planCashRows';
 import { normalizeSourceRef } from './normalizeSourceRef';
 import { findExistingInvestmentByFuzzyMatch } from './fuzzyDedupInvestmentActivity';
@@ -423,25 +429,41 @@ function parsedRowCount(preview: StatementPreview): number {
   );
 }
 
+/** The rows of a statement an import still has to go through. */
+type RemainingRows = {
+  preview: StatementPreview;
+  /** Rows left out because the first import dealt with them. They count as skipped. */
+  leftOut: number;
+  rowScope?: 'repeats';
+};
+
 /**
- * The part of an already-imported statement still worth importing: the repeat
- * charges its first import dropped. Null when there are none. A bank feed has no
- * file to upload again, so it never has any.
+ * What is left to import of a statement: all of it the first time, only the
+ * repeat charges an earlier import dropped after that, or null when there is
+ * nothing. A bank feed has no file to upload again, so it has no repeats.
  */
-async function droppedRepeatsOnly(
-  preview: StatementPreview,
+async function remainingRows(
+  statement: StatementPreview,
   accountId: number,
-  droppableRepeats: number,
-): Promise<StatementPreview | null> {
-  if (preview.sourceTier === 'provisional') return null;
-  const repeats = await findDroppedRepeats(accountId, preview.transactions, droppableRepeats);
+  { here: prior, droppableRepeats }: PriorImports,
+  onlyDroppedRepeats: boolean,
+): Promise<RemainingRows | null> {
+  if (!prior || !(onlyDroppedRepeats || isAlreadyFullyImported(prior, statement))) {
+    return { preview: statement, leftOut: 0 };
+  }
+  if (statement.sourceTier === 'provisional') return null;
+  const repeats = await findDroppedRepeats(accountId, statement.transactions, droppableRepeats);
   if (repeats.length === 0) return null;
   return {
-    ...preview,
-    transactions: repeats,
-    investmentActivities: [],
-    holdings: [],
-    warnings: [...preview.warnings, DROPPED_REPEATS_NOTE],
+    preview: {
+      ...statement,
+      transactions: repeats,
+      investmentActivities: [],
+      holdings: [],
+      warnings: [...statement.warnings, DROPPED_REPEATS_NOTE],
+    },
+    leftOut: parsedRowCount(statement) - repeats.length,
+    rowScope: 'repeats',
   };
 }
 
@@ -472,13 +494,12 @@ export async function commitStatementImport(
   usedProfileId?: string;
   profileInferred?: boolean;
 }> {
-  let preview = statement;
   // Reconciliation gate FIRST — before the account lookup, before the
   // already-imported short-circuit, before any write. A statement whose
   // arithmetic does not add up must leave no trace at all: no transactions,
   // no ImportHistory row. See reconciliationGate.ts for why.
   const overriddenBlockingErrors = assertStatementReconciles(
-    { fileName: preview.fileName, parseErrors: preview.parseErrors },
+    { fileName: statement.fileName, parseErrors: statement.parseErrors },
     options.acceptUnreconciled === true,
   );
   const acceptedUnreconciled = overriddenBlockingErrors.length > 0;
@@ -486,26 +507,26 @@ export async function commitStatementImport(
   const startedAt = new Date();
   const account = await Account.findOne({
     where: {
-      id: preview.accountId,
+      id: statement.accountId,
       ...(householdId != null ? { householdId } : {}),
     },
   });
   if (!account) {
     throw Object.assign(new Error('Account no longer exists'), { status: 404 });
   }
-  const { here: prior, elsewhere, droppableRepeats } = await findPriorImports({
-    contentHash: preview.contentHash,
+  const priorImports = await findPriorImports({
+    contentHash: statement.contentHash,
     householdId: account.householdId,
     accountId: account.id,
     statuses: ['success', 'partial'],
   });
-  const alreadyImported =
-    prior != null &&
-    (options.onlyDroppedRepeats === true || isAlreadyFullyImported(prior, preview));
-  const repeatsOnly = alreadyImported
-    ? await droppedRepeatsOnly(preview, account.id, droppableRepeats)
-    : null;
-  if (alreadyImported && !repeatsOnly) {
+  const remaining = await remainingRows(
+    statement,
+    account.id,
+    priorImports,
+    options.onlyDroppedRepeats === true,
+  );
+  if (!remaining) {
     // Transactions are what this short-circuit exists to suppress, and it
     // still suppresses every one of them. Rate windows are not transactions:
     // they are idempotent reference data keyed by UNIQUE(account_id,
@@ -514,10 +535,10 @@ export async function commitStatementImport(
     // is what makes a re-import able to backfill at all.
     // No surrounding transaction on this path, so the windows are already
     // durable by the time this returns and the trigger can fire immediately.
-    const reimportedWindows = await captureRatePeriods(preview, account, null);
+    const reimportedWindows = await captureRatePeriods(statement, account, null);
     // Statement balances are reference data like the rate windows: idempotent,
     // keyed by period, and only re-importing can backfill them.
-    await captureStatementBalance(preview, account, userId, null);
+    await captureStatementBalance(statement, account, userId, null);
     if (reimportedWindows > 0 && account.householdId != null) {
       markInterestAllocationPending({
         householdId: account.householdId,
@@ -525,35 +546,28 @@ export async function commitStatementImport(
       });
     }
     return {
-      file: preview.fileName,
-      batchLabel: preview.importBatch,
+      file: statement.fileName,
+      batchLabel: statement.importBatch,
       inserted: 0,
       insertedTransactions: 0,
       insertedInvestmentActivities: 0,
       insertedHoldings: 0,
-      skippedDuplicates:
-        preview.transactions.length +
-        preview.investmentActivities.length +
-        preview.holdings.length,
-      rowErrors: preview.rowErrors,
-      parseErrors: preview.parseErrors,
+      skippedDuplicates: parsedRowCount(statement),
+      rowErrors: statement.rowErrors,
+      parseErrors: statement.parseErrors,
       acceptedUnreconciled,
       warnings: [
-        ...preview.warnings,
+        ...statement.warnings,
         'This file content was already imported successfully.',
       ],
-      usedParser: preview.usedParser,
-      usedProfileId: preview.usedProfileId,
-      profileInferred: preview.profileInferred,
+      usedParser: statement.usedParser,
+      usedProfileId: statement.usedProfileId,
+      profileInferred: statement.profileInferred,
     };
   }
 
-  // Rows left out because the first import dealt with them. They count as skipped.
-  let skippedDuplicates = 0;
-  if (repeatsOnly) {
-    skippedDuplicates = parsedRowCount(preview) - parsedRowCount(repeatsOnly);
-    preview = repeatsOnly;
-  }
+  const { preview } = remaining;
+  let skippedDuplicates = remaining.leftOut;
 
   const rules = await loadAllRules(account.householdId);
   const amazonOrdersCache = await loadAmazonOrdersCache(account.householdId ?? null);
@@ -571,7 +585,7 @@ export async function commitStatementImport(
   const planWarnings: string[] =
     preview.usedProfileId === WS_ACTIVITIES_EXPORT_PROFILE
       ? [] // meant to be imported once per account
-      : importedElsewhereWarnings(elsewhere);
+      : importedElsewhereWarnings(priorImports.elsewhere);
   let ratePeriodsWritten = 0;
   /**
    * Rows the deterministic stages could not resolve (review_flag still true),
@@ -601,7 +615,7 @@ export async function commitStatementImport(
         // from the preview record (CSV preview path) or are null for PDF.
         accountId: account.id,
         profileId: preview.usedProfileId ?? null,
-        ...(repeatsOnly ? { rowScope: 'repeats' as const } : {}),
+        rowScope: remaining.rowScope,
       },
       t,
     );
