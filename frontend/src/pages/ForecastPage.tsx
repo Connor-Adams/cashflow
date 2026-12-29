@@ -28,7 +28,6 @@ import type {
   ForecastEventDirection,
   PlannedEvent,
   PlannedEventPatch,
-  PlannedEventStatus,
 } from '../types/api'
 
 const RANGE_ORDER: ForecastRange[] = ['7d', '30d', '90d']
@@ -87,7 +86,7 @@ function buildEventDescription(e: ForecastEvent): string {
   if (e.sourceType === 'recurring_detection') {
     return e.direction === 'in' ? 'Recurring income (detected)' : 'Recurring (detected)'
   }
-  return 'Planned event'
+  return e.sourceType === 'subscription' ? 'Subscription' : 'Planned event'
 }
 
 export function ForecastPage() {
@@ -121,25 +120,19 @@ export function ForecastPage() {
   const goesBelowZero = (data?.lowestProjectedBalance ?? 0) < 0
 
   /**
-   * Update a planned-event row's status (posted | skipped) and refresh
-   * the forecast. The forecast endpoint excludes posted/skipped events
-   * from projection so the chart updates as soon as the call returns.
-   * Recurring-detection rows have no row id we can mutate — for those
-   * we just hide the action.
+   * Mark one occurrence paid or skipped and refresh the forecast. Naming the
+   * date keeps the rest of a recurring event in the projection. Refresh after a
+   * failure too: the usual cause is that the date was already marked elsewhere,
+   * and the row on screen is out of date. Subscriptions and detected charges
+   * are not planned events, so they get no action.
    */
-  const updateStatus = useCallback(
-    async (id: number, status: PlannedEventStatus) => {
-      setPendingId(id)
+  const markOccurrence = useCallback(
+    async (event: ForecastEvent, status: 'posted' | 'skipped') => {
+      setPendingId(event.sourceId)
       try {
-        await putPlannedEvent(id, { status })
-        refresh()
+        await putPlannedEvent(event.sourceId, { status, occurrenceDate: event.date })
         showToast({
-          title:
-            status === 'posted'
-              ? 'Marked as paid'
-              : status === 'skipped'
-                ? 'Marked as skipped'
-                : 'Updated',
+          title: `${event.sourceName} on ${event.date} marked as ${status === 'posted' ? 'paid' : 'skipped'}`,
         })
       } catch (e) {
         showToast({
@@ -148,6 +141,7 @@ export function ForecastPage() {
           variant: 'destructive',
         })
       } finally {
+        refresh()
         setPendingId(null)
       }
     },
@@ -371,7 +365,7 @@ export function ForecastPage() {
                           size="sm"
                           variant="outline"
                           disabled={pendingId === e.sourceId}
-                          onClick={() => updateStatus(e.sourceId, 'posted')}
+                          onClick={() => markOccurrence(e, 'posted')}
                         >
                           Paid
                         </Button>
@@ -379,7 +373,7 @@ export function ForecastPage() {
                           size="sm"
                           variant="outline"
                           disabled={pendingId === e.sourceId}
-                          onClick={() => updateStatus(e.sourceId, 'skipped')}
+                          onClick={() => markOccurrence(e, 'skipped')}
                         >
                           Skip
                         </Button>

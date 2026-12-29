@@ -71,6 +71,19 @@ async function seedAccountWithTax(
   return { id: account.id, name, shortCode };
 }
 
+/**
+ * First-of-month dates this many months back from today. Projections count only
+ * the trailing 365 days, so fixed dates age out and fail on some later run.
+ */
+function firstOfMonthsAgo(offsets: number[]): string[] {
+  const now = new Date();
+  return offsets.map((i) =>
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1)).toISOString().slice(0, 10),
+  );
+}
+
+const LAST_12_MONTHS = Array.from({ length: 12 }, (_, i) => i);
+
 // ─── Test 1: 401 when unauthenticated ────────────────────────────────────────
 
 test('401 when unauthenticated', async () => {
@@ -241,7 +254,7 @@ test('byTaxStatus contains registered_tfsa entry matching totalCad', async () =>
   });
 
   // 4 quarterly dividends of $0.25/share — within last 12 months
-  const quarters = ['2025-06-01', '2025-09-01', '2025-12-01', '2026-03-01'];
+  const quarters = firstOfMonthsAgo([0, 3, 6, 9]);
   for (const date of quarters) {
     await seedDividend(models, { securityId: xeqt.id, exDividendDate: date, amount: 0.25, currency: 'CAD' });
   }
@@ -293,11 +306,7 @@ test('forward income endpoint: median latency < 500ms with 50-security fixture (
     fetchedAt: new Date(),
   });
 
-  const months = [
-    '2025-06-01', '2025-07-01', '2025-08-01', '2025-09-01',
-    '2025-10-01', '2025-11-01', '2025-12-01', '2026-01-01',
-    '2026-02-01', '2026-03-01', '2026-04-01', '2026-05-01',
-  ];
+  const months = firstOfMonthsAgo(LAST_12_MONTHS);
 
   for (let i = 0; i < 50; i++) {
     const currency = i % 2 === 0 ? 'CAD' : 'USD';
@@ -369,11 +378,7 @@ test('second call refreshes projections when dividend added between calls', asyn
   const firstIncome = res1.body.totals.projectedAnnualIncomeCad;
 
   // Add monthly dividends (hooks will mark rows stale) — within last 12 months
-  const months = [
-    '2025-06-01', '2025-07-01', '2025-08-01', '2025-09-01',
-    '2025-10-01', '2025-11-01', '2025-12-01', '2026-01-01',
-    '2026-02-01', '2026-03-01', '2026-04-01', '2026-05-01',
-  ];
+  const months = firstOfMonthsAgo(LAST_12_MONTHS);
   for (const date of months) {
     await seedDividend(models, { securityId: cm.id, exDividendDate: date, amount: 0.15, currency: 'CAD' });
   }

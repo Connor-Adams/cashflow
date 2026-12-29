@@ -24,9 +24,10 @@
  * review pass on top — it reads the same `insights` table.
  */
 import { Op } from 'sequelize';
-import { Insight, Transaction, PartnerSettlement, Contact, Receipt, PlannedEvent, Account, sequelize } from '../models';
+import { Insight, Transaction, Receipt, PlannedEvent, Account, sequelize } from '../models';
 import type { InsightType } from '../models/Insight';
 import { isNonSpend } from '../summary/classifyTransactionFlow';
+import { loadPartnerBalanceInScope } from '../summary/partnerBalance';
 import { assembleForecast } from '../forecast/assembleForecast';
 import { buildForecast } from '../forecast/buildForecast';
 import {
@@ -41,7 +42,7 @@ import {
 } from './detectors';
 import type {
   DetectorTransaction,
-  DetectorSettlement,
+  DetectorPartnerBalance,
   DetectorRunwayPoint,
   DetectedInsight,
 } from './detectors';
@@ -113,27 +114,46 @@ async function loadTransactions(
   }));
 }
 
-async function loadSettlements(householdId: number): Promise<DetectorSettlement[]> {
-  // Pair with contact names so the insight description reads natural.
-  const rows = await PartnerSettlement.findAll({
-    where: { householdId },
-    raw: true,
+/**
+ * The household's partner balances, as the partner page computes them.
+ *
+ * Household-wide on purpose, private splits included: the run has no viewer.
+ * Each balance carries the ids of the private splits inside it, so
+ * `insights/visibility.ts` shows the insight only to members who see the same
+ * balance on their own partner page.
+ */
+async function loadPartnerBalances(householdId: number): Promise<DetectorPartnerBalance[]> {
+  const [{ byCurrency }, privateSplits] = await Promise.all([
+    loadPartnerBalanceInScope({ transactions: { householdId }, household: { householdId } }),
+    Transaction.findAll({
+      where: {
+        householdId,
+        visibility: { [Op.ne]: 'shared' },
+        partnerShareAmount: { [Op.ne]: 0 },
+      },
+      attributes: ['id', 'currency', 'ownershipContactId'],
+      raw: true,
+    }),
+  ]);
+  return byCurrency.flatMap((balance) => {
+    const contactId = balance.ownershipContactId;
+    // Splits that belong to nobody in particular are not a debt to anyone.
+    if (contactId == null) return [];
+    return [{
+      contactId,
+      contactName: balance.contactName || `Contact #${contactId}`,
+      currency: balance.currency,
+      net: balance.net,
+      privateTransactionIds: privateSplits
+        .filter(
+          (t) =>
+            t.currency === balance.currency
+            // An unstamped split may be this contact's (see attributeSplitContact).
+            && (t.ownershipContactId == null || t.ownershipContactId === contactId),
+        )
+        .map((t) => t.id),
+    }];
   });
-  const contactIds = Array.from(new Set(rows.map((r) => r.contactId)));
-  const contacts = contactIds.length === 0 ? [] : await Contact.findAll({
-    where: { id: { [Op.in]: contactIds } },
-    attributes: ['id', 'name'],
-    raw: true,
-  });
-  const nameById = new Map<number, string>();
-  for (const c of contacts) nameById.set(c.id, c.name || `Contact #${c.id}`);
-  return rows.map((r) => ({
-    contactId: r.contactId,
-    contactName: nameById.get(r.contactId) || `Contact #${r.contactId}`,
-    direction: r.direction,
-    currency: r.currency,
-    amount: Number(r.amount),
-  }));
 }
 
 function isoFromDate(d: Date): string {
@@ -146,7 +166,7 @@ function isoFromDate(d: Date): string {
  * accounts), then runs the SAME forecast assembly + daily-series math the
  * `/api/forecast` route uses, once per currency, over the runway horizon. The
  * detector stays DB-free; this loader is the DB→rows shaping step, mirroring
- * `loadTransactions`/`loadSettlements`.
+ * `loadTransactions`/`loadPartnerBalances`.
  */
 async function loadRunwayPoints(
   householdId: number,
@@ -312,7 +332,7 @@ export async function runDetectorsForHousehold(
   const userId = options?.userId ?? null;
 
   const transactions = await loadTransactions(householdId, now);
-  const settlements = await loadSettlements(householdId);
+  const partnerBalances = await loadPartnerBalances(householdId);
   const runwayPoints = await loadRunwayPoints(householdId, now);
 
   // Merchants we already track as subscriptions — `recurring_increase` skips
@@ -349,7 +369,7 @@ export async function runDetectorsForHousehold(
     { emits: 'unusual_category_spend', run: () => detectUnusualCategorySpend(transactions, { now }) },
     { emits: 'category_trend', run: () => detectCategoryTrend(transactions, { now }) },
     { emits: 'cash_runway_low', run: () => detectCashRunwayLow(runwayPoints, { now }) },
-    { emits: 'settlement_imbalance', run: () => detectSettlementImbalance(settlements) },
+    { emits: 'settlement_imbalance', run: () => detectSettlementImbalance(partnerBalances) },
   ];
 
   const findings: DetectedInsight[] = detectorRuns.flatMap((d) => d.run());

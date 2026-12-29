@@ -2461,14 +2461,10 @@ router.get('/forward-income', async (req, res, next) => {
       await rebuildForwardProjectionsForHousehold(householdId);
     }
 
-    // 2. Reload after rebuild
-    const rows = await PortfolioForwardProjection.findAll({ where: { householdId } });
-    const securityIds = rows.map((r) => r.securityId);
-    const securities = await Security.findAll({ where: { id: securityIds } });
-    const secById = new Map(securities.map((s) => [s.id, s]));
+    // 2. Per-security qty totals + per (account, security) qty for apportionment.
+    // These come from the accounts the caller may see, and everything below is
+    // sized by them: the stored projection rows add up the whole household.
     const acctById = new Map(accounts.map((a) => [a.id, a]));
-
-    // 3. Per-security qty totals + per (account, security) qty for apportionment
     interface AcctSecPair { accountId: number; securityId: number; qty: number; mvNative: number; costNative: number; currency: string; taxStatus: string; }
     const pairs: AcctSecPair[] = [];
     const totalQtyBySec = new Map<number, number>();
@@ -2489,6 +2485,20 @@ router.get('/forward-income', async (req, res, next) => {
       totalMvBySec.set(h.securityId, (totalMvBySec.get(h.securityId) ?? 0) + mv);
       totalCostBySec.set(h.securityId, (totalCostBySec.get(h.securityId) ?? 0) + cost);
     }
+
+    // 3. Reload after rebuild, for the per-share rates and payment dates of the
+    // securities the caller holds.
+    const rows = await PortfolioForwardProjection.findAll({
+      where: { householdId, securityId: { [Op.in]: [...totalQtyBySec.keys()] } },
+    });
+    const securities = await Security.findAll({ where: { id: rows.map((r) => r.securityId) } });
+    const secById = new Map(securities.map((s) => [s.id, s]));
+    const projectedIncomeNative = (r: PortfolioForwardProjection): number =>
+      Math.round(
+        (totalQtyBySec.get(r.securityId) ?? 0) *
+          (Number(r.annualDividendPerShare) + Number(r.annualInterestPerShare)) *
+          100,
+      ) / 100;
 
     // 4. FX rates per currency (today)
     const asOf = new Date();
@@ -2527,11 +2537,11 @@ router.get('/forward-income', async (req, res, next) => {
     const byCurrencyTotal = new Map<string, number>();
     const outRows = rows.map((r) => {
       const sec = secById.get(r.securityId);
-      const qty = totalQtyBySec.get(r.securityId) ?? Number(r.qtyBasis);
+      const qty = totalQtyBySec.get(r.securityId) ?? 0;
       const mvNative = totalMvBySec.get(r.securityId) ?? 0;
       const costNative = totalCostBySec.get(r.securityId) ?? 0;
       const fx = fxByCurrency.get(r.currency) ?? 1;
-      const projNative = Number(r.projectedAnnualIncomeNative);
+      const projNative = projectedIncomeNative(r);
       const projCad = projNative * fx;
       const forwardYieldPct = mvNative > 0 ? (projNative / mvNative) * 100 : 0;
       const forwardYieldOnCostPct = costNative > 0 ? (projNative / costNative) * 100 : 0;
@@ -2569,7 +2579,7 @@ router.get('/forward-income', async (req, res, next) => {
     // 6. byTaxStatus + byAssetType — apportion per-security income across accounts by qty
     const taxMap = new Map<string, Map<string, number>>();
     const assetMap = new Map<string, Map<string, number>>();
-    const projBySec = new Map(rows.map((r) => [r.securityId, Number(r.projectedAnnualIncomeNative)]));
+    const projBySec = new Map(rows.map((r) => [r.securityId, projectedIncomeNative(r)]));
     const currencyBySec = new Map(rows.map((r) => [r.securityId, r.currency]));
     for (const p of pairs) {
       const proj = projBySec.get(p.securityId);
@@ -2707,8 +2717,17 @@ router.get('/performance', async (req, res, next) => {
       selectedRange.from || today,
     );
 
+    const visibleAccounts = await Account.findAll({
+      where: { ...visibleAccountWhere(req), householdId },
+      attributes: ['id', 'name'],
+    });
+    const accountMap = new Map(visibleAccounts.map((a) => [a.id, a]));
     const allSnapshots = await PortfolioDailySnapshot.findAll({
-      where: { householdId, date: { [Op.gte]: widestFrom, [Op.lte]: selectedRange.to } },
+      where: {
+        householdId,
+        accountId: { [Op.in]: [...accountMap.keys()] },
+        date: { [Op.gte]: widestFrom, [Op.lte]: selectedRange.to },
+      },
       order: [['date', 'ASC']],
     });
 
@@ -2818,9 +2837,6 @@ router.get('/performance', async (req, res, next) => {
     const accountIds = [...new Set(allSnapshots
       .filter((s) => s.date >= selectedRange.from && s.date <= selectedRange.to)
       .map((s) => s.accountId))];
-    const accountMap = new Map(
-      (await Account.findAll({ where: { id: { [Op.in]: accountIds } } })).map((a) => [a.id, a]),
-    );
     const totalEnd = selectedStats.endValueCad || 1;
     const byAccount = accountIds.map((accountId) => {
       const inRange = allSnapshots.filter((s) => s.accountId === accountId && s.date >= selectedRange.from && s.date <= selectedRange.to);

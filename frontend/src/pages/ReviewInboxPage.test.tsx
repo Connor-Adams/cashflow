@@ -163,6 +163,29 @@ describe('ReviewInboxPage tax treatment bulk control', () => {
   })
 })
 
+describe('ReviewInboxPage create rule and apply (#52)', () => {
+  it('stores the leaf name on the rule and tags the rows by id', async () => {
+    mockInbox([makeTransaction({ id: 7, merchantClean: 'Superstore', status: 'posted', reviewFlag: true })])
+    vi.mocked(api.postJson).mockImplementation(async (path: string) => {
+      if (path === '/api/categories/resolve-path') {
+        return { id: 12, name: 'Groceries', path: 'Food / Groceries', createdIds: [] }
+      }
+      return { id: 3 }
+    })
+    renderPage()
+    await userEvent.click(await screen.findByLabelText(/select superstore/i))
+    fireEvent.change(screen.getByPlaceholderText('Dining, Transport...'), { target: { value: 'Food / Groceries' } })
+    await userEvent.click(screen.getByRole('button', { name: /create rule and apply/i }))
+    await waitFor(() =>
+      expect(api.postJson).toHaveBeenCalledWith('/api/transactions/bulk-patch', {
+        ids: [7],
+        patch: { categoryOverrideId: 12, reviewFlag: false },
+      }),
+    )
+    expect(api.postJson).toHaveBeenCalledWith('/api/rules', expect.objectContaining({ category: 'Groceries' }))
+  })
+})
+
 describe('ReviewInboxPage itemized badge', () => {
   it('shows item count and straggler count badge when row.itemized is set', async () => {
     mockInbox([

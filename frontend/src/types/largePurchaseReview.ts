@@ -30,7 +30,10 @@ export interface LargePurchaseRowView {
 
 export interface LargePurchaseListResponse {
   data: LargePurchaseRowView[]
+  /** Rows in this response, after the server's row cap. */
   count: number
+  /** Rows that match, including those beyond the cap. */
+  total: number
   threshold: string
 }
 

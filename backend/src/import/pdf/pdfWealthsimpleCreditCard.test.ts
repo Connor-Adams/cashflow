@@ -74,6 +74,22 @@ test('parse infers prior year across the Jan boundary', () => {
   assert.equal(zehrs.date, '2026-01-03');
 });
 
+test('parse dates a charge from before the period in the year it happened', () => {
+  const dateOf = (period: string, monthDay: string) => {
+    const result = wealthsimpleCreditCardParser.parse([
+      mk('Credit card statement'),
+      mk(`Wealthsimple ${period}`),
+      mk('4126 50** **** 3338'),
+      mk(`${monthDay}   ${monthDay}   Purchase   LATE HOTEL   $50.00`, 2),
+    ], { defaultCurrency: 'CAD' });
+    assert.deepEqual(result.parseErrors, []);
+    return result.transactions[0].date;
+  };
+  assert.equal(dateOf('Jan 15 — Feb 14, 2027', 'Dec 31'), '2026-12-31');
+  assert.equal(dateOf('Dec 15 — Jan 14, 2027', 'Nov 28'), '2026-11-28');
+  assert.equal(dateOf('Mar 15 — Apr 14, 2026', 'Mar 1'), '2026-03-01');
+});
+
 test('parse warns when purchases sum disagrees with Account summary Purchases total', () => {
   const lines: PdfLine[] = [
     mk('Credit card statement'),

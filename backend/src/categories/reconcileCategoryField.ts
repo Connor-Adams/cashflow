@@ -13,8 +13,11 @@ interface FieldInstance {
  * instance, for a beforeSave hook:
  *  - if the id field changed → the id wins; derive the string mirror from the
  *    referenced node's leaf name (null id → null string). Do not re-resolve.
- *  - else if the string field changed → resolve it to a ROOT category id
- *    (legacy create-by-name path).
+ *  - else if the string field changed → resolve it to a category id by name
+ *    (creating a root when nothing has that name). A display path such as
+ *    "Food / Groceries" is replaced by the resolved node's own name: budgets and
+ *    category totals join on this string, so a stored path drops the row out of
+ *    both. Every model save passes through here, so no client can store one.
  *  - else → no-op.
  */
 export async function reconcileCategoryField(opts: {
@@ -37,6 +40,11 @@ export async function reconcileCategoryField(opts: {
   }
   if (instance.changed(strField)) {
     const str = instance.get(strField) as string | null;
-    instance.set(idField, await resolveCategoryIdByName(householdId, str, { transaction }));
+    const id = await resolveCategoryIdByName(householdId, str, { transaction });
+    instance.set(idField, id);
+    if (str?.includes('/')) {
+      const node = id == null ? null : await Category.findOne({ where: { id, householdId }, transaction });
+      instance.set(strField, node?.name ?? null);
+    }
   }
 }

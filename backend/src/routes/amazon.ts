@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import multer from 'multer';
 import { Op, QueryTypes } from 'sequelize';
 import {
@@ -22,6 +22,8 @@ import { getOpenAiConfig } from '../config/openai';
 import { rejectDemoAiRequest } from '../demo/aiAccess';
 import { aiSuggestLimiter } from './aiRateLimit';
 import { loadCategoryHints } from '../ai/suggestTransaction';
+import { resolveCategoryMirror } from '../util/ensureCategory';
+import { containsIgnoringCase } from '../util/containsIgnoringCase';
 import { scheduleInternalBackfill } from '../import/backfillCoordinator';
 import {
   recomputeTransactionsReviewFromItems,
@@ -52,6 +54,24 @@ async function findScopedOrder(id: number, householdId: number) {
   return ExternalOrder.findOne({
     where: { id, householdId },
     include: orderInclude(),
+  });
+}
+
+/**
+ * The transaction link named by `:id`, or null unless the caller may see the
+ * transaction it hangs on. The transaction comes back in the response, so a
+ * household check alone would hand over another member's private row.
+ */
+async function findVisibleLink(req: Request): Promise<TransactionOrderLink | null> {
+  return TransactionOrderLink.findByPk(Number(req.params.id), {
+    include: [
+      {
+        model: Transaction,
+        as: 'transaction',
+        required: true,
+        where: { ...visibleTransactionWhere(req), householdId: currentAuth(req).household.id },
+      },
+    ],
   });
 }
 
@@ -194,9 +214,13 @@ router.patch('/orders/:id/items/:itemId', async (req, res, next) => {
         res.status(400).json({ error: 'Invalid category' });
         return;
       }
-      item.inferredCategory =
+      const picked =
         allowedCategories.find((label) => label.toLowerCase() === category.toLowerCase()) ??
         category;
+      // The options are display paths ("Household / Rent"); store the leaf.
+      const mirror = await resolveCategoryMirror(household.id, picked);
+      item.inferredCategory = mirror.name;
+      item.inferredCategoryId = mirror.id;
     }
     if (Object.prototype.hasOwnProperty.call(body, 'businessUsePercent')) {
       const pct =
@@ -318,16 +342,10 @@ router.get('/review-transactions', async (req, res, next) => {
     const txns = await Transaction.findAll({
       where: {
         ...visibleTransactionWhere(req),
-        [Op.or]: [
-          { merchantRaw: { [Op.like]: '%AMAZON%' } },
-          { merchantRaw: { [Op.like]: '%Amazon%' } },
-          { merchantRaw: { [Op.like]: '%AMZN%' } },
-          { merchantRaw: { [Op.like]: '%Prime%' } },
-          { merchantClean: { [Op.like]: '%AMAZON%' } },
-          { merchantClean: { [Op.like]: '%Amazon%' } },
-          { merchantClean: { [Op.like]: '%AMZN%' } },
-          { merchantClean: { [Op.like]: '%Prime%' } },
-        ],
+        [Op.or]: ['amazon', 'amzn', 'prime'].flatMap((word) => [
+          { merchantRaw: containsIgnoringCase(word) },
+          { merchantClean: containsIgnoringCase(word) },
+        ]),
       },
       include: [
         {
@@ -350,11 +368,8 @@ router.get('/review-transactions', async (req, res, next) => {
 
 router.post('/links/:id/accept', async (req, res, next) => {
   try {
-    const link = await TransactionOrderLink.findByPk(Number(req.params.id), {
-      include: [{ model: Transaction, as: 'transaction' }],
-    });
-    const txn = link?.get('transaction') as Transaction | undefined;
-    if (!link || !txn || txn.householdId !== currentAuth(req).household.id) {
+    const link = await findVisibleLink(req);
+    if (!link) {
       res.status(404).json({ error: 'Link not found' });
       return;
     }
@@ -368,17 +383,13 @@ router.post('/links/:id/accept', async (req, res, next) => {
 
 router.post('/links/:id/reject', async (req, res, next) => {
   try {
-    const link = await TransactionOrderLink.findByPk(Number(req.params.id), {
-      include: [{ model: Transaction, as: 'transaction' }],
-    });
-    const txn = link?.get('transaction') as Transaction | undefined;
-    if (!link || !txn || txn.householdId !== currentAuth(req).household.id) {
+    const link = await findVisibleLink(req);
+    if (!link) {
       res.status(404).json({ error: 'Link not found' });
       return;
     }
-    const rejectedTxnId = txn.id;
     await link.update({ status: 'rejected' });
-    await recomputeTransactionsReviewFromItems([rejectedTxnId]);
+    await recomputeTransactionsReviewFromItems([link.transactionId]);
     res.json(link);
   } catch (e) {
     next(e);
@@ -421,17 +432,13 @@ router.post('/links/manual', async (req, res, next) => {
 
 router.delete('/links/:id', async (req, res, next) => {
   try {
-    const link = await TransactionOrderLink.findByPk(Number(req.params.id), {
-      include: [{ model: Transaction, as: 'transaction' }],
-    });
-    const txn = link?.get('transaction') as Transaction | undefined;
-    if (!link || !txn || txn.householdId !== currentAuth(req).household.id) {
+    const link = await findVisibleLink(req);
+    if (!link) {
       res.status(404).json({ error: 'Link not found' });
       return;
     }
-    const unlinkedTxnId = txn.id;
     await link.destroy();
-    await recomputeTransactionsReviewFromItems([unlinkedTxnId]);
+    await recomputeTransactionsReviewFromItems([link.transactionId]);
     res.status(204).send();
   } catch (e) {
     next(e);

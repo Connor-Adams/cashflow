@@ -217,3 +217,97 @@ describe('SubscriptionsPage cadence + cancel impact (#291)', () => {
     expect(screen.getAllByRole('button', { name: /cancel impact/i })).toHaveLength(1)
   })
 })
+
+describe('SubscriptionsPage totals', () => {
+  /** A server whose totals follow what is PATCHed, as the real summary does. */
+  function installStatefulFetch() {
+    const sub = {
+      ...ACTIVE_SUB,
+      pendingPriceChange: {
+        id: 9,
+        prevCents: 1500,
+        newCents: 2000,
+        pctChange: '33.3',
+        detectedOn: '2026-05-01',
+      },
+    }
+    let openPriceChanges = 1
+    let summaryFails = false
+    const perYear: Record<string, number> = { monthly: 12, annual: 1 }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo, init?: RequestInit) => {
+        const url = String(input)
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (url.includes('/api/insights/9')) {
+          openPriceChanges = 0
+          return jsonResponse({})
+        }
+        if (url.includes('/api/subscriptions/summary')) {
+          if (summaryFails) return Promise.reject(new Error('network down'))
+          const active = sub.status === 'active'
+          const annualCost = 20 * perYear[sub.cadence]
+          return jsonResponse({
+            totals: {
+              active: active ? 1 : 0,
+              ignored: active ? 0 : 1,
+              cancelled: 0,
+              unknown: 0,
+              priceChangeDetected: openPriceChanges,
+            },
+            byCurrency: active
+              ? [{ currency: 'CAD', activeCount: 1, monthlyCost: annualCost / 12, annualCost }]
+              : [],
+          })
+        }
+        if (init?.method === 'PATCH') {
+          Object.assign(sub, body)
+          return jsonResponse({ ...sub })
+        }
+        return jsonResponse({ items: [{ ...sub }] })
+      }),
+    )
+    return { failSummary: () => { summaryFails = true } }
+  }
+
+  async function renderLoaded() {
+    const server = installStatefulFetch()
+    const { default: userEvent } = await import('@testing-library/user-event')
+    const user = userEvent.setup()
+    renderPage()
+    await screen.findByLabelText('Cadence for Netflix')
+    const totals = await screen.findByLabelText('Subscription totals')
+    expect(totals).toHaveTextContent('Annual (CAD)$240.00')
+    return { server, user, totals }
+  }
+
+  it('drops a subscription from the cost totals once it is ignored', async () => {
+    const { user, totals } = await renderLoaded()
+    await user.click(screen.getByRole('button', { name: 'mark ignored' }))
+    await waitFor(() => expect(totals).toHaveTextContent('Ignored1'))
+    expect(totals).toHaveTextContent('Active0')
+    expect(totals).not.toHaveTextContent('Annual (CAD)')
+  })
+
+  it('recomputes the cost totals when a cadence is corrected', async () => {
+    const { user, totals } = await renderLoaded()
+    await user.selectOptions(screen.getByLabelText('Cadence for Netflix'), 'annual')
+    await waitFor(() => expect(totals).toHaveTextContent('Annual (CAD)$20.00'))
+  })
+
+  it('lowers the price-increase count when one is acknowledged', async () => {
+    const { user, totals } = await renderLoaded()
+    expect(totals).toHaveTextContent('Price increases1')
+    await user.click(screen.getByText(/^Price ↑/))
+    await user.click(await screen.findByRole('button', { name: 'Acknowledge' }))
+    await waitFor(() => expect(totals).toHaveTextContent('Price increases0'))
+  })
+
+  it('does not blame the edit when only the totals fail to refresh', async () => {
+    const { server, user } = await renderLoaded()
+    server.failSummary()
+    await user.click(screen.getByRole('button', { name: 'mark ignored' }))
+    expect(await screen.findByText(/totals couldn.t be refreshed/i)).toBeInTheDocument()
+    expect(screen.queryByText(/Couldn't update Netflix/)).toBeNull()
+  })
+})

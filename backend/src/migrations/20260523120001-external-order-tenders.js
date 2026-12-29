@@ -1,6 +1,5 @@
 'use strict';
 // Loaded at runtime by sequelize-cli, never imported.
-// fallow-ignore-file unused-file
 
 module.exports = {
   async up(queryInterface, Sequelize) {

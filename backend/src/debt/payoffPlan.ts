@@ -95,6 +95,11 @@ export type ComputePayoffInput = {
   customOrder?: number[];
   /** Optional ISO date the first payment lands on; drives scheduledPayments. */
   startDate?: string;
+  /**
+   * Simulate at most this many months, and keep going when the balance is not
+   * falling. Without it the plan runs to payoff and stops at the first stall.
+   */
+  horizonMonths?: number;
 };
 
 export type PayoffComparison = {
@@ -175,7 +180,7 @@ function addMonthIso(iso: string, monthsToAdd: number): string {
 }
 
 export function computePayoffPlan(input: ComputePayoffInput): PayoffPlan {
-  const { debts, strategy, extraMonthlyPayment, customOrder, startDate } = input;
+  const { debts, strategy, extraMonthlyPayment, customOrder, startDate, horizonMonths } = input;
 
   const order = payoffOrder(debts, strategy, customOrder);
 
@@ -226,6 +231,7 @@ export function computePayoffPlan(input: ComputePayoffInput): PayoffPlan {
 
   let monthIndex = 0;
   while (remainingTotal() > 0) {
+    if (horizonMonths !== undefined && monthIndex >= horizonMonths) break;
     monthIndex += 1;
     if (monthIndex > MAX_MONTHS) {
       stalled = true;
@@ -318,7 +324,7 @@ export function computePayoffPlan(input: ComputePayoffInput): PayoffPlan {
     // the minimums cannot keep pace with interest. Flag and stop.
     if (remainingTotal() >= totalBefore) {
       stalled = true;
-      break;
+      if (horizonMonths === undefined) break;
     }
   }
 
@@ -369,4 +375,46 @@ export function comparePayoff(
     toCents(snowball.totalInterest) - toCents(avalanche.totalInterest),
   );
   return { avalanche, snowball, interestSaved };
+}
+
+/**
+ * Interest avoided over `horizonMonths` by paying `lumpSum` off the debts today,
+ * highest rate first, and then carrying on with the same monthly payments.
+ *
+ * A minimum payment that is missing, or too small to cover the interest, is
+ * raised to the interest. Otherwise the unpaid debt would compound for the whole
+ * horizon and overstate the saving.
+ */
+export function interestAvoidedByLumpSum(
+  debts: PayoffDebtInput[],
+  lumpSum: number,
+  horizonMonths: number,
+): number {
+  const interestCents = (balances: Map<number, number>): number => {
+    const plan = computePayoffPlan({
+      debts: debts.map((d) => {
+        const balance = balances.get(d.id) ?? 0;
+        const monthlyInterest = Math.round(balance * (d.apr / 100 / 12));
+        return {
+          ...d,
+          balance: fromCents(balance),
+          minimumPayment: Math.max(d.minimumPayment, fromCents(monthlyInterest)),
+        };
+      }),
+      strategy: 'avalanche',
+      extraMonthlyPayment: 0,
+      horizonMonths,
+    });
+    return toCents(plan.totalInterest);
+  };
+
+  const before = new Map(debts.map((d) => [d.id, Math.max(0, toCents(d.balance))]));
+  const after = new Map(before);
+  let left = Math.max(0, toCents(lumpSum));
+  for (const id of payoffOrder(debts, 'avalanche')) {
+    const paid = Math.min(left, after.get(id) ?? 0);
+    after.set(id, (after.get(id) ?? 0) - paid);
+    left -= paid;
+  }
+  return fromCents(interestCents(before) - interestCents(after));
 }

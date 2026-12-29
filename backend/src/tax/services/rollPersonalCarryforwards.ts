@@ -1,24 +1,35 @@
 import { D, Decimal, maxZero, sumD } from '../util/decimal';
-import { Carryforward } from '../../models';
+import { ratesFor } from '../engine/brackets';
 import { taxableCapitalGains } from '../engine/capital-gains';
+import { fhsaRoomAvailable } from '../engine/fhsa';
 import type { TaxReturn, TaxYearFacts, RateTable } from '../engine/types';
+import { persistCarryforwards } from './persistCarryforwards';
 
 export type RollResult = {
   written: Array<{ kind: string; amount: Decimal }>;
 };
 
+type PersonalBalances = Record<
+  'cap_loss' | 'non_cap_loss' | 'rrsp_room' | 'fhsa_room' | 'fhsa_lifetime_contribs', Decimal
+>;
+
+/** A line's amount; a scenario's return is serialised, so it may be a string. */
+function lineAmount(ret: Pick<TaxReturn, 'lines'>, code: string): Decimal {
+  return D(String(ret.lines.find((l) => l.code === code)?.amount ?? 0));
+}
+
 /**
- * Roll forward personal carryforwards from year N to year N+1.
- * Reads computed TaxReturn + facts; upserts Carryforward rows for asOfYear = year.
- * (Carryforward `asOfYear` = N means "balances at end of year N", consumed by year N+1's facts.)
+ * The balances a year closes on, which the next year opens on. Pure: a
+ * projection calls this on what-if facts, so it must never write.
+ *
+ * Throws RateTableMissingError when next year has no rate table: its RRSP dollar
+ * limit is not known, and next year cannot be computed without one anyway.
  */
-export async function rollPersonalCarryforwards(
-  entityId: number,
-  year: number,
-  ret: TaxReturn,
+export function computePersonalCarryforwards(
+  ret: Pick<TaxReturn, 'lines' | 'totals'>,
   facts: TaxYearFacts,
   r: RateTable,
-): Promise<RollResult> {
+): PersonalBalances {
   // Net capital loss carried = prior balance + new includable losses − amounts
   // applied against gains. Delegate to the engine so the roll matches buildT1
   // exactly: superficial-loss-denied amounts are added back (a denied loss
@@ -40,16 +51,25 @@ export async function rollPersonalCarryforwards(
   const nonCapLossApplied = Decimal.min(netIncome, facts.carryforwards.nonCapLoss);
   const nonCapLoss = maxZero(facts.carryforwards.nonCapLoss.minus(nonCapLossApplied));
 
-  // RRSP room: prior balance + 18% x earned income, capped at annual limit,
-  // minus contributions made this year.
-  // LIMITATION: pension adjustment (PA) from T4 box 52 is not subtracted from new
-  // room because TaxYearFacts does not carry a pensionAdjustment field yet. When
-  // PA support is added, the formula should be:
-  //   newRoom = min(maxZero(earnedIncome) * 0.18, rrspAnnualLimit) - PA
-  const earnedIncome = sumD(facts.employmentIncome.map(i => i.cadAmount))
-    .plus(sumD(facts.selfEmploymentIncome.map(i => i.cadAmount)))
-    .minus(sumD(facts.selfEmploymentExpenses.map(i => i.cadAmount)));
-  const newRoom = Decimal.min(maxZero(earnedIncome).times('0.18'), r.rrspAnnualLimit);
+  // RRSP room (CRA T4040, Chart 3): prior balance less contributions, plus 18% of
+  // THIS year's earned income, capped at NEXT year's dollar limit — the room is
+  // next year's — less this year's pension adjustment.
+  //
+  // Earned income comes off the return, not the facts: with a T4, line 10100 is
+  // gross box 14 while the employment transactions are net pay deposits.
+  // Employment is floored at zero; business and rental losses count in full.
+  // Not modelled: support payments, CPP disability, pension adjustment reversals
+  // and past service adjustments.
+  const earnedIncome = maxZero(lineAmount(ret, 'L10100'))
+    .plus(lineAmount(ret, 'L13500'))
+    .plus(lineAmount(ret, 'L12600'));
+  const pensionAdjustment = sumD(
+    facts.slips.filter((s) => s.slipType === 'T4').map((s) => s.boxes['box52'] ?? D('0')),
+  );
+  const newRoom = maxZero(
+    Decimal.min(maxZero(earnedIncome).times('0.18'), ratesFor(facts.year + 1).rrspAnnualLimit)
+      .minus(pensionAdjustment),
+  );
   const contribsUsed = sumD(facts.rrspContribs.map(c => c.amount));
   const rrspRoom = maxZero(facts.carryforwards.rrspRoom.plus(newRoom).minus(contribsUsed));
 
@@ -68,32 +88,36 @@ export async function rollPersonalCarryforwards(
   // CRA: next year's participation room is next year's annual limit plus this
   // year's UNUSED room, and the carry-forward is itself capped at one annual
   // limit — so the most anyone can have available is two years' worth.
-  //
-  // `carryforwards.fhsaRoom` is what was available THIS year. Zero means the roll
-  // has never run for this entity, in which case this year's room was the annual
-  // limit.
-  const roomThisYear = facts.carryforwards.fhsaRoom.greaterThan(0)
-    ? facts.carryforwards.fhsaRoom
-    : fhsaAnnualLimit;
+  const roomThisYear = fhsaRoomAvailable(facts.carryforwards, r);
   const unusedThisYear = Decimal.min(maxZero(roomThisYear.minus(fhsaUsed)), fhsaAnnualLimit);
   const fhsaRoom = Decimal.min(fhsaAnnualLimit.plus(unusedThisYear), lifetimeRemaining);
 
-  const writes: Array<{ kind: string; amount: Decimal }> = [
-    { kind: 'cap_loss', amount: netCapLoss },
-    { kind: 'non_cap_loss', amount: nonCapLoss },
-    { kind: 'rrsp_room', amount: rrspRoom },
-    { kind: 'fhsa_room', amount: fhsaRoom },
-    { kind: 'fhsa_lifetime_contribs', amount: newLifetimeContribs },
-  ];
+  return {
+    cap_loss: netCapLoss,
+    non_cap_loss: nonCapLoss,
+    rrsp_room: rrspRoom,
+    fhsa_room: fhsaRoom,
+    fhsa_lifetime_contribs: newLifetimeContribs,
+  };
+}
 
-  for (const w of writes) {
-    await Carryforward.upsert({
-      entityId,
-      kind: w.kind,
-      asOfYear: year,
-      amount: w.amount.toFixed(4),
-    } as any);
-  }
-
-  return { written: writes };
+/**
+ * Roll forward personal carryforwards from year N to year N+1: compute the
+ * closing balances of the entity's real return and store them as asOfYear = N.
+ * (Carryforward `asOfYear` = N means "balances at end of year N", consumed by year N+1's facts.)
+ */
+export async function rollPersonalCarryforwards(
+  entityId: number,
+  year: number,
+  ret: TaxReturn,
+  facts: TaxYearFacts,
+  r: RateTable,
+): Promise<RollResult> {
+  const balances = computePersonalCarryforwards(ret, facts, r);
+  const written = await persistCarryforwards(entityId, year, balances);
+  return {
+    written: Object.entries(balances)
+      .filter(([kind]) => written.has(kind))
+      .map(([kind, amount]) => ({ kind, amount })),
+  };
 }

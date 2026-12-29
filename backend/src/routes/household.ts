@@ -9,6 +9,7 @@ import { Session } from '../models/Session';
 import { User } from '../models/User';
 import { revokeAllTokensForUser } from '../auth/scopedToken';
 import { ensureDailyPrices } from '../portfolio/backfill';
+import { logger } from '../observability/logger';
 import { DEFAULT_TIMEZONE } from '../time/householdToday';
 import { apiReadLimiter, apiWriteLimiter } from './apiRateLimit';
 
@@ -140,7 +141,9 @@ router.patch('/benchmark', async (req, res, next) => {
         currency: isCadListing ? 'CAD' : 'USD',
       },
     });
-    void ensureDailyPrices(security.id);
+    void ensureDailyPrices(security.id).catch((err: unknown) => {
+      logger.warn({ err, securityId: security.id }, 'benchmark_price_backfill_failed');
+    });
 
     res.json({ benchmarkSymbol: household.benchmarkSymbol });
   } catch (err) {

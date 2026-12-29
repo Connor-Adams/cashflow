@@ -1,10 +1,11 @@
 import React from 'react'
-import { describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { ToastProvider } from '@/components/ui/toast'
 import { ReportsPage } from './ReportsPage'
-import { getJson } from '../lib/api'
+import { deleteReq, getJson, postJson } from '../lib/api'
 
 // Minimally-valid mock shapes for each endpoint ReportsPage fetches.
 // getJson branches on the URL substring; postJson/deleteReq are stubs.
@@ -189,5 +190,110 @@ describe('ReportsPage', () => {
     } finally {
       vi.mocked(getJson).mockImplementation(original!)
     }
+  })
+
+  describe('partner net after a settlement changes', () => {
+    /** The server's settlements; the partner net folds them in. */
+    let settlements: Array<Record<string, unknown>>
+    let partnerFails: boolean
+
+    beforeEach(() => {
+      partnerFails = false
+      settlements = [
+        {
+          id: 1,
+          contactId: 1,
+          contactName: 'Alex',
+          direction: 'i_paid_partner',
+          currency: 'CAD',
+          amount: '75.00',
+          settledDate: '2026-01-15',
+          notes: null,
+        },
+      ]
+      const original = vi.mocked(getJson).getMockImplementation()!
+      vi.mocked(getJson).mockImplementation(((url: string) => {
+        if (url.includes('/api/settlements')) return Promise.resolve({ data: [...settlements] })
+        if (!url.includes('/api/summary/partner')) return original(url)
+        if (partnerFails) return Promise.reject(new Error('HTTP 500'))
+        const settled = settlements.reduce((sum, s) => sum + Number(s.amount), 0)
+        const net = -500 + settled
+        return Promise.resolve({
+          byCurrency: [
+            {
+              currency: 'CAD',
+              ownershipType: 'partner',
+              ownershipContactId: 1,
+              contactName: 'Jordan',
+              sumMy: 100,
+              sumPartner: -400,
+              rawNet: -500,
+              settledAmount: settled,
+              settlementCount: settlements.length,
+              net,
+              direction: 'i_owe_partner',
+            },
+          ],
+        })
+      }) as typeof getJson)
+      vi.mocked(postJson).mockImplementation(((_url: string, body: Record<string, unknown>) => {
+        const created = { ...body, id: 2, contactName: 'Alex', amount: String(body.amount) }
+        settlements.unshift(created)
+        return Promise.resolve(created)
+      }) as typeof postJson)
+      vi.mocked(deleteReq).mockImplementation(((url: string) => {
+        settlements = settlements.filter((s) => !url.endsWith(`/${s.id}`))
+        return Promise.resolve(undefined)
+      }) as typeof deleteReq)
+      onTestFinished(() => {
+        vi.mocked(getJson).mockImplementation(original)
+        vi.mocked(postJson).mockImplementation(() => Promise.resolve({}) as never)
+        vi.mocked(deleteReq).mockImplementation(() => Promise.resolve(undefined) as never)
+      })
+    })
+
+    const partnerRow = () => screen.getByText('Jordan').closest('tr')!
+
+    async function recordSettlement(amount: string) {
+      const user = userEvent.setup()
+      await user.click(await screen.findByRole('button', { name: /record settlement/i }))
+      await user.type(await screen.findByLabelText('Amount'), amount)
+      await user.click(screen.getByRole('button', { name: 'Save settlement' }))
+    }
+
+    it('drops by the amount just recorded', async () => {
+      renderPage()
+      await screen.findByText('Jordan')
+      expect(partnerRow()).toHaveTextContent('$425.00')
+
+      await recordSettlement('100')
+
+      await waitFor(() => expect(partnerRow()).toHaveTextContent('$325.00'))
+      expect(partnerRow()).toHaveTextContent('after 2 settlements')
+    })
+
+    it('goes back up when a settlement is deleted', async () => {
+      const user = userEvent.setup()
+      renderPage()
+      await screen.findByText('Jordan')
+
+      await user.click(await screen.findByRole('button', { name: 'Delete' }))
+      const dialog = await screen.findByRole('dialog')
+      await user.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+      await waitFor(() => expect(partnerRow()).toHaveTextContent('$500.00'))
+    })
+
+    it('says so when the settlement saved but the balance could not be refreshed', async () => {
+      renderPage()
+      await screen.findByText('Jordan')
+      partnerFails = true
+
+      await recordSettlement('100')
+
+      expect(await screen.findByText(/partner balance couldn.t be refreshed/i)).toBeInTheDocument()
+      // The settlement did save: the form must not claim otherwise.
+      expect(screen.queryByRole('button', { name: 'Save settlement' })).toBeNull()
+    })
   })
 })

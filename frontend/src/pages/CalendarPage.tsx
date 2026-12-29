@@ -40,6 +40,7 @@ import { PlannedEventFormFields } from '@/components/planned-events/PlannedEvent
 import {
   buildInput,
   emptyForm,
+  forOccurrence,
   type FormState,
 } from '@/components/planned-events/plannedEventForm'
 import {
@@ -71,6 +72,40 @@ function signedAmount(event: CalendarEvent): number {
   if (INFLOW_TYPES.has(event.type)) return n
   if (OUTFLOW_TYPES.has(event.type)) return -n
   return 0
+}
+
+type CurrencyFlow = { currency: string; inflow: number; outflow: number }
+
+type UpcomingSummary = {
+  /** Events still planned in the window, whatever their type. */
+  count: number
+  /** Expected money in and out, per currency; amounts are never added across currencies. */
+  flows: CurrencyFlow[]
+}
+
+const DEFAULT_CURRENCY = 'CAD'
+
+/**
+ * What is still ahead. Only `planned` events count, as in the forecast: a paid
+ * one has already moved the money, and a skipped, ignored or cancelled one
+ * never will.
+ */
+function summarizeUpcoming(events: CalendarEvent[]): UpcomingSummary {
+  const planned = events.filter((ev) => ev.status === 'planned')
+  const byCurrency = new Map<string, CurrencyFlow>()
+  for (const ev of planned) {
+    const signed = signedAmount(ev)
+    if (signed === 0) continue
+    const flow = byCurrency.get(ev.currency) ?? { currency: ev.currency, inflow: 0, outflow: 0 }
+    if (signed > 0) flow.inflow += signed
+    else flow.outflow -= signed
+    byCurrency.set(ev.currency, flow)
+  }
+  const flows = [...byCurrency.values()].sort((a, b) => a.currency.localeCompare(b.currency))
+  return {
+    count: planned.length,
+    flows: flows.length > 0 ? flows : [{ currency: DEFAULT_CURRENCY, inflow: 0, outflow: 0 }],
+  }
 }
 
 /**
@@ -167,7 +202,7 @@ export function CalendarPage() {
   const [createForm, setCreateForm] = useState<FormState>(emptyForm())
   const [createSaving, setCreateSaving] = useState(false)
 
-  const [editingId, setEditingId] = useState<number | null>(null)
+  const [editing, setEditing] = useState<CalendarEvent | null>(null)
   const [editForm, setEditForm] = useState<FormState>(emptyForm())
   const [editSaving, setEditSaving] = useState(false)
 
@@ -283,7 +318,7 @@ export function CalendarPage() {
   }
 
   function openEdit(event: CalendarEvent) {
-    setEditingId(event.id)
+    setEditing(event)
     setEditForm({
       type: event.type,
       name: event.name,
@@ -298,14 +333,14 @@ export function CalendarPage() {
   }
 
   function cancelEdit() {
-    setEditingId(null)
+    setEditing(null)
     setEditForm(emptyForm())
     setEditSaving(false)
   }
 
   async function saveEdit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    if (editingId == null) return
+    if (editing == null) return
     const input = buildInput(editForm)
     if (!input) {
       showToast({
@@ -319,7 +354,7 @@ export function CalendarPage() {
     const { source: _ignored, ...patch } = input
     setEditSaving(true)
     try {
-      await putPlannedEvent(editingId, patch)
+      await putPlannedEvent(editing.id, forOccurrence(patch, editing, editing.eventDate))
       showToast({ title: 'Event updated', variant: 'success' })
       cancelEdit()
       setDayDialogIso(null)
@@ -377,19 +412,7 @@ export function CalendarPage() {
     setMonth(ym.month)
   }
 
-  // Aggregate upcoming-14-day totals by type for the summary card.
-  const summary = useMemo(() => {
-    let inflow = 0
-    let outflow = 0
-    const byType = new Map<PlannedEventType, number>()
-    for (const ev of upcoming) {
-      const signed = signedAmount(ev)
-      if (signed > 0) inflow += signed
-      else if (signed < 0) outflow += -signed
-      byType.set(ev.type, (byType.get(ev.type) ?? 0) + Number(ev.amount))
-    }
-    return { inflow, outflow, net: inflow - outflow, count: upcoming.length, byType }
-  }, [upcoming])
+  const summary = useMemo(() => summarizeUpcoming(upcoming), [upcoming])
 
   const dialogTitleDate = dayDialogIso
     ? formatDateLabel(dayDialogIso)
@@ -600,7 +623,7 @@ export function CalendarPage() {
       ) : null}
 
       {/* Edit dialog */}
-      {editingId != null ? (
+      {editing != null ? (
         <Dialog
           open
           onClose={cancelEdit}
@@ -611,7 +634,7 @@ export function CalendarPage() {
               form={editForm}
               setForm={setEditForm}
               accountOptions={accounts.filter((a) => a.closedAt == null)}
-              idPrefix={`calendar-edit-${editingId}`}
+              idPrefix={`calendar-edit-${editing.id}`}
               showStatus
             />
             <p className="mt-3 text-xs leading-6 text-muted-foreground">
@@ -648,14 +671,6 @@ export function CalendarPage() {
 
 // ---- Subviews -------------------------------------------------------------
 
-type UpcomingSummary = {
-  inflow: number
-  outflow: number
-  net: number
-  count: number
-  byType: Map<PlannedEventType, number>
-}
-
 const UPCOMING_TITLE = (
   <span className="flex items-center gap-2">
     <Icon name="calendar" aria-hidden="true" className="h-5 w-5" />
@@ -680,7 +695,6 @@ function UpcomingSummaryCard({
       </Card>
     )
   }
-  const netColor = summary.net >= 0 ? 'text-positive' : 'text-negative'
   return (
     <Card className="mb-4">
       <SectionHeader
@@ -694,21 +708,30 @@ function UpcomingSummaryCard({
       {/* Grid+StatCard: deliberate standardization — replaces custom Stat divs
           with the shared primitive so all summary stats across the app are
           uniform. MinItemWidth=120 keeps the 3-up layout on wider viewports
-          while collapsing gracefully on narrow screens. */}
-      <Grid minItemWidth={120} gap="sm">
-        <StatCard
-          label="Expected in"
-          value={<span className="text-positive">{formatMoney(summary.inflow, 'CAD')}</span>}
-        />
-        <StatCard
-          label="Expected out"
-          value={<span className="text-negative">{formatMoney(summary.outflow, 'CAD')}</span>}
-        />
-        <StatCard
-          label="Net"
-          value={<span className={netColor}>{formatMoney(summary.net, 'CAD')}</span>}
-        />
-      </Grid>
+          while collapsing gracefully on narrow screens. One row per currency. */}
+      {summary.flows.map(({ currency, inflow, outflow }) => {
+        const net = inflow - outflow
+        return (
+          <Grid key={currency} minItemWidth={120} gap="sm" className="[&+&]:mt-2">
+            <StatCard
+              label={`Expected in (${currency})`}
+              value={<span className="text-positive">{formatMoney(inflow, currency)}</span>}
+            />
+            <StatCard
+              label={`Expected out (${currency})`}
+              value={<span className="text-negative">{formatMoney(outflow, currency)}</span>}
+            />
+            <StatCard
+              label={`Net (${currency})`}
+              value={
+                <span className={net >= 0 ? 'text-positive' : 'text-negative'}>
+                  {formatMoney(net, currency)}
+                </span>
+              }
+            />
+          </Grid>
+        )
+      })}
     </Card>
   )
 }

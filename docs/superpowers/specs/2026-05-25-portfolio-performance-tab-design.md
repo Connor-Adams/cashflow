@@ -17,7 +17,7 @@ Answer "how am I doing?" — chart total CAD portfolio value over time, overlay 
 | Snapshot granularity | Per-account per-day (`UNIQUE (household_id, account_id, date)`). Household totals derived via `SUM(market_value_cad) GROUP BY date`. |
 | Retention | Forever. No purge cron. Storage ~91k rows per household for 5yr backfill of 50 accounts; trivial. |
 | Backfill strategy | Reconstruct from `investment_activities` ledger + `security_daily_prices.adj_close`. Walk dates forward, maintain running per-(account, security) qty. |
-| Cash flow definition | `activityType='transfer'` only. Dividends/interest/buys/sells = internal (don't break time-weight). Industry-standard TWR convention. |
+| Cash flow definition | Money crossing between cash and securities on the day of the trade: buys in, sells and cash income out, in-kind transfers at market value. Snapshots hold no cash, so deposits and withdrawals are not flows. Rule and reasons: `backend/src/portfolio/securityFlows.ts`. (Originally `activityType='transfer'` only, which reported every new purchase as return.) |
 | Benchmark default + config | Default `SPY`. Per-household override via `households.benchmark_symbol` column. Edited via `PATCH /api/household/benchmark` from a card on the Performance tab. |
 | FX schema | Store all three: `market_value_native`, `fx_rate_to_cad`, `market_value_cad` per row. Honest history + audit trail + O(1) reads. |
 | TWR period | Fixed presets (1M / 3M / YTD / 1Y / All) **plus** custom date range picker. Endpoint always returns `presetStats` AND `stats` for selected range. |
@@ -51,9 +51,9 @@ CREATE TABLE portfolio_daily_snapshots (
   market_value_native      DECIMAL(20,4) NOT NULL,
   currency                 VARCHAR(8)    NOT NULL,
   fx_rate_to_cad           DECIMAL(12,6) NOT NULL,   -- 1.0 for CAD accounts
-  market_value_cad         DECIMAL(20,4) NOT NULL,   -- precomputed = native × fx_rate_to_cad
+  market_value_cad         DECIMAL(20,4) NOT NULL,   -- sum of positions, each converted from its own currency
 
-  cash_flow_native         DECIMAL(20,4) NOT NULL DEFAULT 0,  -- net transfer-type activities that day
+  cash_flow_native         DECIMAL(20,4) NOT NULL DEFAULT 0,  -- net money into securities that day
   cash_flow_cad            DECIMAL(20,4) NOT NULL DEFAULT 0,
 
   is_partial               BOOLEAN NOT NULL DEFAULT false,    -- true when any security lacks daily price OR FX missing
@@ -89,14 +89,14 @@ Existing rows backfill to `'SPY'`.
 export interface DailyPoint {
   date: string;             // 'YYYY-MM-DD'
   marketValueCad: number;
-  cashFlowCad: number;      // signed: + deposit, − withdrawal; occurs at START of this point's day
+  cashFlowCad: number;      // signed: + into securities, − out of them (see §2)
 }
 
 export function computeTwr(points: DailyPoint[]): number;
-//   - Returns 0 if fewer than 2 points OR points[0].marketValueCad === 0.
-//   - Sub-period chain: for i in 1..n-1:
-//       r_i = (MV[i] − cashFlow[i]) / MV[i-1] − 1
-//     (cashFlow on day i is added to MV[i] but should not count as return)
+//   - The first day with a value is the baseline; returns 0 if fewer than 2 such days.
+//   - Sub-period chain, one factor per day after the baseline:
+//       (MV[i] + outflow[i]) / (MV[i-1] + inflow[i])
+//     so the day's gain is measured against all the capital that could have earned it.
 //   - TWR = (∏ (1 + r_i)) − 1, then multiplied by 100 (repo *Pct convention).
 
 export interface IrrCashFlow {
@@ -157,12 +157,11 @@ export async function buildDailySnapshotsForHousehold(args: BuildDailySnapshotsA
 //      - Update per-(account, security) qty map by applying activities at this tradeDate.
 //      - For each account:
 //        - For each held security with qty > 0:
-//          - Lookup adj_close from security_daily_prices for (security, date). If missing, flag is_partial + add 'no_price:SYMBOL' to reasons.
-//          - mv_native += qty × adj_close
-//        - Lookup fx_rate_to_cad for (account.currency, date). If missing, flag is_partial + add 'no_fx:CUR-DATE' to reasons.
-//        - mv_cad = mv_native × fx_rate_to_cad (or 0 if both missing)
-//        - cash_flow_native = sum of activities at (account, date) where activityType='transfer'
-//        - cash_flow_cad = cash_flow_native × fx_rate_to_cad
+//          - Lookup close from security_daily_prices for (security, date). If missing, flag is_partial + add 'no_price:SYMBOL' to reasons.
+//          - Convert qty × close to CAD from the SECURITY's currency (a CAD account can hold USD stocks).
+//            If that currency has no rate, leave the position out and flag 'no_fx:CUR'. Never value at parity.
+//        - mv_cad = sum of the converted positions; mv_native = the same value in the account's currency
+//        - cash_flow_cad = net money into securities that day (securityFlows.ts); cash_flow_native likewise
 //        - upsert row with conflictFields: ['household_id', 'account_id', 'date']
 //   7. Return counts.
 
@@ -446,7 +445,7 @@ Per-file sqlite + node:test, inline factories. Cases:
 - USD account → `fx_rate_to_cad` populated from `fx_rates`; `market_value_cad = native × fx`
 - Missing daily price → `is_partial=true`, reason includes `no_price:SYMBOL`
 - Missing FX → `is_partial=true`, reason includes `no_fx:USD-2024-...`
-- Transfer activity on day D → `cash_flow_native = amount` on D's row
+- Buy on day D → `cash_flow_native` = amount paid on D's row; a cash deposit → 0
 - Buy on D → no cash_flow; qty changes from D forward
 - Sell + buy same day → end-of-day MV reflects net qty
 - Re-run is idempotent (upsert) — same date range twice = same row count

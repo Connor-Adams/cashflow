@@ -97,6 +97,16 @@ test('fees are also converted, alongside amount', async () => {
   assert.equal(normalized[1].currency, 'CAD');
 });
 
+test('cash paid per share in a merger is converted too', async () => {
+  const activities = [
+    act({ tradeDate: '2024-01-15', amount: 1000, currency: 'CAD' }),
+    { ...act({ tradeDate: '2024-06-15', activityType: 'merger', currency: 'USD' }), cashComponent: 3 },
+  ];
+  const { normalized } = await normalizeActivitiesToCad(activities, async () => ({ rate: 1.4 }));
+  assert.equal(normalized[1].currency, 'CAD');
+  APPROX(normalized[1].cashComponent!, 4.2);
+});
+
 test('mixed stream with already-CAD activities is not converted alongside USD ones', async () => {
   // base = CAD (from first activity). Subsequent CAD activities pass
   // through; USD activities get converted; the fetchRate spy confirms

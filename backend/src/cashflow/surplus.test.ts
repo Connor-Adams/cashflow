@@ -15,7 +15,7 @@ import {
   type ComposeSurplusInput,
 } from './surplus';
 import { computeOpportunityCost } from './opportunityCost';
-import { comparePayoff, type PayoffDebtInput } from '../debt/payoffPlan';
+import { interestAvoidedByLumpSum, type PayoffDebtInput } from '../debt/payoffPlan';
 
 function baseInput(over: Partial<ComposeSurplusInput> = {}): ComposeSurplusInput {
   return {
@@ -103,14 +103,51 @@ const HEAVY_DEBT: PayoffDebtInput[] = [
   { id: 2, name: 'Card B', balance: 3000, apr: 12.5, minimumPayment: 60 },
 ];
 
-test('composeSurplus: interestSaved comes from comparePayoff over the surplus', () => {
+test('composeSurplus: one high-rate card beats investing the surplus', () => {
+  const r = composeSurplus(
+    baseInput({
+      safeToSpendValue: 2000,
+      debts: [{ id: 1, name: 'Card', balance: 8000, apr: 22.99, minimumPayment: 200 }],
+    }),
+  );
+  assert.ok(r.payoffVsInvest);
+  assert.ok(r.payoffVsInvest.interestSaved > 4000, `got ${r.payoffVsInvest.interestSaved}`);
+  assert.equal(r.payoffVsInvest.investGain, 1257.79);
+  assert.equal(r.payoffVsInvest.amount, 2000);
+  assert.equal(r.payoffVsInvest.recommendation, 'payoff');
+});
+
+test('composeSurplus: interestSaved is what the surplus avoids over the horizon', () => {
   const surplus = 2000;
   const r = composeSurplus(
-    baseInput({ safeToSpendValue: surplus, debts: HEAVY_DEBT }),
+    baseInput({ safeToSpendValue: surplus, debts: HEAVY_DEBT, horizonYears: 5 }),
   );
-  const expected = comparePayoff(HEAVY_DEBT, surplus).interestSaved;
   assert.ok(r.payoffVsInvest);
-  assert.equal(r.payoffVsInvest.interestSaved, Math.round(expected * 100) / 100);
+  assert.equal(r.payoffVsInvest.interestSaved, interestAvoidedByLumpSum(HEAVY_DEBT, surplus, 60));
+  assert.equal(r.payoffVsInvest.recommendation, 'payoff');
+});
+
+test('composeSurplus: a surplus larger than the debt compares only the part that would pay it off', () => {
+  // $5,000 against $1,000 owed: the other $4,000 is free to invest either way.
+  const r = composeSurplus(
+    baseInput({
+      safeToSpendValue: 5000,
+      debts: [{ id: 1, name: 'Card', balance: 1000, apr: 22.99, minimumPayment: 25 }],
+    }),
+  );
+  assert.ok(r.payoffVsInvest);
+  assert.equal(r.payoffVsInvest.amount, 1000);
+  assert.equal(r.payoffVsInvest.investGain, 628.89);
+  assert.equal(r.payoffVsInvest.recommendation, 'payoff');
+});
+
+test('composeSurplus: debts with no interest rate on file are not compared', () => {
+  // 0 is what a card without a debt profile reports. "Saves $0" would be a guess.
+  const noRate: PayoffDebtInput = { id: 9, name: 'Card', balance: 4000, apr: 0, minimumPayment: 0 };
+  assert.equal(composeSurplus(baseInput({ debts: [noRate] })).payoffVsInvest, null);
+
+  const r = composeSurplus(baseInput({ safeToSpendValue: 2000, debts: [noRate, ...HEAVY_DEBT] }));
+  assert.equal(r.payoffVsInvest?.interestSaved, interestAvoidedByLumpSum(HEAVY_DEBT, 2000, 120));
 });
 
 test('composeSurplus: investGain matches one-time computeOpportunityCost', () => {
@@ -151,18 +188,13 @@ test('composeSurplus: recommendation is invest when investGain > interestSaved',
   assert.ok(r.payoffVsInvest.investGain > r.payoffVsInvest.interestSaved);
 });
 
-test('composeSurplus: recommendation is tie when both gains equal (zero each)', () => {
-  // A single debt has interestSaved === 0 from comparePayoff (snowball ===
-  // avalanche with one debt), and a 0% return yields investGain 0 → tie.
-  const oneDebt: PayoffDebtInput[] = [
-    { id: 1, name: 'Only', balance: 1000, apr: 10, minimumPayment: 50 },
-  ];
+test('composeSurplus: recommendation is tie when both sides round to the same amount', () => {
+  // Ten cents at a rate too small to cost a cent, against a 0% return.
   const r = composeSurplus(
     baseInput({
-      safeToSpendValue: 500,
-      debts: oneDebt,
+      safeToSpendValue: 0.1,
+      debts: [{ id: 1, name: 'Only', balance: 0.1, apr: 1, minimumPayment: 50 }],
       assumedAnnualReturnRate: 0,
-      horizonYears: 10,
     }),
   );
   assert.ok(r.payoffVsInvest);

@@ -86,6 +86,8 @@ export type PersonalCarryforwards = {
    * annual limit — a contributor who skipped a year has two years available.
    */
   fhsaRoom: Decimal;
+  /** Set when the room is on record, so that a zero means none is left. */
+  fhsaRoomKnown?: boolean;
 };
 
 export type CorpFiscalYear = {
@@ -97,7 +99,15 @@ export type CorpDividendPaid = {
   source: string;
   date: string;
   amount: Decimal;
-  kind: 'eligible' | 'non_eligible';
+  /** A capital dividend is tax-free to the recipient and is paid from the CDA. */
+  kind: 'eligible' | 'non_eligible' | 'capital';
+  /**
+   * The recipient is already settled: their own return reports it (the other leg
+   * of the transfer is classified on a personal entity), or an ownerComp lever
+   * routes it to them. A household plan sends only the unattributed rest to the
+   * corporation's linked owner. The T2 ignores this.
+   */
+  attributed?: boolean;
 };
 
 export type CorpCarryforwards = {
@@ -121,7 +131,11 @@ export type CorpTaxYearFacts = {
   };
   capitalGainEvents: CapGainEvent[];
   dividendsPaid: CorpDividendPaid[];
-  salaryPaid: Decimal;                  // T4 box 14 from corp to owner
+  /**
+   * T4 box 14 from corp to its shareholders. Not in `activeBusinessIncome`;
+   * buildT2 deducts it as its own line.
+   */
+  salaryPaid: Decimal;
   carryforwards: CorpCarryforwards;
   /**
    * The corporation's active business this year is a personal services business
@@ -172,6 +186,7 @@ export type CorpTaxReturn = {
   fiscalYear: CorpFiscalYear;
   lines: TaxLine[];
   totals: {
+    /** After salary paid, except in a PSB year (see personalServicesBusinessIncome). */
     activeBusinessIncome: Decimal;
     sbdEligibleIncome: Decimal;   // post-AAII grind
     generalRateIncome: Decimal;
@@ -186,6 +201,10 @@ export type CorpTaxReturn = {
     netTaxPayable: Decimal;
     gripEnding: Decimal;
     cdaEnding: Decimal;
+    /** Non-capital losses left for next year: opening − used + this year's loss. */
+    nonCapLossEnding: Decimal;
+    /** Net capital losses (at the inclusion rate) left for next year. */
+    netCapitalLossEnding: Decimal;
     erdtohEnding: Decimal;
     nerdtohEnding: Decimal;
   };
@@ -333,7 +352,14 @@ export type RateTable = {
     ympe: Decimal;
     yampe: Decimal;
     basicExemption: Decimal;
+    /** Total first-tier employee rate: base plus first additional. */
     employeeRate: Decimal;
+    /**
+     * The base part of `employeeRate`, the only part credited on L30800/L31000. The
+     * rest is enhanced CPP, which is deducted. Per year because the base rate moved:
+     * 4.95% through 2026, 4.75% from 2027.
+     */
+    baseRate: Decimal;
     cpp2Rate: Decimal;
   };
   ei: {

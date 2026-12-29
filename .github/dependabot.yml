@@ -14,3 +14,10 @@ updates:
       prefix: "ci"
     labels:
       - "dependencies"
+    groups:
+      # CodeQL's init and analyze steps must run the same version. Dependabot
+      # treats them as separate dependencies, and a PR that bumps only one of
+      # them always fails, so bump them together.
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"

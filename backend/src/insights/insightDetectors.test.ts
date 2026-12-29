@@ -21,7 +21,7 @@ import {
 } from './detectors';
 import type {
   DetectorTransaction,
-  DetectorSettlement,
+  DetectorPartnerBalance,
   DetectorRunwayPoint,
 } from './detectors';
 import {
@@ -504,61 +504,46 @@ test('detectUnusualCategorySpend: metadata exposes the prior-month baseline, con
 
 // ---- detectSettlementImbalance -----------------------------------------
 
-test('detectSettlementImbalance: flags large net imbalance with a single contact', () => {
-  const insights = detectSettlementImbalance([
-    { contactId: 7, contactName: 'Alex', direction: 'i_paid_partner', currency: 'CAD', amount: 500 },
-    { contactId: 7, contactName: 'Alex', direction: 'i_paid_partner', currency: 'CAD', amount: 200 },
-    { contactId: 7, contactName: 'Alex', direction: 'partner_paid_me', currency: 'CAD', amount: 50 },
-  ]);
-  assert.equal(insights.length, 1);
-  assert.equal(insights[0].type, 'settlement_imbalance');
-  // 500 + 200 - 50 = 650 owed in the i_paid_partner direction
-  const md = insights[0].metadata as {
+const balance = (net: number, p: Partial<DetectorPartnerBalance> = {}): DetectorPartnerBalance => ({
+  contactId: 7,
+  contactName: 'Alex',
+  currency: 'CAD',
+  net,
+  privateTransactionIds: [],
+  ...p,
+});
+
+test('detectSettlementImbalance: flags a large balance and says who owes whom', () => {
+  const [owedToMe] = detectSettlementImbalance([balance(650, { privateTransactionIds: [3, 9] })]);
+  assert.equal(owedToMe.type, 'settlement_imbalance');
+  assert.equal(owedToMe.severity, 'warning');
+  assert.match(owedToMe.description, /^Alex owes you 650\.00 CAD net\./);
+  const md = owedToMe.metadata as {
     netAmount: number;
     currency: string;
+    direction: string;
+    transactionIds: number[];
     threshold: { minNet: number; criticalNet: number };
   };
   assert.equal(md.netAmount, 650);
   assert.equal(md.currency, 'CAD');
+  assert.equal(md.direction, 'partner_owes_you');
+  assert.deepEqual(md.transactionIds, [3, 9]);
   assert.deepEqual(md.threshold, { minNet: SETTLEMENT_MIN_NET, criticalNet: SETTLEMENT_CRITICAL_NET });
+
+  const [owedByMe] = detectSettlementImbalance([balance(-1200)]);
+  assert.equal(owedByMe.severity, 'critical');
+  assert.match(owedByMe.description, /^You owe Alex 1200\.00 CAD net\./);
 });
 
-test('detectSettlementImbalance: ignores small imbalances (<$100)', () => {
-  const insights = detectSettlementImbalance([
-    { contactId: 7, contactName: 'Alex', direction: 'i_paid_partner', currency: 'CAD', amount: 30 },
-    { contactId: 7, contactName: 'Alex', direction: 'partner_paid_me', currency: 'CAD', amount: 5 },
-  ]);
-  assert.equal(insights.length, 0);
+test('detectSettlementImbalance: ignores small and settled balances (<$100)', () => {
+  assert.deepEqual(detectSettlementImbalance([balance(25), balance(-99), balance(0)]), []);
 });
 
-test('detectSettlementImbalance: nets settlements both ways to a balanced position', () => {
-  const insights = detectSettlementImbalance([
-    { contactId: 7, contactName: 'Alex', direction: 'i_paid_partner', currency: 'CAD', amount: 500 },
-    { contactId: 7, contactName: 'Alex', direction: 'partner_paid_me', currency: 'CAD', amount: 500 },
-  ]);
-  assert.equal(insights.length, 0);
+test('detectSettlementImbalance: reports each currency on its own', () => {
+  const insights = detectSettlementImbalance([balance(600), balance(300, { currency: 'USD' })]);
+  assert.deepEqual(insights.map((i) => i.fingerprint), ['settlement:7:CAD', 'settlement:7:USD']);
 });
-
-test('detectSettlementImbalance: keeps separate buckets per currency', () => {
-  const insights = detectSettlementImbalance([
-    { contactId: 7, contactName: 'Alex', direction: 'i_paid_partner', currency: 'CAD', amount: 600 },
-    { contactId: 7, contactName: 'Alex', direction: 'i_paid_partner', currency: 'USD', amount: 300 },
-  ]);
-  assert.equal(insights.length, 2);
-});
-
-function _settlement(p: Partial<DetectorSettlement>): DetectorSettlement {
-  return {
-    contactId: 1,
-    contactName: 'Partner',
-    direction: 'i_paid_partner',
-    currency: 'CAD',
-    amount: 0,
-    ...p,
-  };
-}
-// Make _settlement appear used so TS doesn't strip it.
-void _settlement;
 
 // ---- detectCashRunwayLow -----------------------------------------------
 

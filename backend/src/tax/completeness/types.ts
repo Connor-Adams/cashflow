@@ -142,6 +142,10 @@ export interface CompletenessContext {
   duplicates: DuplicateReport;
   /** Carryforward `asOfYear` values present for this entity. */
   carryforwardYears: number[];
+  /** Whether the entity holds an RRSP account. */
+  holdsRrsp: boolean;
+  /** Whether RRSP room was entered from a tax document for any year before this one. */
+  rrspRoomEntered: boolean;
   /** Slip types present for the year, e.g. `['T4', 'T5']`. */
   slipTypes: string[];
   /** Slips whose amounts reconcile against nothing computed. */

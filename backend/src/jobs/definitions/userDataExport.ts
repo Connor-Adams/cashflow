@@ -39,6 +39,8 @@ export async function runUserDataExport(exportId: number): Promise<void> {
     const membership = await HouseholdMember.findOne({
       where: { userId },
       attributes: ['householdId'],
+      // The household `attachAuth` signs the user in to.
+      order: [['id', 'ASC']],
     });
     if (!membership) {
       throw new Error(`No household found for user ${userId}`);

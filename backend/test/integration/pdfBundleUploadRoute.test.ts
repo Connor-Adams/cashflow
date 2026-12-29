@@ -173,6 +173,7 @@ test('GET /api/import/pdf-batch/:id: 200 with batch + items', async () => {
       insertedInvestmentActivities: 2,
       insertedHoldings: 1,
       skippedDuplicates: 3,
+      warnings: ['check this'],
     },
     error: null,
   });
@@ -198,7 +199,7 @@ test('GET /api/import/pdf-batch/:id: 200 with batch + items', async () => {
     items: Array<{
       fileName: string; status: string; accountName: string | null;
       insertedTransactions: number; insertedInvestmentActivities: number;
-      insertedHoldings: number; skippedDuplicates: number; error: string | null;
+      insertedHoldings: number; skippedDuplicates: number; warnings: string[]; error: string | null;
     }>;
   };
 
@@ -218,6 +219,7 @@ test('GET /api/import/pdf-batch/:id: 200 with batch + items', async () => {
   assert.equal(doneItem!.insertedInvestmentActivities, 2);
   assert.equal(doneItem!.insertedHoldings, 1);
   assert.equal(doneItem!.skippedDuplicates, 3);
+  assert.deepEqual(doneItem!.warnings, ['check this']);
   assert.equal(doneItem!.error, null);
 
   const failedItem = body.items.find((i) => i.fileName === 'failed.pdf');
@@ -225,6 +227,7 @@ test('GET /api/import/pdf-batch/:id: 200 with batch + items', async () => {
   assert.equal(failedItem!.status, 'failed');
   assert.equal(failedItem!.accountName, null);
   assert.equal(failedItem!.insertedTransactions, 0);
+  assert.deepEqual(failedItem!.warnings, []);
   assert.ok(
     typeof failedItem!.error === 'string' && failedItem!.error.length > 0,
     `expected non-empty error, got ${JSON.stringify(failedItem!.error)}`,

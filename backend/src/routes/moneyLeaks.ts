@@ -16,7 +16,9 @@
  *
  * Only DISMISSALS are persisted. A leak is dismissed by its
  * `(leakType, identityKey)` pair; the detector strips matching rows from its
- * output on the next read.
+ * output on the next read, for every member. The dismissed list is narrower: a
+ * leak found in the other member's transactions is listed only when the
+ * caller's own transactions show it too.
  *
  * Dismissals live on the Observation primitive (#639): each is an `Insight`
  * row with `status='dismissed'`, `entityType='money_leak'`, `type=leakType`,
@@ -25,7 +27,7 @@
  * with dismissal state carried as a dismissed Observation.
  */
 
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { Op } from 'sequelize';
 import {
   MONEY_LEAK_TYPES,
@@ -36,6 +38,7 @@ import type { InsightType } from '../models/Insight';
 import { serializeSubscription } from '../expectations/subscriptionMapper';
 import { currentAuth } from '../auth/middleware';
 import { householdWhere, visibleTransactionWhere } from '../auth/scope';
+import { LEAK_ENTITY_TYPE, filterInsightsVisibleTo } from '../insights/visibility';
 import { num } from '../util/numbers';
 import { classifyPositiveFlow } from '../summary/classifyTransactionFlow';
 import { detectRecurring } from './recurring';
@@ -136,13 +139,6 @@ function parseCurrency(raw: unknown): string | null {
 }
 
 /**
- * Marker stored in `Insight.entityType` for dismissed-leak Observations.
- * Scopes the dismissal-as-Insight query so it never collides with other
- * Insight types that happen to share a `type` value.
- */
-const LEAK_ENTITY_TYPE = 'money_leak';
-
-/**
  * Stable per-dismissal fingerprint = `${leakType}|${identityKey}`. Unique per
  * household via the `insights_household_type_fingerprint` index — mirrors the
  * old `money_leak_dismissals (household, leak_type, identity_key)` unique
@@ -181,143 +177,140 @@ function serializeDismissal(row: Insight): {
   };
 }
 
-router.get('/', async (req, res, next) => {
-  try {
-    const auth = currentAuth(req);
-    const currency = parseCurrency(req.query.currency);
+/** Dismissed-leak Observations of the household (#639). */
+function loadDismissals(req: Request): Promise<Insight[]> {
+  return Insight.findAll({
+    where: {
+      householdId: currentAuth(req).household.id,
+      // Never collides with other Insights that happen to share a `type`.
+      entityType: LEAK_ENTITY_TYPE,
+      status: 'dismissed',
+      type: { [Op.in]: MONEY_LEAK_TYPES as readonly string[] },
+    },
+    order: [['updatedAt', 'DESC']],
+  });
+}
 
-    // 1. Subscriptions for this household — now folded into planned_events as
-    //    kind='subscription' (Expectation merge). serializeSubscription maps a
-    //    merged row back to the legacy Subscription DTO the detector expects.
-    const subRows = await PlannedEvent.findAll({
-      where: { ...householdWhere(req), kind: 'subscription' },
-    });
-    // The price-increase signal now lives in an open Insight
-    // (type='subscription_price_increase', entityId=PlannedEvent.id), not the
-    // retired planned_events.price_change_detected column. Build the set of
-    // subscriptions with an OPEN price-increase Insight; dismissing/resolving
-    // the Insight clears the leak on the next read. The Insight's
-    // metadata.previousAmountCents is the pre-increase baseline the detector
-    // needs to count only the excess (not the whole subscription) as impact.
-    const priceInsights = await Insight.findAll({
-      where: {
-        ...householdWhere(req),
-        type: 'subscription_price_increase',
-        status: 'open',
-      },
-      attributes: ['entityId', 'metadata'],
-      raw: true,
-    });
-    // entityId -> previous per-charge amount (null when the Insight carries no
-    // baseline). If several open Insights exist for one sub, keep the first.
-    const priceUp = new Map<number, number | null>();
-    for (const ins of priceInsights) {
-      if (ins.entityId == null || priceUp.has(ins.entityId)) continue;
-      const prevCents = (ins.metadata as { previousAmountCents?: unknown } | null)
-        ?.previousAmountCents;
-      priceUp.set(
-        ins.entityId,
-        typeof prevCents === 'number' && Number.isFinite(prevCents)
-          ? prevCents / 100
-          : null,
-      );
-    }
-    const subscriptions: LeakSubscription[] = subRows
-      .map(serializeSubscription)
-      .map((row) => ({
-        id: row.id,
-        merchantName: row.merchantName,
-        normalizedName: row.normalizedName,
-        currency: row.currency,
-        amount: Number(row.amount),
-        cadence: row.cadence,
-        annualizedCost: Number(row.annualizedCost),
-        status: row.status,
-        priceChangeDetected: priceUp.has(row.id),
-        previousAmount: priceUp.get(row.id) ?? null,
-        category: row.category,
-        lastChargeDate: row.lastChargeDate,
-        nextExpectedDate: row.nextExpectedDate,
-      }));
-
-    // 2. Recurring transaction groups (180d window) — for recurring_fee.
-    const sinceRecurring = new Date(
-      Date.now() - RECURRING_WINDOW_DAYS * MS_PER_DAY,
-    )
-      .toISOString()
-      .slice(0, 10);
-    const candidates = await loadRecurringCandidates({
-      ...visibleTransactionWhere(req),
-      date: { [Op.gte]: sinceRecurring },
-    });
-    const recurringItems = detectRecurring(candidates);
-    const recurringGroups: LeakRecurringGroup[] = recurringItems.map((item) => ({
-      merchant: item.merchant,
-      currency: item.currency,
-      cadence: item.cadence,
-      avgAmount: item.avgAmount,
-      occurrences: item.occurrences,
-      category: item.category,
-      lastSeen: item.lastSeen,
+/** The leaks in what the caller can see, less the dismissed ones. */
+async function detectLeaks(
+  req: Request,
+  { dismissals, currency }: { dismissals: Set<string>; currency?: string },
+) {
+  // 1. Subscriptions for this household — now folded into planned_events as
+  //    kind='subscription' (Expectation merge). serializeSubscription maps a
+  //    merged row back to the legacy Subscription DTO the detector expects.
+  const subRows = await PlannedEvent.findAll({
+    where: { ...householdWhere(req), kind: 'subscription' },
+  });
+  // The price-increase signal now lives in an open Insight
+  // (type='subscription_price_increase', entityId=PlannedEvent.id), not the
+  // retired planned_events.price_change_detected column. Build the set of
+  // subscriptions with an OPEN price-increase Insight; dismissing/resolving
+  // the Insight clears the leak on the next read. The Insight's
+  // metadata.previousAmountCents is the pre-increase baseline the detector
+  // needs to count only the excess (not the whole subscription) as impact.
+  const priceInsights = await Insight.findAll({
+    where: {
+      ...householdWhere(req),
+      type: 'subscription_price_increase',
+      status: 'open',
+    },
+    attributes: ['entityId', 'metadata'],
+    raw: true,
+  });
+  // entityId -> previous per-charge amount (null when the Insight carries no
+  // baseline). If several open Insights exist for one sub, keep the first.
+  const priceUp = new Map<number, number | null>();
+  for (const ins of priceInsights) {
+    if (ins.entityId == null || priceUp.has(ins.entityId)) continue;
+    const prevCents = (ins.metadata as { previousAmountCents?: unknown } | null)
+      ?.previousAmountCents;
+    priceUp.set(
+      ins.entityId,
+      typeof prevCents === 'number' && Number.isFinite(prevCents)
+        ? prevCents / 100
+        : null,
+    );
+  }
+  const subscriptions: LeakSubscription[] = subRows
+    .map(serializeSubscription)
+    .map((row) => ({
+      id: row.id,
+      merchantName: row.merchantName,
+      normalizedName: row.normalizedName,
+      currency: row.currency,
+      amount: Number(row.amount),
+      cadence: row.cadence,
+      annualizedCost: Number(row.annualizedCost),
+      status: row.status,
+      priceChangeDetected: priceUp.has(row.id),
+      previousAmount: priceUp.get(row.id) ?? null,
+      category: row.category,
+      lastChargeDate: row.lastChargeDate,
+      nextExpectedDate: row.nextExpectedDate,
     }));
 
-    // 3. Delivery-spend rollup (90d window).
-    const sinceDelivery = new Date(
-      Date.now() - DELIVERY_WINDOW_DAYS * MS_PER_DAY,
-    )
-      .toISOString()
-      .slice(0, 10);
-    const deliveryRows = await Transaction.findAll({
-      where: {
-        ...visibleTransactionWhere(req),
-        date: { [Op.gte]: sinceDelivery },
-      },
-      attributes: [
-        'currency',
-        'amount',
-        'merchantRaw',
-        'merchantClean',
-        'finalCategory',
-      ],
-      raw: true,
-    });
-    const deliverySpend = aggregateDeliverySpend(
-      deliveryRows as unknown as Array<{
-        currency: string;
-        amount: unknown;
-        merchantRaw: string | null;
-        merchantClean: string | null;
-        finalCategory: string | null;
-      }>,
-    );
+  // 2. Recurring transaction groups (180d window) — for recurring_fee.
+  const sinceRecurring = new Date(
+    Date.now() - RECURRING_WINDOW_DAYS * MS_PER_DAY,
+  )
+    .toISOString()
+    .slice(0, 10);
+  const candidates = await loadRecurringCandidates({
+    ...visibleTransactionWhere(req),
+    date: { [Op.gte]: sinceRecurring },
+  });
+  const recurringItems = detectRecurring(candidates);
+  const recurringGroups: LeakRecurringGroup[] = recurringItems.map((item) => ({
+    merchant: item.merchant,
+    currency: item.currency,
+    cadence: item.cadence,
+    avgAmount: item.avgAmount,
+    occurrences: item.occurrences,
+    category: item.category,
+    lastSeen: item.lastSeen,
+  }));
 
-    // 4. Dismissals for this household — dismissed-leak Observations (#639).
-    const dismissalRows = await Insight.findAll({
-      where: {
-        householdId: auth.household.id,
-        entityType: LEAK_ENTITY_TYPE,
-        status: 'dismissed',
-        type: { [Op.in]: MONEY_LEAK_TYPES as readonly string[] },
-      },
-      attributes: ['fingerprint'],
-      raw: true,
-    });
+  // 3. Delivery-spend rollup (90d window).
+  const sinceDelivery = new Date(
+    Date.now() - DELIVERY_WINDOW_DAYS * MS_PER_DAY,
+  )
+    .toISOString()
+    .slice(0, 10);
+  const deliveryRows = await Transaction.findAll({
+    where: {
+      ...visibleTransactionWhere(req),
+      date: { [Op.gte]: sinceDelivery },
+    },
+    attributes: [
+      'currency',
+      'amount',
+      'merchantRaw',
+      'merchantClean',
+      'finalCategory',
+    ],
+    raw: true,
+  });
+  const deliverySpend = aggregateDeliverySpend(
+    deliveryRows as unknown as Array<{
+      currency: string;
+      amount: unknown;
+      merchantRaw: string | null;
+      merchantClean: string | null;
+      finalCategory: string | null;
+    }>,
+  );
+
+  return detectMoneyLeaks({ subscriptions, recurringGroups, deliverySpend, dismissals, currency });
+}
+
+router.get('/', async (req, res, next) => {
+  try {
     // fingerprint already IS `${leakType}|${identityKey}`, which is exactly the
     // dismissed-key the detector checks against.
-    const dismissals = new Set<string>(
-      dismissalRows.map((row) => row.fingerprint),
-    );
-
-    // 5. Run detection.
-    const detected = detectMoneyLeaks({
-      subscriptions,
-      recurringGroups,
-      deliverySpend,
-      dismissals,
-      currency: currency ?? undefined,
-    });
-
-    res.json(detected);
+    const dismissals = new Set((await loadDismissals(req)).map((row) => row.fingerprint));
+    const currency = parseCurrency(req.query.currency) ?? undefined;
+    res.json(await detectLeaks(req, { dismissals, currency }));
   } catch (e) {
     next(e);
   }
@@ -325,18 +318,23 @@ router.get('/', async (req, res, next) => {
 
 router.get('/dismissed', async (req, res, next) => {
   try {
-    const auth = currentAuth(req);
-    const rows = await Insight.findAll({
-      where: {
-        householdId: auth.household.id,
-        entityType: LEAK_ENTITY_TYPE,
-        status: 'dismissed',
-        type: { [Op.in]: MONEY_LEAK_TYPES as readonly string[] },
-      },
-      order: [['updatedAt', 'DESC']],
-    });
+    const rows = await loadDismissals(req);
+    const visible = new Set(await filterInsightsVisibleTo(req, rows));
+    // A dismissal strips the leak from every member's list, so whoever would
+    // otherwise see it can restore it. They get their own figures, not the
+    // dismisser's snapshot.
+    const own = visible.size === rows.length
+      ? []
+      : (await detectLeaks(req, { dismissals: new Set() })).items;
+    const ownByKey = new Map(own.map((leak) => [leakFingerprint(leak.leakType, leak.identityKey), leak]));
     res.json({
-      items: rows.map(serializeDismissal),
+      items: rows.flatMap((row) => {
+        if (visible.has(row)) return [serializeDismissal(row)];
+        const leak = ownByKey.get(row.fingerprint);
+        if (!leak) return [];
+        const { title, currency, annualImpact, monthlyImpact } = leak;
+        return [{ ...serializeDismissal(row), snapshot: { title, currency, annualImpact, monthlyImpact } }];
+      }),
     });
   } catch (e) {
     next(e);

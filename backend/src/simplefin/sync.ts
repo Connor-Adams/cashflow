@@ -5,10 +5,10 @@
  * since `lastSyncedAt` minus a lookback (or a 90-day backfill on first sync),
  * maps them to
  * `NormalizedCashTransaction[]`, and commits them through the existing
- * `commitStatementImport` path with `profileId: 'simplefin'`. Dedup (including
- * cross-source CSV matching and pending-promotion) is reused VERBATIM via
- * `findExistingForDedup` inside the commit path — this module never touches
- * `dedupExisting.ts`.
+ * `commitStatementImport` path with `profileId: 'simplefin'` and
+ * `sourceTier: 'provisional'`. The commit path does the dedup: a re-fetched row
+ * matches on its SimpleFIN id, and a charge that a statement already brought in
+ * is recognised by amount and date (`import/planCashRows.ts`).
  *
  * The recurring driver is the `simplefin_sync` cron job
  * (`jobs/definitions/simplefinSync.ts`); the manual "Sync now" route
@@ -175,6 +175,15 @@ export function mapSimplefinTransaction(
 }
 
 /**
+ * One entry per feed id. SimpleFIN ids are unique within an account, so the
+ * same id twice is one charge listed twice, whereas two ids with identical
+ * details are two charges and both must land.
+ */
+function uniqueById(transactions: SimplefinTransaction[]): SimplefinTransaction[] {
+  return [...new Map(transactions.map((tx) => [tx.id, tx])).values()];
+}
+
+/**
  * Compute the `start-date` epoch (unix seconds) for an integration:
  * `SYNC_LOOKBACK_DAYS` before `lastSyncedAt`, never further back than the
  * first-sync backfill window.
@@ -190,6 +199,29 @@ export function startDateEpoch(lastSyncedAt: Date | null, now: Date): number {
 /** True when SimpleFIN's last refresh of an account is too old to trust. */
 export function isBalanceStale(balanceDate: number | null, now: Date): boolean {
   return balanceDate != null && now.getTime() - balanceDate * 1000 > STALE_BALANCE_DAYS * DAY_MS;
+}
+
+/**
+ * True for SimpleFIN's date-range advisory ("Requested date range exceeds
+ * recommended range of 45 days…"), which arrives in the payload's `errors`
+ * beside the institution failures but describes the request, not a bank.
+ *
+ * It must not hold `lastSyncedAt`. An outage that holds the cursor for a month
+ * stretches the window past 45 days by itself, so counting the advisory as a
+ * failure kept the cursor held and the window long after the banks were fixed.
+ * Matched narrowly: any message this does not recognise stays a failure.
+ */
+export function isRangeAdvisory(message: string): boolean {
+  return /^requested date range exceeds/i.test(message.trim());
+}
+
+/** The feed's `errors` minus the date-range advisory, which is logged instead. */
+function withoutRangeAdvisory(integrationId: number, feedErrors: string[]): string[] {
+  const institutionErrors = feedErrors.filter((m) => !isRangeAdvisory(m));
+  if (institutionErrors.length < feedErrors.length) {
+    logger.info({ integrationId }, 'simplefin_sync_range_advisory');
+  }
+  return institutionErrors;
 }
 
 /**
@@ -221,23 +253,24 @@ export function institutionAttentionReason(
 }
 
 /**
- * Drop feed rows dated before `importedThrough`, the newest posted row a
+ * Hold back feed rows dated before `importedThrough`, the newest posted row a
  * statement/CSV import wrote to the account.
  *
- * The lookback re-fetches days such an import may already hold, and the
- * commit-path dedup cannot pair the two: both rows carry a reference (the
- * SimpleFIN TRN-… id vs the statement's own) and the payee text differs
- * ("Guelph Grotto" vs "GUELPH GROTTO GUELPH"), so the charge would land twice.
- * The floor day itself is kept and left to that dedup, since a statement can
- * close partway through a day.
+ * The lookback re-fetches days such an import already holds. The statement is
+ * the final word on them, so nothing is inserted there, whether or not each row
+ * can be matched to its statement line. The floor day itself is kept and left to
+ * the commit path's matching, since a statement can close partway through a day.
+ * The covered rows go to the commit path as well, to account for their own lines.
  */
-export function dropCoveredTransactions(
+export function splitCoveredTransactions(
   transactions: NormalizedCashTransaction[],
   importedThrough: string | null,
-): { kept: NormalizedCashTransaction[]; covered: number } {
-  if (importedThrough == null) return { kept: transactions, covered: 0 };
-  const kept = transactions.filter((t) => t.date >= importedThrough);
-  return { kept, covered: transactions.length - kept.length };
+): { kept: NormalizedCashTransaction[]; covered: NormalizedCashTransaction[] } {
+  if (importedThrough == null) return { kept: transactions, covered: [] };
+  return {
+    kept: transactions.filter((t) => t.date >= importedThrough),
+    covered: transactions.filter((t) => t.date < importedThrough),
+  };
 }
 
 /**
@@ -305,6 +338,7 @@ function buildPreview(
   accountId: number,
   householdId: number | null,
   transactions: NormalizedCashTransaction[],
+  coveredTransactions: NormalizedCashTransaction[],
   contentHash: string,
   importBatch: string,
 ): StatementPreview {
@@ -323,6 +357,7 @@ function buildPreview(
     // allowed to correct or remove these rows.
     sourceTier: 'provisional',
     transactions,
+    coveredTransactions,
     investmentActivities: [],
     holdings: [],
     warnings: [],
@@ -363,9 +398,9 @@ export async function syncIntegration(
   }
 
   let remoteAccounts: SimplefinAccountWithTransactions[];
-  let institutionErrors: string[];
+  let feedErrors: string[];
   try {
-    ({ accounts: remoteAccounts, errors: institutionErrors } = await fetchTransactions(
+    ({ accounts: remoteAccounts, errors: feedErrors } = await fetchTransactions(
       accessUrl,
       startDateEpoch(integration.lastSyncedAt, now),
     ));
@@ -376,6 +411,7 @@ export async function syncIntegration(
     }
     throw e;
   }
+  const institutionErrors = withoutRangeAdvisory(integration.id, feedErrors);
 
   // Explicit links for THIS integration are the single source of truth (#813).
   const links = await SimplefinAccountLink.findAll({
@@ -432,8 +468,8 @@ export async function syncIntegration(
       );
     }
     const currency = (remote.currency || account.defaultCurrency || 'CAD').toUpperCase();
-    const { kept: normalized, covered } = dropCoveredTransactions(
-      remote.transactions.map((tx) => mapSimplefinTransaction(tx, accountId, currency)),
+    const { kept: normalized, covered } = splitCoveredTransactions(
+      uniqueById(remote.transactions).map((tx) => mapSimplefinTransaction(tx, accountId, currency)),
       await importedThrough(accountId),
     );
     // Unique per-run content hash so commitStatementImport's prior-import
@@ -447,6 +483,7 @@ export async function syncIntegration(
       accountId,
       account.householdId ?? householdId,
       normalized,
+      covered,
       contentHash,
       importBatch,
     );
@@ -460,7 +497,7 @@ export async function syncIntegration(
       accountId,
       inserted: result.insertedTransactions,
       skippedDuplicate: result.skippedDuplicates,
-      skippedCovered: covered,
+      skippedCovered: covered.length,
       status: stale ? 'error' : 'connected',
     });
   }

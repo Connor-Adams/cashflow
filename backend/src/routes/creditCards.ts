@@ -2,7 +2,7 @@ import { Router, type Request } from 'express';
 import { Op } from 'sequelize';
 import { Account, LiabilityAccount, PlannedEvent, Transaction } from '../models';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere } from '../auth/scope';
+import { householdWhere, viewerOf, visibleAccountWhere } from '../auth/scope';
 import { currentOwed, utilizationPct } from '../cards/utilization';
 import { materializeCreditCardPayment } from '../cards/materializePayment';
 import { summarizeCards } from '../cards/summarizeCards';
@@ -115,10 +115,10 @@ type CardRow = {
   closed: boolean;
 };
 
-/** Assemble the household's credit cards joined with their liability profiles. */
+/** Assemble the credit cards the caller may see, joined with their liability profiles. */
 async function loadCards(req: Request, asOf: string): Promise<CardRow[]> {
   const accounts = await Account.findAll({
-    where: { ...householdWhere(req), accountType: CREDIT_CARD_TYPE },
+    where: { ...visibleAccountWhere(req), accountType: CREDIT_CARD_TYPE },
     order: [['id', 'ASC']],
   });
   if (accounts.length === 0) return [];
@@ -398,7 +398,7 @@ async function requireCardAccount(
   res: import('express').Response,
   accountId: number,
 ): Promise<InstanceType<typeof Account> | null> {
-  const account = await Account.findOne({ where: { id: accountId, ...householdWhere(req) } });
+  const account = await Account.findOne({ where: { id: accountId, ...visibleAccountWhere(req) } });
   if (!account) {
     res.status(404).json({ error: 'Account not found' });
     return null;
@@ -544,6 +544,7 @@ router.post('/:accountId/payment', async (req, res, next) => {
       safeToSpend = await computeSafeToSpend({
         userId: user.id,
         householdId: household.id,
+        viewerUserId: viewerOf(req),
         currency,
         asOfDate: asOf,
       });

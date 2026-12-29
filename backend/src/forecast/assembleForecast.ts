@@ -19,8 +19,9 @@
  */
 import { Op, type WhereOptions } from 'sequelize';
 
+import { visibleToViewer } from '../auth/scope';
 import { PlannedEvent } from '../models/PlannedEvent';
-import { Account, Transaction } from '../models';
+import { Account, Household, Transaction } from '../models';
 import { balanceAtDate } from '../networth/balanceAtDate';
 import { expandRecurrence } from './expandRecurrence';
 import {
@@ -28,8 +29,9 @@ import {
   pickCurrencyByLargestAbsBalance,
 } from './gatherOccurrences';
 import { type ForecastOccurrence } from './buildForecast';
-import { detectRecurringIncome, type IncomeInputTxn } from './detectIncome';
+import { detectRecurringIncome, streamHasEnded, type IncomeInputTxn } from './detectIncome';
 import { detectRecurring } from '../routes/recurring';
+import { resolveHouseholdToday } from '../time/householdToday';
 import { num } from '../util/numbers';
 import { toRecurringCandidates } from '../subscriptions/recurringCandidates';
 
@@ -38,6 +40,10 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 // Match the forecast route: investment accounts are driven by portfolio value,
 // not transaction cash-flow, so they're excluded from "money available".
 const FORECAST_EXCLUDED_TYPES = new Set(['investment']);
+
+// How far past the window to look for the next date of a recurring planned
+// event. Covers anything that repeats at least yearly.
+const PLANNED_LOOKAHEAD_DAYS = 366;
 
 // Recurring detector tuning — only project txns that looked recurring over the
 // last 180 days with at least three occurrences. Weaker signals are too noisy.
@@ -86,6 +92,13 @@ export type AssembleForecastParams = {
   accountId?: number | null;
   /** Include detected recurring charges + income (default true). */
   includeRecurring?: boolean;
+  /**
+   * Count only what this member may see: shared accounts and transactions, and
+   * their own. Leave it out only for a household total that names no stream
+   * (goal and scenario projections, the cash-runway insight): the occurrences
+   * carry merchant names, and without a viewer those include private ones.
+   */
+  viewerUserId?: number;
 };
 
 export type AssembledForecast = {
@@ -110,7 +123,10 @@ export async function assembleForecast(
     : null;
 
   // ----- 1. Resolve in-scope accounts ------------------------------------
-  const accountWhere: WhereOptions = { householdId };
+  const accountWhere = {
+    householdId,
+    ...visibleToViewer(params.viewerUserId, 'ownerUserId'),
+  } as WhereOptions;
   if (accountIdFilter !== null) {
     (accountWhere as Record<string, unknown>).id = accountIdFilter;
   }
@@ -138,16 +154,27 @@ export async function assembleForecast(
   const openingBalance = summed.get(forecastCurrency) ?? 0;
 
   // ----- 3. PlannedEvent occurrences -------------------------------------
-  const plannedOccurrences = await gatherPlannedOccurrences({
+  const upcomingPlanned = await gatherPlannedOccurrences({
     householdId,
     currency: forecastCurrency,
     from: dateFrom,
-    to: dateTo,
+    to: addDaysIso(dateTo, PLANNED_LOOKAHEAD_DAYS),
     accountId: accountIdFilter,
   });
+  const plannedOccurrences = upcomingPlanned.filter((o) => o.date <= dateTo);
 
+  // Planned rows that stand in for a detected stream of the same name. A
+  // recurring one counts even when its next date is after the window: this
+  // month's payment may just have been marked paid, and detection must not
+  // project it again.
   const plannedRows = [
-    ...new Map(plannedOccurrences.map((o) => [o.row.id, o.row])).values(),
+    ...new Map(
+      upcomingPlanned
+        .filter(
+          (o) => o.date <= dateTo || o.row.recurrenceRule || o.row.kind === 'subscription',
+        )
+        .map((o) => [o.row.id, o.row]),
+    ).values(),
   ];
 
   const allOccurrences: ForecastOccurrence[] = [];
@@ -158,7 +185,7 @@ export async function assembleForecast(
       date,
       amount,
       direction: directionOfPlannedEvent(row.type),
-      sourceType: 'planned_event',
+      sourceType: row.kind === 'subscription' ? 'subscription' : 'planned_event',
       sourceId: row.id,
       sourceName: row.name,
       accountId: row.accountId,
@@ -168,11 +195,12 @@ export async function assembleForecast(
   // ----- 4. Detected recurring charges + income --------------------------
   if (includeRecurring) {
     const txnSince = addDaysIso(dateFrom, -RECURRING_LOOKBACK_DAYS);
-    const txnWhere: WhereOptions = {
+    const txnWhere = {
       householdId,
+      ...visibleToViewer(params.viewerUserId, 'createdByUserId'),
       date: { [Op.gte]: txnSince, [Op.lt]: dateFrom },
       currency: forecastCurrency,
-    };
+    } as WhereOptions;
     if (accountIdFilter !== null) {
       (txnWhere as Record<string, unknown>).accountId = accountIdFilter;
     }
@@ -202,9 +230,14 @@ export async function assembleForecast(
 
     const candidates = toRecurringCandidates(txnRows as unknown as RawTxnRow[]);
 
+    // Judge whether a stream has stopped from the window start, but never from a
+    // future day: nothing after today can have been missed yet.
+    const today = resolveHouseholdToday(await Household.findByPk(householdId));
+    const asOf = dateFrom < today ? dateFrom : today;
+
     const recurringItems = detectRecurring(candidates, {
       minOccurrences: RECURRING_MIN_OCCURRENCES,
-    });
+    }).filter((item) => !streamHasEnded(item.lastSeen, item.cadence, asOf));
 
     const plannedNameKeys = new Set(
       plannedRows.map((r) => r.name.trim().toLowerCase()),
@@ -260,7 +293,7 @@ export async function assembleForecast(
         .map((r) => r.name.trim().toLowerCase()),
     );
 
-    for (const item of detectRecurringIncome(incomeCandidates)) {
+    for (const item of detectRecurringIncome(incomeCandidates, asOf)) {
       if (incomePlannedKeys.has(item.source.trim().toLowerCase())) continue;
       const rule =
         item.cadence === 'weekly'

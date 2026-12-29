@@ -1,6 +1,8 @@
 export type Confidence = 'high' | 'medium' | 'low';
 
 export type SignalSource =
+  /** The type the statement itself gave the row. Recorded at import; never re-derived. */
+  | 'statement'
   | 'normalize-seed'
   | 'normalize-learned'
   | 'ws-investment'

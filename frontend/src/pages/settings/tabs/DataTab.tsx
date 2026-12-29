@@ -19,6 +19,7 @@ import { EmptyState } from '@connor-adams/designsystem'
 import { Skeleton } from '@connor-adams/designsystem'
 import { useToast } from '@/components/ui/toast'
 import { getJson, postJson } from '@/lib/api'
+import { apiBase } from '@/lib/runtimeConfig'
 import type {
   DataExport,
   DataExportsListResponse,
@@ -74,7 +75,7 @@ function ExportRow({ row, onRetry }: ExportRowProps) {
     if (row.downloadUrl && days > 0) {
       actionNode = (
         <a
-          href={row.downloadUrl}
+          href={`${apiBase()}${row.downloadUrl}`}
           download
           className="text-sm text-primary hover:underline font-medium"
           data-testid={`download-link-${row.id}`}
@@ -219,7 +220,8 @@ export function DataTab() {
         <div>
           <h2 className="text-base font-semibold">Your data</h2>
           <p className="mt-1 text-sm text-muted-foreground">
-            Cashflow stores everything you do here. Download a portable copy anytime.
+            Download a copy of your own records and the ones shared with your household.
+            Other members&apos; private records are not included.
           </p>
         </div>
         <Button

@@ -16,6 +16,7 @@
  * sticks across detector runs (AC #3).
  */
 import { QueryTypes } from 'sequelize';
+import { visibleTransactionSql } from '../auth/scope';
 import { sequelize } from '../models';
 import { CASHFLOW_SETTINGS_DEFAULTS } from '../models/CashflowSettings';
 import { jsonExtractText } from '../util/dialectSql';
@@ -110,6 +111,8 @@ function asOfDate(now: Date = new Date()): string {
  * Returns groups where:
  *   - txn.householdId matches (or any household when householdId === null,
  *     for superadmin)
+ *   - the txn is visible to `options.viewerUserId`, when given: the result
+ *     names people, so every member must get only their own
  *   - txn.counterpartyContactId IS NULL
  *   - txn.counterpartyRaw IS NOT NULL AND trimmed != ''
  *   - txn.date >= today - 90 days
@@ -128,7 +131,7 @@ function asOfDate(now: Date = new Date()): string {
  */
 export async function findCounterpartyPromotions(
   householdId: number | null,
-  options: { now?: Date; threshold?: number } = {},
+  options: { now?: Date; threshold?: number; viewerUserId?: number } = {},
 ): Promise<CounterpartyPromotion[]> {
   const threshold = options.threshold ?? (await resolveThresholdForScope(householdId));
   const cutoff = asOfDate(options.now);
@@ -137,6 +140,7 @@ export async function findCounterpartyPromotions(
     `SELECT id, counterparty_raw AS "counterpartyRaw"
        FROM transactions
       WHERE (? IS NULL OR household_id = ?)
+        AND ${visibleTransactionSql(options.viewerUserId)}
         AND counterparty_contact_id IS NULL
         AND counterparty_raw IS NOT NULL
         AND TRIM(counterparty_raw) != ''

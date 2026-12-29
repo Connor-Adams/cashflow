@@ -10,7 +10,7 @@ import {
 } from '../models/BudgetTarget';
 import { BudgetExclusion, Transaction } from '../models';
 import { currentAuth } from '../auth/middleware';
-import { householdWhere } from '../auth/scope';
+import { householdWhere, viewerOf, visibleTransactionWhere } from '../auth/scope';
 import { loadBudgetStatuses, toBudgetSpendInput } from '../budgets/budgetSpend';
 
 const router = Router();
@@ -357,9 +357,11 @@ router.get('/', async (req, res, next) => {
  * cross-household list is a set of rows with no common frame; the plain listing
  * above returns rows rather than aggregates and stays cross-household.
  *
- * The aggregate itself is scoped by each budget's own `householdId` inside
- * `loadBudgetStatuses` regardless of caller — this only narrows WHICH budgets
- * are listed, never how any one of them is computed.
+ * The aggregate is scoped by each budget's own `householdId` inside
+ * `loadBudgetStatuses` regardless of caller. Within it a member's figures leave
+ * out the other member's private spending, as the weekly digest does, so two
+ * members can read different totals on a personal, partner or business budget.
+ * A household budget counts shared spending only and reads the same for both.
  */
 const budgetStatusHandler: RequestHandler = async (req, res, next) => {
   try {
@@ -381,6 +383,7 @@ const budgetStatusHandler: RequestHandler = async (req, res, next) => {
 
     const items = await loadBudgetStatuses({
       budgets: budgets.map(toBudgetSpendInput),
+      viewerUserId: viewerOf(req),
     });
     res.json({ items });
   } catch (e) {
@@ -581,10 +584,10 @@ router.post('/:id/exclusions', async (req, res, next) => {
       res.status(400).json({ error: 'transactionId must be a positive integer' });
       return;
     }
-    // Confirm the transaction is in the same household — otherwise the
-    // exclusion would silently apply to someone else's data.
+    // Confirm the caller can see the transaction — otherwise the exclusion
+    // would silently apply to someone else's data.
     const txn = await Transaction.findOne({
-      where: { id: txnId, ...householdWhere(req) },
+      where: { id: txnId, ...visibleTransactionWhere(req) },
       attributes: ['id'],
     });
     if (!txn) {

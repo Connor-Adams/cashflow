@@ -33,6 +33,7 @@ export function deriveDipDrivers(
  *
  * - `planned_event` → the planned-events page focused on the source row.
  *   `sourceId` is the stable planned_events DB id.
+ * - `subscription` → the subscriptions list; the planned-events page omits them.
  * - `recurring_detection` → the recurring-charges list. Its `sourceId` is a
  *   synthetic per-request counter (not a stable DB id), so we can only link
  *   to the detector list, never a specific row.
@@ -42,5 +43,6 @@ export function driverLinkTarget(
   sourceId: number,
 ): string {
   if (sourceType === 'recurring_detection') return '/planned/recurring'
+  if (sourceType === 'subscription') return '/planned/subscriptions'
   return `/planned?focus=${sourceId}`
 }

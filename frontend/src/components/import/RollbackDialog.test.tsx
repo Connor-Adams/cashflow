@@ -21,6 +21,7 @@ function cleanImpact(overrides: Partial<RollbackImpact> = {}): RollbackImpact {
       plannedEventsUnlinked: 0,
       investmentActivities: 0,
       holdingSnapshots: 0,
+      feedRowsRestored: 0,
     },
     sample: [
       {
@@ -52,6 +53,7 @@ describe('RollbackDialog', () => {
     render(
       <RollbackDialog
         open
+        importId={12}
         batchLabel="preview-batch-1"
         onClose={() => {}}
         onRolledBack={() => {}}
@@ -59,7 +61,7 @@ describe('RollbackDialog', () => {
     )
     await waitFor(() => {
       expect(getJson).toHaveBeenCalledWith(
-        '/api/import/history/preview-batch-1/rollback-preview',
+        '/api/import/batches/12/rollback-preview',
       )
     })
     expect(
@@ -87,6 +89,7 @@ describe('RollbackDialog', () => {
     render(
       <RollbackDialog
         open
+        importId={12}
         batchLabel="preview-batch-1"
         onClose={() => {}}
         onRolledBack={() => {}}
@@ -99,9 +102,56 @@ describe('RollbackDialog', () => {
     expect(submit).toBeDisabled()
   })
 
+  it('explains why an older import that shares its label cannot be rolled back', async () => {
+    vi.spyOn(api, 'getJson').mockResolvedValue(
+      cleanImpact({
+        canRollback: false,
+        blockers: [
+          {
+            code: 'ambiguous_label',
+            message: '2 imports share the label "2026-10 VISA".',
+            count: 2,
+          },
+        ],
+      }),
+    )
+    render(
+      <RollbackDialog
+        open
+        importId={12}
+        batchLabel="2026-10 VISA"
+        onClose={() => {}}
+        onRolledBack={() => {}}
+      />,
+    )
+    const blockers = await screen.findByTestId('rollback-blockers')
+    expect(blockers).toHaveTextContent('Shared label: 2 imports share the label')
+    expect(screen.getByRole('button', { name: /roll back batch/i })).toBeDisabled()
+  })
+
+  it('says which SimpleFIN transactions go back to the feed instead of being deleted', async () => {
+    const impact = cleanImpact()
+    vi.spyOn(api, 'getJson').mockResolvedValue({
+      ...impact,
+      dependentCounts: { ...impact.dependentCounts, feedRowsRestored: 4 },
+    })
+    render(
+      <RollbackDialog
+        open
+        importId={12}
+        batchLabel="2026-11 VISA"
+        onClose={() => {}}
+        onRolledBack={() => {}}
+      />,
+    )
+    const counts = await screen.findByTestId('rollback-counts')
+    expect(counts).toHaveTextContent('SimpleFIN transactions to restore4')
+  })
+
   it('POSTs rollback and fires onRolledBack with the result (AC: rollback)', async () => {
     vi.spyOn(api, 'getJson').mockResolvedValue(cleanImpact())
     const postJson = vi.spyOn(api, 'postJson').mockResolvedValue({
+      importHistoryId: 12,
       batchLabel: 'preview-batch-1',
       deletedTransactions: 2,
       deletedReceipts: 0,
@@ -118,6 +168,7 @@ describe('RollbackDialog', () => {
     render(
       <RollbackDialog
         open
+        importId={12}
         batchLabel="preview-batch-1"
         onClose={onClose}
         onRolledBack={onRolledBack}
@@ -128,7 +179,7 @@ describe('RollbackDialog', () => {
     await userEvent.click(submit)
     await waitFor(() => {
       expect(postJson).toHaveBeenCalledWith(
-        '/api/import/history/preview-batch-1/rollback',
+        '/api/import/batches/12/rollback',
       )
     })
     expect(onRolledBack).toHaveBeenCalledTimes(1)

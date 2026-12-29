@@ -165,6 +165,12 @@ router.get('/credit-utilization', async (req, res, next) => {
   }
 });
 
+/**
+ * Partial update: a field left out keeps its stored value. The balance and its
+ * date anchor each other (see balanceAtDate), so editing one must never reset
+ * the other. Clearing is explicit: `openingBalanceDate: null`, together with
+ * `openingBalance: 0` to unset the opening balance altogether.
+ */
 router.patch('/accounts/:id/opening-balance', async (req, res, next) => {
   try {
     const id = Number(req.params.id);
@@ -180,19 +186,30 @@ router.patch('/accounts/:id/opening-balance', async (req, res, next) => {
       return;
     }
     const { openingBalance, openingBalanceDate } = req.body as {
-      openingBalance: number;
-      openingBalanceDate: string | null;
+      openingBalance?: unknown;
+      openingBalanceDate?: unknown;
     };
-    if (typeof openingBalance !== 'number' || !Number.isFinite(openingBalance)) {
-      res.status(400).json({ error: 'openingBalance must be a number' });
+    if (openingBalance === undefined && openingBalanceDate === undefined) {
+      res.status(400).json({ error: 'openingBalance or openingBalanceDate is required' });
       return;
     }
-    if (openingBalanceDate != null && !DATE_RE.test(openingBalanceDate)) {
-      res.status(400).json({ error: 'openingBalanceDate must be YYYY-MM-DD or null' });
-      return;
+    if (openingBalance !== undefined) {
+      if (typeof openingBalance !== 'number' || !Number.isFinite(openingBalance)) {
+        res.status(400).json({ error: 'openingBalance must be a number' });
+        return;
+      }
+      account.openingBalance = String(openingBalance);
     }
-    account.openingBalance = String(openingBalance);
-    account.openingBalanceDate = openingBalanceDate;
+    if (openingBalanceDate !== undefined) {
+      if (
+        openingBalanceDate !== null &&
+        (typeof openingBalanceDate !== 'string' || !DATE_RE.test(openingBalanceDate))
+      ) {
+        res.status(400).json({ error: 'openingBalanceDate must be YYYY-MM-DD or null' });
+        return;
+      }
+      account.openingBalanceDate = openingBalanceDate;
+    }
     await account.save();
     res.json(account.toJSON());
   } catch (err) {

@@ -135,9 +135,17 @@ function currencyFromAmountHeader(header: string): string | null {
   return m ? m[1].toUpperCase() : null;
 }
 
+/**
+ * Which way the money went, from the row's words. A Type column states it; the
+ * description only hints at it ("DEPOSIT HILTON HOTEL" is a charge, "MEMBERSHIP
+ * FEE CREDIT" is not). So the description is read only when the profile cannot
+ * rely on the sign: under `charges_negative` a positive amount can be a charge
+ * or a credit, while `invert_sign` says which it is.
+ */
 function inferAmountDirection(
   row: Record<string, string>,
-  headerMap: Record<string, string>
+  headerMap: Record<string, string>,
+  convention: CsvProfile['amountConvention']
 ): AmountDirection | null {
   for (const candidate of TYPE_DIRECTION_HEADERS) {
     const value = pickColumn(row, headerMap, [candidate]);
@@ -148,6 +156,8 @@ function inferAmountDirection(
     );
     if (direction) return direction;
   }
+
+  if (convention !== 'charges_negative') return null;
 
   for (const candidate of NARRATIVE_DIRECTION_HEADERS) {
     const value = pickColumn(row, headerMap, [candidate]);
@@ -346,12 +356,12 @@ export function mapCsvRow(
     );
     // Fall back to single-column if split columns are both empty (e.g. balance-only row).
     if (amount === null && amountPick) {
-      const dir = inferAmountDirection(row, headerMap);
+      const dir = inferAmountDirection(row, headerMap, profile.amountConvention);
       amount = normalizeAmount(amountPick.value, profile.amountConvention, dir);
       amountFromSingleColumn = amount != null;
     }
   } else {
-    const dir = inferAmountDirection(row, headerMap);
+    const dir = inferAmountDirection(row, headerMap, profile.amountConvention);
     amount = normalizeAmount(amountPick?.value, profile.amountConvention, dir);
     amountFromSingleColumn = amount != null;
   }

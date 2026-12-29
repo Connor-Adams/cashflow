@@ -117,7 +117,10 @@ router.patch('/:id', async (req, res, next) => {
       res.status(400).json({ error: 'Invalid id' });
       return;
     }
-    const row = await Insight.findOne({ where: { id, ...householdWhere(req) } });
+    const [row] = await filterInsightsVisibleTo(
+      req,
+      await Insight.findAll({ where: { id, ...householdWhere(req) } }),
+    );
     if (!row) {
       res.status(404).json({ error: 'Not found' });
       return;

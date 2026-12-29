@@ -183,6 +183,15 @@ test('POST /api/tax/personal/2025/roll-forward with auth returns 200 and written
   assert.ok(kinds.includes('fhsa_room'));
 });
 
+test('POST roll-forward returns 409, not 500, when only the NEXT year has no rate table', async () => {
+  const { supportedYears } = await import('./engine/brackets.js');
+  const lastYear = Math.max(...supportedYears());
+  const res = await authed.post(`/api/tax/personal/${lastYear}/roll-forward`);
+  assert.equal(res.status, 409, `expected 409, got ${res.status}: ${JSON.stringify(res.body)}`);
+  assert.equal(res.body.error, 'rate_table_missing');
+  assert.match(res.body.message, new RegExp(String(lastYear + 1)));
+});
+
 test('POST /api/tax/personal/2099/roll-forward returns 409 for missing rate table', async () => {
   const res = await authed.post('/api/tax/personal/2099/roll-forward');
   assert.equal(res.status, 409, `expected 409, got ${res.status}: ${JSON.stringify(res.body)}`);

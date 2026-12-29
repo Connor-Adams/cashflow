@@ -10,6 +10,7 @@ import {
 } from './cpp-ei';
 import { grossUpEligible, grossUpNonEligible, dtcFederal, dtcOntario } from './dividends';
 import { taxableCapitalGains } from './capital-gains';
+import { fhsaRoomAvailable } from './fhsa';
 import {
   basicPersonalAmountFederalApplied,
   basicPersonalAmountOntarioApplied,
@@ -183,12 +184,6 @@ export function buildT1(facts: TaxYearFacts, r: RateTable): TaxReturn {
     ],
     'sum(SE revenue) − sum(SE expenses)');
 
-  // SE CPP — compute immediately after seNet (needed before netIncome)
-  const seCpp = seNet.greaterThan(0)
-    ? computeCppSelfEmployedParts(seNet, r)
-    : { total: D('0'), base: D('0'), enhanced: D('0') };
-  const seCppContrib = seCpp.total;
-
   // Pension income L11500. May be negative when a pension-split transfer-out
   // (deduction L21000 on a real T1) exceeds pension actuals — the net effect
   // on income is identical, but credits below must floor at zero.
@@ -237,29 +232,35 @@ export function buildT1(facts: TaxYearFacts, r: RateTable): TaxReturn {
   // accumulates and already bounds by the $40k lifetime cap. Capping at the annual
   // limit here lost a carried-forward year: a contributor who skipped 2026 has
   // $16,000 available in 2027 and could only ever deduct $8,000.
-  //
-  // A zero stored room is ambiguous: it is what the roll writes when it has never run
-  // for this entity, AND what it writes once the $40,000 lifetime cap is exhausted
-  // (`rollPersonalCarryforwards` bounds room by `lifetimeRemaining`). Falling back to
-  // the annual limit on both readings re-granted $8,000 a year to a contributor who
-  // had no room left — understating tax by $8,000 x marginal rate, every year.
-  //
-  // Lifetime contributions disambiguate it, and the fallback is bounded by whatever
-  // remains of the cap rather than by the annual limit alone.
-  const lifetimeRemaining = maxZero(
-    r.fhsaLifetimeLimit.minus(facts.carryforwards.fhsaLifetimeContributions),
-  );
-  const fhsaRoom = facts.carryforwards.fhsaRoom.greaterThan(0)
-    ? facts.carryforwards.fhsaRoom
-    : Decimal.min(r.fhsaAnnualLimit, lifetimeRemaining);
+  const fhsaRoom = fhsaRoomAvailable(facts.carryforwards, r);
   const fhsa = Decimal.min(sumD(facts.fhsaContribs.map((c) => c.amount)), fhsaRoom);
   push('L20805', 'FHSA deduction', fhsa,
     facts.fhsaContribs.map((c) => ({ source: c.source, amount: c.amount })),
     `min(fhsaContribs, fhsaRoom=${fhsaRoom.toFixed(2)})`);
 
-  // SE CPP deduction L22200 — Schedule 8 Part 4 line 17: the employer half of
-  // base CPP plus ALL enhanced CPP (first additional + CPP2, both shares). Only
-  // the employee half of base is left for the L31000 credit.
+  // Employee CPP and EI. A T4 is the record of what was actually deducted from pay,
+  // so its boxes win: box 16 (CPP), 16A (CPP2), 18 (EI). A T4 without box 18 means
+  // insurable earnings were nil (e.g. employment by a related person), so EI is
+  // zero — recomputing it from box 14 would invent a premium that was never paid.
+  // Only with no T4 at all are contributions computed from the employment line.
+  const employeeCpp = employeeCppAndEi(t4s, t4Box14Total, employmentLine, employmentAdditionsTotal, r);
+  const cppEmployee = employeeCpp.firstTier.plus(employeeCpp.cpp2);
+  const eiEmployee = employeeCpp.ei;
+
+  // SE CPP — Schedule 8 Part 5: employment comes first, so its contributions use up
+  // the basic exemption, the YMPE and the CPP2 band before self-employment income does.
+  const seCpp = seNet.greaterThan(0)
+    ? computeCppSelfEmployedParts(seNet, r, {
+        pensionableEarnings: pensionableEmployment(t4s, employmentLine, employmentAdditionsTotal, r),
+        firstTier: employeeCpp.firstTier,
+        cpp2: employeeCpp.cpp2,
+      })
+    : { total: D('0'), base: D('0'), enhanced: D('0') };
+  const seCppContrib = seCpp.total;
+
+  // SE CPP deduction L22200 — Schedule 8 Part 4 line 17 / Part 5 line 88: the
+  // employer half of base CPP plus ALL enhanced CPP (first additional + CPP2, both
+  // shares). Only the employee half of base is left for the L31000 credit.
   const seCppEmployeeBase = seCpp.base.dividedBy(2);
   const seCppDeductible = seCppEmployeeBase.plus(seCpp.enhanced);
   if (seCppContrib.greaterThan(0)) {
@@ -271,14 +272,6 @@ export function buildT1(facts: TaxYearFacts, r: RateTable): TaxReturn {
       'base SE CPP / 2 + enhanced SE CPP');
   }
 
-  // Employee CPP and EI. A T4 is the record of what was actually deducted from pay,
-  // so its boxes win: box 16 (CPP), 16A (CPP2), 18 (EI). A T4 without box 18 means
-  // insurable earnings were nil (e.g. employment by a related person), so EI is
-  // zero — recomputing it from box 14 would invent a premium that was never paid.
-  // Only with no T4 at all are contributions computed from the employment line.
-  const employeeCpp = employeeCppAndEi(t4s, t4Box14Total, employmentLine, employmentAdditionsTotal, r);
-  const cppEmployee = employeeCpp.firstTier.plus(employeeCpp.cpp2);
-  const eiEmployee = employeeCpp.ei;
   // Enhanced CPP L22215 — deducted, not credited (L30800 takes base CPP only).
   const enhancedCpp = enhancedCppDeduction(employeeCpp.firstTier, employeeCpp.cpp2, r);
   if (enhancedCpp.greaterThan(0)) {
@@ -319,7 +312,7 @@ export function buildT1(facts: TaxYearFacts, r: RateTable): TaxReturn {
   const ageFedAmt = ageCreditFederal(facts.ageAtYearEnd, netIncome, r);
   const employmentFedAmt = employmentAmountFederalApplied(employmentLine, r);
   // L31000 — only the employee half of BASE SE CPP earns the credit (S8 Part 4
-  // line 15); the enhanced share was deducted on L22200 instead.
+  // line 15, Part 5 line 70); the enhanced share was deducted on L22200 instead.
   if (seCppEmployeeBase.greaterThan(0)) {
     push('L31000', 'Base CPP contributions on self-employment income', seCppEmployeeBase, [],
       'base SE CPP × 50%');
@@ -433,10 +426,11 @@ export function buildT1(facts: TaxYearFacts, r: RateTable): TaxReturn {
   push('L42801', 'ON surtax', onSurtax);
   push('L42802', 'Ontario Health Premium', ohp);
 
-  // SE CPP payable L42100 — both halves owed by the SE individual (S8 Part 4 line 14)
+  // SE CPP payable L42100 — both halves owed by the SE individual (S8 Part 4 line
+  // 14, or Part 5 line 49 with employment income)
   if (seCppContrib.greaterThan(0)) {
     push('L42100', 'CPP contributions payable on self-employment income', seCppContrib, [],
-      'computeCppSelfEmployedParts(seNet).total (2 × employee CPP)');
+      'both halves of CPP on SE earnings, within the room employment left (Schedule 8)');
   }
 
   // Totals — onTax already includes the surtax (added before the DTC above)
@@ -551,6 +545,22 @@ function employeeCppAndEi(
     cpp2: slipCpp2.plus(maxZero(after.cpp2.minus(before.cpp2))),
     ei: slipEi.plus(extraEi),
   };
+}
+
+/**
+ * CPP pensionable employment earnings, Schedule 8 Part 3 line 1: T4 box 26, or box
+ * 14 when box 26 is blank, each slip capped at the YAMPE. Plan-scoped additions sit
+ * on no slip and are pensionable in full; with no T4 at all the employment line is.
+ */
+function pensionableEmployment(
+  t4s: SlipFact[],
+  employmentLine: Decimal,
+  additionsTotal: Decimal,
+  r: RateTable,
+): Decimal {
+  if (t4s.length === 0) return employmentLine;
+  return sumD(t4s.map((s) => Decimal.min(slipBox(s, 'box26', 'box14'), r.cpp.yampe)))
+    .plus(additionsTotal);
 }
 
 function computeOnSurtax(onTax: Decimal, r: RateTable): Decimal {

@@ -28,7 +28,7 @@ export type ForecastOccurrence = {
    *             contribution earmarked rather than spent)
    */
   direction: 'in' | 'out' | 'neutral';
-  sourceType: 'planned_event' | 'recurring_detection';
+  sourceType: 'planned_event' | 'subscription' | 'recurring_detection';
   sourceId: number;
   sourceName: string;
   accountId: number | null;

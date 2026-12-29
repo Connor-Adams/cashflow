@@ -295,3 +295,28 @@ test('CIBC Costco statement reuses the existing "Costco MC" account instead of f
   // The name fallback promotes the opaque short_code to the real card key.
   assert.equal(r.account.shortCode, '3114');
 });
+
+test('a Wise statement naming a previous account number resolves to the account keyed on it', async () => {
+  // Wise moved the balance to new bank details. The existing account is keyed
+  // on the old number and was renamed, so neither the new suffix nor the name
+  // fallback finds it; without the previous number the import forks an account.
+  const corp = await Entity.create({ householdId, kind: 'corp', legalName: 'CDG Labs Inc.' });
+  const existing = await Account.create({
+    householdId, name: 'Wise Corporate CAD', accountType: 'checking',
+    owner: 'me', visibility: 'private', defaultCurrency: 'CAD', shortCode: '4719',
+    ownerUserId: userId, entityId: corp.id,
+  });
+
+  const r = await resolvePdfAccountFromHeader(
+    { ...wiseHeader('CAD', '7755', 'CDG Labs Inc.'), previousAccountSuffix: '4719' },
+    householdId,
+    userId,
+  );
+
+  assert.equal(r.accountCreated, false);
+  assert.equal(r.account.id, existing.id);
+  assert.equal(await Account.count({ where: { householdId } }), 1);
+  // Later statements print only the new number, so the key moves to it.
+  await existing.reload();
+  assert.equal(existing.shortCode, '7755');
+});

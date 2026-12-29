@@ -21,6 +21,15 @@ const CONNECTED: SimplefinStatusResponse = {
   host: 'beta-bridge.simplefin.org',
 }
 
+const NEEDS_ATTENTION: SimplefinStatusResponse = {
+  connected: false,
+  status: 'error',
+  statusReason:
+    'institution_attention: Connection to CIBC may need attention. Auth required | not refreshed by SimpleFIN in over 3 days: CIBC MasterCard (3114)',
+  lastSyncedAt: '2026-10-20T02:00:00.127Z',
+  host: 'beta-bridge.simplefin.org',
+}
+
 function setupFetch(opts: {
   status?: SimplefinStatusResponse
   connect?: () => Response | Promise<Response>
@@ -71,6 +80,42 @@ describe('SimplefinConnectCard', () => {
     expect(screen.getByText(/beta-bridge\.simplefin\.org/i)).toBeInTheDocument()
     expect(screen.getByText(/never synced yet/i)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /disconnect/i })).toBeInTheDocument()
+  })
+
+  it('shows the last sync time once a sync has run', async () => {
+    vi.stubGlobal(
+      'fetch',
+      setupFetch({ status: { ...CONNECTED, lastSyncedAt: '2026-10-20T02:00:00.127Z' } }),
+    )
+    render(<SimplefinConnectCard />)
+    expect(await screen.findByText(/last synced/i)).toBeInTheDocument()
+    expect(screen.queryByText(/never synced yet/i)).not.toBeInTheDocument()
+  })
+
+  it('a sync in error shows what SimpleFIN reported, not the connect form', async () => {
+    vi.stubGlobal('fetch', setupFetch({ status: NEEDS_ATTENTION }))
+    render(<SimplefinConnectCard />)
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(/sync needs attention/i)
+    expect(alert).toHaveTextContent('Connection to CIBC may need attention. Auth required')
+    expect(alert).toHaveTextContent('CIBC MasterCard (3114)')
+    expect(alert).not.toHaveTextContent('institution_attention')
+    expect(screen.getByText(/last synced/i)).toBeInTheDocument()
+    // The repair is re-authenticating in SimpleFIN Bridge, not a new token.
+    expect(screen.getByRole('link', { name: /simplefin bridge/i })).toBeInTheDocument()
+    expect(screen.queryByLabelText(/simplefin setup token/i)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /disconnect/i })).toBeInTheDocument()
+  })
+
+  it('a revoked token tells the user to reconnect', async () => {
+    vi.stubGlobal(
+      'fetch',
+      setupFetch({ status: { ...NEEDS_ATTENTION, statusReason: 'token_revoked' } }),
+    )
+    render(<SimplefinConnectCard />)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(/disconnect and connect again with a fresh setup token/i)
   })
 
   it('AC12: shows the generic error fallback and preserves the token on failed connect', async () => {

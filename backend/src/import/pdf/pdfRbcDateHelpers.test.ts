@@ -42,6 +42,12 @@ test('inferYearForMonthDay maps Nov 4 within a Nov-Dec 2025 period', () => {
   assert.equal(year, 2025);
 });
 
+test('inferYearForMonthDay picks the matching side of a Dec-Jan period', () => {
+  const period = { start: '2025-12-13', end: '2026-01-12' };
+  assert.equal(inferYearForMonthDay('Dec 24', period), 2025);
+  assert.equal(inferYearForMonthDay('Jan 02', period), 2026);
+});
+
 test('inferYearForMonthDay throws when date does not fit period', () => {
   assert.throws(() => inferYearForMonthDay('Jul 4', { start: '2025-11-03', end: '2025-12-02' }));
 });

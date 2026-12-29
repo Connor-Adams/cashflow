@@ -1,9 +1,10 @@
 import React from 'react'
-import { describe, expect, it, vi } from 'vitest'
-import { render, screen, within } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { ToastProvider } from '@/components/ui/toast'
+import { getJson } from '@/lib/api'
 import type { ForecastEvent, ForecastResponse } from '@/types/api'
 
 // Recharts + jsdom throws on a zero-size ResponsiveContainer. Render its
@@ -288,5 +289,61 @@ describe('ForecastPage shortfall drilldown', () => {
     expect(
       streamingLinks.some((l) => l.getAttribute('href') === '/planned/recurring'),
     ).toBe(true)
+  })
+})
+
+describe('ForecastPage marking an occurrence', () => {
+  const recurring: ForecastResponse = {
+    ...populated,
+    events: [
+      outEvent({ date: '2026-07-01', sourceId: 42, sourceName: 'Rent' }),
+      outEvent({ date: '2026-08-01', sourceId: 42, sourceName: 'Rent' }),
+      outEvent({ date: '2026-07-12', sourceType: 'subscription', sourceId: 9, sourceName: 'Netflix' }),
+    ],
+  }
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('sends the date of the row that was clicked', async () => {
+    forecastPayload = recurring
+    const fetchMock = vi.fn(() => Promise.resolve(new Response('{}', { status: 200 })))
+    vi.stubGlobal('fetch', fetchMock)
+    await renderPage()
+    const row = (await screen.findByText('2026-08-01')).closest('tr')!
+    await userEvent.click(within(row).getByRole('button', { name: 'Paid' }))
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toMatch(/\/api\/planned-events\/42$/)
+    expect(JSON.parse(String(init.body))).toEqual({
+      status: 'posted',
+      occurrenceDate: '2026-08-01',
+    })
+    expect(await screen.findByText('Rent on 2026-08-01 marked as paid')).toBeInTheDocument()
+  })
+
+  it('reloads the list when the date was already marked elsewhere', async () => {
+    forecastPayload = recurring
+    vi.stubGlobal('fetch', vi.fn(() =>
+      Promise.resolve(new Response('{"error":"Rent is no longer open on 2026-07-01."}', { status: 409 })),
+    ))
+    await renderPage()
+    const row = (await screen.findByText('2026-07-01')).closest('tr')!
+    const calls = vi.mocked(getJson).mock.calls.length
+    await userEvent.click(within(row).getByRole('button', { name: 'Skip' }))
+    expect(await screen.findByText(/no longer open on 2026-07-01/)).toBeInTheDocument()
+    await waitFor(() => expect(vi.mocked(getJson).mock.calls.length).toBeGreaterThan(calls))
+  })
+
+  it('offers no Paid or Skip on a subscription and links to the subscriptions page', async () => {
+    forecastPayload = recurring
+    await renderPage()
+    const row = (await screen.findByText('2026-07-12')).closest('tr')!
+    expect(within(row).queryByRole('button')).not.toBeInTheDocument()
+    expect(within(row).getByText('Subscription')).toBeInTheDocument()
+    expect(within(row).getByRole('link', { name: 'Netflix' })).toHaveAttribute(
+      'href',
+      '/planned/subscriptions',
+    )
   })
 })

@@ -1,7 +1,9 @@
 /**
  * Safe-to-spend calculation (issue #199).
  *
- * Formula (single currency, household-scoped):
+ * Formula (single currency). Accounts and their transactions are the ones the
+ * viewer may see; planned events, subscriptions and goals have no owner and are
+ * the household's:
  *
  *   safe_to_spend =
  *     current_available_cash
@@ -15,7 +17,8 @@
  * inputs. Result always returns the full breakdown — the UI shows it on
  * click and we want clients to render without a follow-up request.
  */
-import { Op } from 'sequelize';
+import { Op, type WhereOptions } from 'sequelize';
+import { visibleToViewer } from '../auth/scope';
 import {
   Account,
   Entity,
@@ -39,8 +42,8 @@ import {
   selectTopGoal,
   DEFAULT_ASSUMED_ANNUAL_RETURN_RATE,
   DEFAULT_SURPLUS_HORIZON_YEARS,
-  type Surplus,
 } from './surplus';
+import type { Surplus } from '@cashflow/shared';
 import {
   gatherPlannedOccurrences,
   resolveForecastCurrency,
@@ -287,6 +290,7 @@ function addDaysIso(iso: string, days: number): string {
 export async function resolveDefaultCurrency(
   householdId: number,
   asOfDate: string,
+  viewerUserId?: number,
 ): Promise<string> {
   const corpEntityIds = await getCorpEntityIds(householdId);
   return resolveForecastCurrency(
@@ -294,7 +298,15 @@ export async function resolveDefaultCurrency(
     asOfDate,
     CASH_EXCLUDED_TYPES,
     corpEntityIds,
+    viewerUserId,
   );
+}
+
+/** The household's accounts that `viewerUserId` may see; all of them without one. */
+function loadAccounts(householdId: number, viewerUserId: number | undefined): Promise<Account[]> {
+  return Account.findAll({
+    where: { householdId, ...visibleToViewer(viewerUserId, 'ownerUserId') } as WhereOptions,
+  });
 }
 
 /**
@@ -307,8 +319,9 @@ export async function getCurrentCash(
   currency: string,
   asOfDate: string,
   corpEntityIds: ReadonlySet<number> = new Set(),
+  viewerUserId?: number,
 ): Promise<number> {
-  const accounts = await Account.findAll({ where: { householdId } });
+  const accounts = await loadAccounts(householdId, viewerUserId);
   let totalU = 0;
   for (const acc of accounts) {
     if (CASH_EXCLUDED_TYPES.has(acc.accountType)) continue;
@@ -363,8 +376,9 @@ export async function getIncomeLegs(
   asOfDate: string,
   windowEndDate: string,
   corpEntityIds: ReadonlySet<number> = new Set(),
+  viewerUserId?: number,
 ): Promise<IncomeLegs> {
-  const accounts = await Account.findAll({ where: { householdId } });
+  const accounts = await loadAccounts(householdId, viewerUserId);
   const eligible = accounts.filter(
     (acc) =>
       !CASH_EXCLUDED_TYPES.has(acc.accountType) &&
@@ -397,7 +411,7 @@ export async function getIncomeLegs(
   const inflows = rows.filter((r) => Number(r.amount) > 0);
   const corpLinkedIds = await resolveCorpLinkedTxnIds(
     inflows.map((r) => r.linkedTransactionId),
-    accounts,
+    householdId,
     corpEntityIds,
   );
 
@@ -434,20 +448,23 @@ export async function getIncomeLegs(
 /**
  * Of the given `linkedTransactionId`s, the subset whose transaction sits in a
  * corp-entity account of this household — i.e. the links that mark their
- * personal counterpart as an owner draw. Ids pointing at a personal account,
- * or at an account outside `accounts`, are omitted.
+ * personal counterpart as an owner draw. Ids pointing at a personal account
+ * are omitted. The corp account may be private to another member: only whether
+ * the link crosses into a corp matters, and nothing of that side is returned.
  */
 async function resolveCorpLinkedTxnIds(
   linkedIds: readonly (number | null)[],
-  accounts: readonly Account[],
+  householdId: number,
   corpEntityIds: ReadonlySet<number>,
 ): Promise<Set<number>> {
   const ids = [...new Set(linkedIds.filter((id): id is number => id != null))];
   if (ids.length === 0 || corpEntityIds.size === 0) return new Set();
 
-  const corpAccountIds = new Set(
-    accounts.filter((a) => isCorpAccount(a, corpEntityIds)).map((a) => a.id),
-  );
+  const corpAccounts = await Account.findAll({
+    where: { householdId, entityId: { [Op.in]: [...corpEntityIds] } },
+    attributes: ['id'],
+  });
+  const corpAccountIds = new Set(corpAccounts.map((a) => a.id));
   if (corpAccountIds.size === 0) return new Set();
 
   const { Transaction } = await import('../models');
@@ -535,6 +552,10 @@ function isCardFunded(
  * `normalizeMerchantName`) so a card-funded subscription matches by equality.
  * Empty set when the household has no cards (or no in-window card charges), so
  * the required-expense leg is unchanged for card-free households.
+ *
+ * Household-wide on purpose, unlike the cash and card legs: a subscription paid
+ * with the other member's private card costs the viewer no cash either. The
+ * keys only drop rows from a sum; they never reach a response.
  */
 export async function getCardFundedMerchantKeys(
   householdId: number,
@@ -636,8 +657,9 @@ export async function getExpectedCreditCardPayments(
   asOfDate: string,
   windowEndDate: string,
   corpEntityIds: ReadonlySet<number> = new Set(),
+  viewerUserId?: number,
 ): Promise<CreditCardPaymentsLeg> {
-  const accounts = await Account.findAll({ where: { householdId } });
+  const accounts = await loadAccounts(householdId, viewerUserId);
   const cards = accounts.filter(
     (acc) =>
       CREDIT_CARD_TYPES.has(acc.accountType) &&
@@ -766,11 +788,14 @@ export async function loadSettingsOrDefaults(
 /**
  * Top-level orchestrator. Pulls inputs from the DB and feeds them into
  * `composeSafeToSpend`. Currency may be omitted — `resolveDefaultCurrency`
- * picks the household's largest cash currency.
+ * picks the largest cash currency among the accounts counted.
  */
 export async function computeSafeToSpend(params: {
+  /** Whose settings (buffer, window, toggles) apply. */
   userId: number;
   householdId: number;
+  /** Whose accounts to count; everybody's when left out (superadmin). */
+  viewerUserId?: number;
   currency?: string | null;
   asOfDate: string;
 }): Promise<SafeToSpendResult> {
@@ -778,7 +803,7 @@ export async function computeSafeToSpend(params: {
 
   const currency =
     params.currency ??
-    (await resolveDefaultCurrency(params.householdId, params.asOfDate));
+    (await resolveDefaultCurrency(params.householdId, params.asOfDate, params.viewerUserId));
 
   const windowDays = settings.safeToSpendWindowDays;
   const windowEndDate = addDaysIso(params.asOfDate, windowDays);
@@ -794,13 +819,14 @@ export async function computeSafeToSpend(params: {
     requiredSavingsContributions,
     creditCardLeg,
   ] = await Promise.all([
-    getCurrentCash(params.householdId, currency, params.asOfDate, corpEntityIds),
+    getCurrentCash(params.householdId, currency, params.asOfDate, corpEntityIds, params.viewerUserId),
     getIncomeLegs(
       params.householdId,
       currency,
       params.asOfDate,
       windowEndDate,
       corpEntityIds,
+      params.viewerUserId,
     ),
     getUpcomingRequiredExpenses(
       params.householdId,
@@ -820,6 +846,7 @@ export async function computeSafeToSpend(params: {
       params.asOfDate,
       windowEndDate,
       corpEntityIds,
+      params.viewerUserId,
     ),
   ]);
 
@@ -860,7 +887,7 @@ export async function loadAssumedAnnualReturnRate(
 /**
  * Surplus decision hub (#654). Given an already-computed safe-to-spend result,
  * derive the investable surplus, the top active goal in the same currency, and
- * the payoff-vs-invest comparison against the household's in-currency debts.
+ * the payoff-vs-invest comparison against the in-currency debts the viewer sees.
  *
  * DB-aware orchestrator: loads goals + liabilities + the assumed-return setting,
  * then defers to the pure `composeSurplus`. Records nothing and moves no money.
@@ -868,6 +895,8 @@ export async function loadAssumedAnnualReturnRate(
 export async function computeSurplus(params: {
   userId: number;
   householdId: number;
+  /** See {@link computeSafeToSpend}. */
+  viewerUserId?: number;
   asOfDate: string;
   result: SafeToSpendResult;
 }): Promise<Surplus> {
@@ -877,7 +906,12 @@ export async function computeSurplus(params: {
     FinancialGoal.findAll({
       where: { householdId: params.householdId, status: 'active', currency },
     }),
-    loadLiabilities(params.householdId, params.asOfDate),
+    loadLiabilities(
+      params.householdId,
+      params.asOfDate,
+      undefined,
+      visibleToViewer(params.viewerUserId, 'ownerUserId'),
+    ),
     loadAssumedAnnualReturnRate(params.userId),
   ]);
 

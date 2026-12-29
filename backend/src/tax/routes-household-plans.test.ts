@@ -270,6 +270,101 @@ test('PATCH /:id unlinks scenarios via removeScenarioIds', async () => {
   );
 });
 
+// -- One tax year, one scenario per entity ----------------------------------
+
+async function planScenarioIds(planId: number): Promise<number[]> {
+  const detail = await authed.get(`/api/tax/household-plans/${planId}`);
+  assertStatus(detail, 200);
+  return detail.body.scenarios.map((s: { id: number }) => s.id).sort();
+}
+
+test('PATCH /:id refuses a scenario from another tax year and changes nothing', async () => {
+  const { id: planId } = await createPlan('One-year');
+  const personalId = await createPersonalScenario('This year');
+  const nextYear = await authed.post('/api/tax/scenarios/corp').send({
+    entityId: corpEntityId, year: 2026, name: 'Next year', overrides: {},
+  });
+  assertStatus(nextYear, 201);
+  const url = `/api/tax/household-plans/${planId}`;
+
+  const together = await authed.patch(url)
+    .send({ name: 'Renamed', addScenarioIds: [personalId, nextYear.body.scenario.id] });
+  assertStatus(together, 409);
+  assert.match(together.body.error, /tax year.*2025.*2026/);
+  assert.deepEqual(await planScenarioIds(planId), []);
+  assert.equal((await authed.get(url)).body.plan.name, 'One-year');
+
+  assertStatus(await authed.patch(url).send({ addScenarioIds: [personalId] }), 200);
+  assertStatus(await authed.patch(url).send({ addScenarioIds: [nextYear.body.scenario.id] }), 409);
+  assert.deepEqual(await planScenarioIds(planId), [personalId]);
+
+  // Moving the whole plan to the other year in one request is fine.
+  assertStatus(await authed.patch(url).send({
+    addScenarioIds: [nextYear.body.scenario.id], removeScenarioIds: [personalId],
+  }), 200);
+  assert.deepEqual(await planScenarioIds(planId), [nextYear.body.scenario.id]);
+});
+
+test('PATCH /:id refuses a second scenario for the same entity', async () => {
+  const { id: planId } = await createPlan('One-each');
+  const first = await createPersonalScenario('First');
+  const second = await createPersonalScenario('Second');
+  const url = `/api/tax/household-plans/${planId}`;
+  const res = await authed.patch(url).send({ addScenarioIds: [first, second] });
+  assertStatus(res, 409);
+  assert.match(res.body.error, /First.*Second/);
+  assert.deepEqual(await planScenarioIds(planId), []);
+});
+
+test('projecting or forking a plan scenario leaves the plan as it was', async () => {
+  const { id: planId } = await createPlan('Stays-put');
+  const corp = await authed.post('/api/tax/scenarios/corp').send({
+    entityId: corpEntityId, year: 2025, name: 'Dividend heavy',
+    overrides: { [`ownerComp.${personalEntityId}.nonEligibleDividend`]: 50000 },
+  });
+  assertStatus(corp, 201);
+  const corpId = corp.body.scenario.id;
+  const personalId = await createPersonalScenario('Owner');
+  await authed.patch(`/api/tax/household-plans/${planId}`).send({ addScenarioIds: [corpId, personalId] });
+
+  const projection = await authed.post(`/api/tax/scenarios/corp/${corpId}/project-next-year`).send({});
+  assertStatus(projection, 201);
+  const fork = await authed.post(`/api/tax/scenarios/corp/${corpId}/fork`).send({});
+  assertStatus(fork, 201);
+  assert.deepEqual(await planScenarioIds(planId), [corpId, personalId].sort());
+
+  // A lever on the projection is not this plan's year, so it cannot reach it.
+  await authed.patch(`/api/tax/scenarios/corp/${projection.body.scenario.id}`)
+    .send({ overrides: { [`ownerComp.${personalEntityId}.nonEligibleDividend`]: 60000 } });
+  const res = await authed.get(`/api/tax/household-plans/${planId}/compute`);
+  assertStatus(res, 200);
+  assert.equal(res.body.corp.length, 1);
+  assert.equal(res.body.integration.byShareholder[personalEntityId].nonEligibleDividends, '50000');
+});
+
+test('GET /:id/compute explains a plan that already mixes years instead of adding them up', async () => {
+  const models = await import('../models/index.js');
+  const { id: planId } = await createPlan('Old mixed plan');
+  const personalId = await createPersonalScenario('Owner 2025');
+  const nextYear = await authed.post('/api/tax/scenarios/corp').send({
+    entityId: corpEntityId, year: 2026, name: 'Corp 2026', overrides: {},
+  });
+  await models.Scenario.update(
+    { householdPlanId: planId }, { where: { id: [personalId, nextYear.body.scenario.id] } },
+  );
+  const url = `/api/tax/household-plans/${planId}`;
+  const res = await authed.get(`${url}/compute`);
+  assertStatus(res, 409);
+  assert.match(res.body.error, /Owner 2025.*Corp 2026/);
+
+  // It can still be renamed, and removing the odd one out repairs it.
+  assertStatus(await authed.patch(url).send({ name: 'Being repaired' }), 200);
+  assertStatus(
+    await authed.patch(url).send({ removeScenarioIds: [nextYear.body.scenario.id] }), 200,
+  );
+  assertStatus(await authed.get(`${url}/compute`), 200);
+});
+
 // -- Compute happy path -----------------------------------------------------
 
 test('GET /:id/compute returns integrated bundle with corp + personal', async () => {

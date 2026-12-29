@@ -22,12 +22,16 @@ import { assertRatesUsable, ProjectedRatesError } from './rateProvenance';
 import { RATES_2026 } from '../data/rates-2026';
 import { RATES_2027 } from '../data/rates-2027';
 import { RATES_2024 } from '../data/rates-2024';
+import type { RateTable } from './types';
+
+/** A table still waiting for its announcement, as 2027's was until December 2026. */
+const PROJECTED_2027: RateTable = { ...RATES_2027, provenance: 'projected' };
 
 const NOW = new Date('2026-09-29T12:00:00Z');
 
 test('a projected table is refused once the period has closed', () => {
   assert.throws(
-    () => assertRatesUsable(RATES_2027, { periodEnd: '2025-12-31', now: NOW }),
+    () => assertRatesUsable(PROJECTED_2027, { periodEnd: '2025-12-31', now: NOW }),
     ProjectedRatesError,
   );
 });
@@ -35,7 +39,7 @@ test('a projected table is refused once the period has closed', () => {
 test('the refusal names the year and the file to fix', () => {
   // A 409 body that says only "unusable" sends the reader nowhere.
   try {
-    assertRatesUsable(RATES_2027, { periodEnd: '2025-12-31', now: NOW });
+    assertRatesUsable(PROJECTED_2027, { periodEnd: '2025-12-31', now: NOW });
     assert.fail('expected a refusal');
   } catch (err) {
     assert.ok(err instanceof ProjectedRatesError);
@@ -46,17 +50,17 @@ test('the refusal names the year and the file to fix', () => {
 
 test('a projected table is allowed while the period is still open', () => {
   // The whole point of a projection: forward-looking scenarios must still run.
-  assertRatesUsable(RATES_2027, { periodEnd: '2027-12-31', now: NOW });
+  assertRatesUsable(PROJECTED_2027, { periodEnd: '2027-12-31', now: NOW });
 });
 
 test('a period ending today is still open', () => {
   // Filing for a year cannot be required before the year has actually ended.
-  assertRatesUsable(RATES_2027, { periodEnd: '2026-09-29', now: NOW });
+  assertRatesUsable(PROJECTED_2027, { periodEnd: '2026-09-29', now: NOW });
 });
 
 test('a period that ended yesterday is closed', () => {
   assert.throws(
-    () => assertRatesUsable(RATES_2027, { periodEnd: '2026-09-28', now: NOW }),
+    () => assertRatesUsable(PROJECTED_2027, { periodEnd: '2026-09-28', now: NOW }),
     ProjectedRatesError,
   );
 });
@@ -69,7 +73,7 @@ test('an off-calendar corp year closing mid-2026 is closed in 2026', () => {
   // Year-based logic would call 2026 open and serve a projected table for a
   // fiscal year that has already ended.
   assert.throws(
-    () => assertRatesUsable(RATES_2027, { periodEnd: '2026-06-30', now: NOW }),
+    () => assertRatesUsable(PROJECTED_2027, { periodEnd: '2026-06-30', now: NOW }),
     ProjectedRatesError,
   );
 });

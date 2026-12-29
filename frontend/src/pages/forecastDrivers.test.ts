@@ -62,6 +62,10 @@ describe('driverLinkTarget', () => {
     expect(driverLinkTarget('planned_event', 42)).toBe('/planned?focus=42')
   })
 
+  it('links a subscription to the subscriptions list', () => {
+    expect(driverLinkTarget('subscription', 9)).toBe('/planned/subscriptions')
+  })
+
   it('links a recurring_detection to the detector list', () => {
     expect(driverLinkTarget('recurring_detection', 7)).toBe('/planned/recurring')
   })

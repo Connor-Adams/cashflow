@@ -21,7 +21,7 @@ import { pickDefaultYear } from './tax/util/defaultYear'
 const TABS = [
   { value: 'overview', label: 'Overview' },
   { value: 'personal', label: 'Personal T1' },
-  { value: 'slips', label: 'Slips' },
+  { value: 'slips', label: 'Slips & room' },
   { value: 'reconciliation', label: 'Reconciliation' },
   { value: 'classify', label: 'Classify' },
   { value: 'classified', label: 'Classified' },
@@ -104,12 +104,14 @@ export function TaxPage() {
               onPlanChange={setActivePlanId}
             />
           )}
-          {tab === 'personal' && <PersonalT1Tab year={year} onNavigate={setTab} />}
+          {tab === 'personal' && (
+            <PersonalT1Tab year={year} supportedYears={years ?? []} onNavigate={setTab} />
+          )}
           {tab === 'slips' && <SlipsTab year={year} />}
           {tab === 'reconciliation' && <ReconciliationTab year={year} />}
           {tab === 'classify' && <ClassifyTab year={year} />}
           {tab === 'classified' && <ClassifiedTab year={year} />}
-          {tab === 'corp' && <CorpT2Tab year={year} />}
+          {tab === 'corp' && <CorpT2Tab year={year} supportedYears={years ?? []} />}
           {tab === 'shareholder-loans' && <ShareholderLoanTab />}
           {tab === 'planner' && <OwnerCompPlannerTab activePlanId={activePlanId} />}
           {tab === 'hygiene' && <TaxHygieneTab year={year} />}

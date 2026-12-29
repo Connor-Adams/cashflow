@@ -22,6 +22,7 @@ import { Transaction } from '../models';
 import type { Account } from '../models/Account';
 import type { MerchantMemoryMatch } from '../ai/merchantMemory';
 import { resolveCounterpartyContact } from '../contacts/findOrCreateContact';
+import { resolveCategoryMirror } from '../util/ensureCategory';
 import { ownershipContactIdFor } from '../contacts/solePartner';
 import { applyRuleSideEffects, findRuleActionsSignal } from '../rules/applyRuleSideEffects';
 import { recomputeTransactionAmounts } from './calculateShares';
@@ -32,6 +33,7 @@ import { narrativeTxnType } from './resolveRelationshipTxnType';
 import type { ColdRow } from './enrichment/aiBatchOverColdRows';
 import { persistSuggestedOrderLink, persistTransactionSignals } from './enrichment/persistSignals';
 import { businessForAccount } from './enrichment/corpBusinessDefault';
+import { GUESSED_TXN_TYPES } from './enrichment/storedTxnType';
 import type { EnrichmentResult, Signal, TxnType } from './enrichment/types';
 
 /** One cash row as an importer hands it over, after its own parsing and dedup. */
@@ -55,6 +57,8 @@ export interface ImportedTransactionContext {
   householdId: number | null;
   createdByUserId: number | null;
   importBatch: string;
+  /** The ImportHistory row of the import writing this; see importRun.ts. */
+  importHistoryId: number;
   /** Statement-level "everything in this file is business". */
   overrideBusiness?: boolean;
   /** The account is owned by a corporation: business by default (corpBusinessDefault.ts). */
@@ -64,13 +68,6 @@ export interface ImportedTransactionContext {
   /** The household's only partner contact, stamped onto partner/shared splits. */
   solePartnerContactId?: number | null;
 }
-
-/**
- * Types the classifier falls back to when the narrative told it nothing: a
- * negative amount defaults to `purchase`, a positive one to `unknown`. Only
- * these may be overwritten when a link reveals the row was internal movement.
- */
-export const GUESSED_TXN_TYPES = ['purchase', 'unknown'];
 
 function ruleTxnType(signals: Signal[]): TxnType | null {
   return signals.find((s) => s.source === 'rule' && s.fields.txnType)?.fields.txnType ?? null;
@@ -156,6 +153,11 @@ export async function buildImportedTransaction(
     amount: row.amount,
   });
 
+  // Memory, recurring history, refund links, rules and receipt items all copy a
+  // category string from somewhere else, and an old one can be a display path
+  // ("Household / Rent"). Budgets join on the exact name, so store the leaf.
+  const category = await resolveCategoryMirror(ctx.householdId, f.autoCategory, { transaction: t });
+
   const counterparty = extractCounterparty(row.merchantRaw, account.accountType as AccountType);
   const counterpartyContactId = await resolveCounterpartyContact(ctx.householdId, counterparty, {
     transaction: t,
@@ -171,6 +173,7 @@ export async function buildImportedTransaction(
     counterpartyRaw: counterparty?.name ?? null,
     counterpartyContactId,
     importBatch: ctx.importBatch,
+    importHistoryId: ctx.importHistoryId,
     date: row.date,
     merchantRaw: row.merchantRaw,
     merchantClean: f.merchantClean,
@@ -184,7 +187,8 @@ export async function buildImportedTransaction(
     sourceIdentityFingerprint: row.sourceIdentityFingerprint,
     status: 'posted',
     appliedRuleId: f.appliedRuleId,
-    autoCategory: f.autoCategory,
+    autoCategory: category.name,
+    autoCategoryId: category.id,
     autoBusiness: ctx.overrideBusiness
       ? true
       : businessForAccount(f.autoBusiness, ctx.accountIsCorp === true),
