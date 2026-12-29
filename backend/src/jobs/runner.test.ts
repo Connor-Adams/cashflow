@@ -34,14 +34,14 @@ beforeEach(async () => {
   await models.User.destroy({ where: {}, truncate: true });
 });
 
-async function makeUser(email: string) {
+async function makeUser(email: string, globalRole: 'user' | 'superadmin' = 'user') {
   return models.User.create({
     email,
     passwordHash: 'x',
     passwordSalt: 'x',
     passwordParams: 'x',
     displayName: email,
-    globalRole: 'user',
+    globalRole,
     dob: null,
   });
 }
@@ -163,31 +163,6 @@ test('daily job-run cleanup prunes all jobs to their latest 100 rows', async () 
   assert.equal(await models.JobRun.count({ where: { jobName: 'r_cleanup_b' } }), 100);
 });
 
-test('failed tick enqueues one notification for each owner recipient', async () => {
-  const owner = await models.User.create({
-    email: 'owner@example.com',
-    passwordHash: 'x',
-    passwordSalt: 'x',
-    passwordParams: 'x',
-    displayName: 'Owner',
-    globalRole: 'user',
-    dob: null,
-  });
-  const def = makeDef('r_notify', true, async () => {
-    throw new Error('notify boom');
-  });
-
-  const r = await runner.tick(def, { failureNotificationUserIds: [owner.id] });
-
-  assert.equal(r.status, 'error');
-  assert.ok(r.runId);
-  const notifications = await models.Notification.findAll({ where: { userId: owner.id } });
-  assert.equal(notifications.length, 1);
-  assert.equal(notifications[0].type, 'job.failed');
-  assert.equal(notifications[0].severity, 'critical');
-  assert.ok(notifications[0].title.includes('r_notify'));
-});
-
 test('handler-reported skip records the run as skipped with the reason, not failed', async () => {
   const def = makeDef('r_skip_part', true, async () => ({
     summary: { sentEmail: 0 },
@@ -205,41 +180,22 @@ test('handler-reported skip records the run as skipped with the reason, not fail
   assert.equal(row?.lastError, null);
 });
 
-test('failed tick with no explicit recipients (cron) notifies every household owner once', async () => {
-  const ownerA = await makeUser('owner-a@example.com');
-  const ownerB = await makeUser('owner-b@example.com');
-  const member = await makeUser('member@example.com');
-  const h1 = await models.Household.create({ name: 'H1' });
-  const h2 = await models.Household.create({ name: 'H2' });
-  await models.HouseholdMember.create({ householdId: h1.id, userId: ownerA.id, role: 'owner' });
-  await models.HouseholdMember.create({ householdId: h1.id, userId: member.id, role: 'member' });
-  await models.HouseholdMember.create({ householdId: h2.id, userId: ownerB.id, role: 'owner' });
-  // ownerA owns two households — still exactly one notification.
-  const h3 = await models.Household.create({ name: 'H3' });
-  await models.HouseholdMember.create({ householdId: h3.id, userId: ownerA.id, role: 'owner' });
-
-  const def = makeDef('r_cron_notify', true, async () => {
-    throw new Error('cron boom');
+test('a failed job tells the superadmin only, never the owner of another household', async () => {
+  const admin = await makeUser('admin@example.com', 'superadmin');
+  const outsider = await makeUser('outsider@example.com');
+  for (const user of [admin, outsider]) {
+    const household = await models.Household.create({ name: user.email });
+    await models.HouseholdMember.create({ householdId: household.id, userId: user.id, role: 'owner' });
+  }
+  const def = makeDef('r_notify', true, async () => {
+    throw new Error('Connection to Example Bank needs attention');
   });
-  // Cron ticks call `tick(def)` with no options.
+
   const r = await runner.tick(def);
 
   assert.equal(r.status, 'error');
-  const notifs = await models.Notification.findAll({ where: { type: 'job.failed' } });
-  assert.deepEqual(
-    notifs.map((n) => n.userId).sort((a, b) => a - b),
-    [ownerA.id, ownerB.id].sort((a, b) => a - b),
-  );
-  assert.ok(notifs.every((n) => n.title.includes('r_cron_notify')));
-});
-
-test('explicit empty recipient list sends no failure notification', async () => {
-  const owner = await makeUser('solo-owner@example.com');
-  const h = await models.Household.create({ name: 'Solo' });
-  await models.HouseholdMember.create({ householdId: h.id, userId: owner.id, role: 'owner' });
-  const def = makeDef('r_no_notify', true, async () => {
-    throw new Error('quiet boom');
-  });
-  await runner.tick(def, { failureNotificationUserIds: [] });
-  assert.equal(await models.Notification.count({ where: { type: 'job.failed' } }), 0);
+  const sent = await models.Notification.findAll({ where: { type: 'job.failed' } });
+  assert.deepEqual(sent.map((n) => n.userId), [admin.id]);
+  assert.equal(sent[0].severity, 'critical');
+  assert.ok(sent[0].title.includes('r_notify'));
 });

@@ -87,7 +87,7 @@ test('repeated registrations past the threshold return 429', async () => {
       displayName: `Bulk ${i}`,
       password: 'password123',
     });
-    assert.equal(res.status, 201, `register ${i + 1} should succeed`);
+    assert.equal(res.status, 403, `register ${i + 1} should be refused for want of an invite`);
   }
   const blocked = await agent.post('/api/auth/register').send({
     email: 'bulk-over@example.com',

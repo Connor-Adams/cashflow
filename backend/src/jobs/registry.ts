@@ -3,7 +3,7 @@ import { CronExpressionParser } from 'cron-parser';
 import { Job, JobRun } from '../models';
 import { logger } from '../observability/logger';
 import { resolveJobConfig } from './configResolver';
-import { tick, type TickOptions, type TickOutcome } from './runner';
+import { tick, type TickOutcome } from './runner';
 import type { JobDefinition, JobRunView, JobStatusView } from './types';
 
 const definitions = new Map<string, JobDefinition>();
@@ -72,10 +72,10 @@ export async function listJobRuns(name: string, limit = 10): Promise<JobRunView[
   }));
 }
 
-export async function runJobByName(name: string, opts: TickOptions = {}): Promise<TickOutcome> {
+export async function runJobByName(name: string): Promise<TickOutcome> {
   const def = definitions.get(name);
   if (!def) throw new Error(`unknown job: ${name}`);
-  return tick(def, opts);
+  return tick(def);
 }
 
 async function applyConfig(def: JobDefinition): Promise<void> {
@@ -100,8 +100,6 @@ async function applyConfig(def: JobDefinition): Promise<void> {
     return;
   }
   const task = cron.schedule(cfg.cron, async () => {
-    // No explicit recipients: on failure the runner notifies every household
-    // owner (`job.failed`), the same audience a manual run notifies.
     await tick(def);
   });
   scheduled.set(def.name, { task, cron: cfg.cron, enabled: cfg.enabled });

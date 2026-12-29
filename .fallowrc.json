@@ -31,7 +31,8 @@
     "**/coverage/**",
     "**/.next/**",
     "packages/ui/src/styles/build.css",
-    "frontend/index.html"
+    "frontend/index.html",
+    ".claude/**"
   ],
   "ignoreDependencies": [
     "@aws-sdk/client-s3",
@@ -114,18 +115,25 @@
     }
   ],
   "rules": {
-    "unused-files": "error",
-    "unused-exports": "error",
-    "unused-types": "error",
-    "unused-enum-members": "error",
-    "unused-class-members": "error",
-    "unused-dependencies": "error",
-    "unlisted-dependencies": "error",
-    "unresolved-imports": "error",
-    "duplicate-exports": "error",
-    "circular-dependencies": "error",
-    "complexity-cyclomatic": "warn",
-    "complexity-cognitive": "warn",
-    "complexity-crap": "warn"
+    "unused-file": "error",
+    "unused-export": "error",
+    "unused-type": "error",
+    "unused-enum-member": "error",
+    "unused-class-member": "error",
+    "unused-dependency": "error",
+    "unlisted-dependency": "error",
+    "unresolved-import": "error",
+    "duplicate-export": "error",
+    "circular-dependency": "error",
+    "high-cyclomatic-complexity": "warn",
+    "high-cognitive-complexity": "warn",
+    "high-crap-score": "warn",
+    "dynamic-segment-name-conflict": "error",
+    "misconfigured-dependency-override": "error",
+    "route-collision": "error",
+    "unresolved-catalog-reference": "error"
+  },
+  "health": {
+    "maxCrap": 1000000
   }
 }

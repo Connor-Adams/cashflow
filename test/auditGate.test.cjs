@@ -18,7 +18,6 @@ function cleanDeadcode(overrides = {}) {
     duplicate_exports: 0,
     unused_dependencies: 0,
     unlisted_dependencies: 0,
-    circular_dependencies: 0,
     // Non-zeroable categories fallow may still report — must NOT gate on these.
     unused_enum_members: 3,
     unresolved_imports: 1,
@@ -28,6 +27,10 @@ function cleanDeadcode(overrides = {}) {
   return { summary };
 }
 
+function cleanArchitecture(circular_dependencies = 0) {
+  return { summary: { circular_dependencies } };
+}
+
 function jscpdAt(percentage) {
   return { statistics: { total: { percentage, clones: 0, duplicatedLines: 0 } } };
 }
@@ -35,6 +38,7 @@ function jscpdAt(percentage) {
 test('clean baseline passes', () => {
   const result = evaluateAudit({
     deadcode: cleanDeadcode(),
+    architecture: cleanArchitecture(),
     jscpd: jscpdAt(3.98),
   });
   assert.equal(result.ok, true, result.failures.join('; '));
@@ -43,8 +47,10 @@ test('clean baseline passes', () => {
 
 test('each zeroable category > 0 fails the gate', () => {
   for (const [key, label] of ZEROABLE_CATEGORIES) {
+    const cycles = key === 'circular_dependencies';
     const result = evaluateAudit({
-      deadcode: cleanDeadcode({ [key]: 1 }),
+      deadcode: cleanDeadcode(cycles ? {} : { [key]: 1 }),
+      architecture: cleanArchitecture(cycles ? 1 : 0),
       jscpd: jscpdAt(3.98),
     });
     assert.equal(result.ok, false, `${key} > 0 should fail`);
@@ -64,6 +70,7 @@ test('non-zeroable dead-code categories never block', () => {
       unresolved_imports: 50,
       private_type_leaks: 50,
     }),
+    architecture: cleanArchitecture(),
     jscpd: jscpdAt(3.98),
   });
   assert.equal(result.ok, true, result.failures.join('; '));
@@ -74,13 +81,18 @@ test('complexity / health fields never block', () => {
   const dc = cleanDeadcode();
   dc.summary.severity_critical_count = 488;
   dc.summary.severity_high_count = 312;
-  const result = evaluateAudit({ deadcode: dc, jscpd: jscpdAt(3.98) });
+  const result = evaluateAudit({
+    deadcode: dc,
+    architecture: cleanArchitecture(),
+    jscpd: jscpdAt(3.98),
+  });
   assert.equal(result.ok, true, result.failures.join('; '));
 });
 
 test('duplication exactly at the ceiling passes (strict >)', () => {
   const result = evaluateAudit({
     deadcode: cleanDeadcode(),
+    architecture: cleanArchitecture(),
     jscpd: jscpdAt(DUP_CEILING),
   });
   assert.equal(result.ok, true, result.failures.join('; '));
@@ -89,6 +101,7 @@ test('duplication exactly at the ceiling passes (strict >)', () => {
 test('duplication above the ceiling fails', () => {
   const result = evaluateAudit({
     deadcode: cleanDeadcode(),
+    architecture: cleanArchitecture(),
     jscpd: jscpdAt(4.01),
   });
   assert.equal(result.ok, false);
@@ -113,20 +126,32 @@ test('exactly the eight zeroable categories are enforced', () => {
   ]);
 });
 
-test('missing dead-code report fails closed', () => {
-  const result = evaluateAudit({ deadcode: null, jscpd: jscpdAt(3.98) });
-  assert.equal(result.ok, false);
-  assert.ok(result.failures.some((f) => /dead-code report missing/.test(f)));
+test('a missing fallow report, or one without a count, fails closed', () => {
+  const jscpd = jscpdAt(3.98);
+  for (const reports of [
+    { deadcode: null, architecture: cleanArchitecture() },
+    { deadcode: cleanDeadcode(), architecture: null },
+  ]) {
+    const result = evaluateAudit({ ...reports, jscpd });
+    assert.equal(result.ok, false);
+    assert.ok(result.failures.some((f) => /fallow report missing/.test(f)));
+  }
+  const renamed = evaluateAudit({ deadcode: cleanDeadcode(), architecture: { summary: {} }, jscpd });
+  assert.deepEqual(renamed.failures, ['Circular dependencies (circular_dependencies) = not reported, must be 0']);
 });
 
 test('missing jscpd report fails closed', () => {
-  const result = evaluateAudit({ deadcode: cleanDeadcode(), jscpd: null });
+  const result = evaluateAudit({
+    deadcode: cleanDeadcode(),
+    architecture: cleanArchitecture(),
+    jscpd: null,
+  });
   assert.equal(result.ok, false);
   assert.ok(result.failures.some((f) => /jscpd report missing/.test(f)));
 });
 
 test('both reports missing yields two failures', () => {
-  const result = evaluateAudit({ deadcode: null, jscpd: null });
+  const result = evaluateAudit({ deadcode: null, architecture: null, jscpd: null });
   assert.equal(result.ok, false);
   assert.equal(result.failures.length, 2);
 });

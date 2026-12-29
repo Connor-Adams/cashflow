@@ -13,29 +13,29 @@ const {
 // report, diffing against the committed baseline, and rendering issue title/body
 // with an exact file:line blob URL and rule name.
 
-// A fallow `dead-code --format json` report shaped like the real tool's output.
+const finding = (rule, path, line, details) => ({ rule, location: { path, line }, details });
+
+// Shaped like the real tool's `--format json` output, dead-code and architecture alike.
 function sampleReport() {
   return {
-    summary: {
-      unused_exports: 2,
-      unused_types: 1,
-      unused_files: 1,
-      circular_dependencies: 1,
-    },
-    unused_exports: [
-      { name: 'makeBarChart', file: 'backend/src/charts/bar.ts', line: 42 },
-      { name: 'helper', file: 'backend/src/util/x.ts', line: 7 },
+    summary: { unused_exports: 2, unused_types: 1, unused_files: 1 },
+    findings: [
+      finding('unused-export', 'backend/src/charts/bar.ts', 42, { export_name: 'makeBarChart' }),
+      finding('unused-export', 'backend/src/util/x.ts', 7, { export_name: 'helper' }),
+      finding('unused-type', 'backend/src/charts/bar.ts', 10, { export_name: 'BarOpts' }),
+      finding('unused-class-member', 'backend/src/k.ts', 3, { parent_name: 'K', member_name: 'spare' }),
+      finding('unused-file', 'backend/src/orphan.ts', undefined, {}),
+      finding('circular-dependency', 'a.ts', 1, { files: ['a.ts', 'b.ts'] }),
+      finding('stale-suppression', 'backend/src/y.ts', 5, {}),
     ],
-    unused_types: [{ name: 'BarOpts', file: 'backend/src/charts/bar.ts', line: 10 }],
-    unused_files: [{ path: 'backend/src/orphan.ts' }],
-    circular_dependencies: [{ from: 'a.ts', to: 'b.ts' }],
   };
 }
 
 test('extractFindings normalises every category to {key, category, name, file, line}', () => {
   const findings = extractFindings(sampleReport());
-  // 2 exports + 1 type + 1 file + 1 circular = 5
-  assert.equal(findings.length, 5);
+  assert.deepEqual(findings.map((f) => f.name), [
+    'makeBarChart', 'helper', 'BarOpts', 'K.spare', 'backend/src/orphan.ts', 'a.ts → b.ts',
+  ]);
   for (const f of findings) {
     assert.ok(typeof f.key === 'string' && f.key.length > 0, 'each finding has a key');
     assert.ok(f.category, 'each finding has a category');
@@ -43,7 +43,7 @@ test('extractFindings normalises every category to {key, category, name, file, l
     assert.ok(f.file, 'each finding has a file');
   }
   const exportFinding = findings.find((f) => f.name === 'makeBarChart');
-  assert.equal(exportFinding.category, 'unused_exports');
+  assert.equal(exportFinding.category, 'unused-export');
   assert.equal(exportFinding.file, 'backend/src/charts/bar.ts');
   assert.equal(exportFinding.line, 42);
 });
@@ -54,9 +54,9 @@ test('extractFindings keys are stable and category-scoped (no collisions)', () =
   assert.equal(new Set(keys).size, keys.length, 'finding keys must be unique');
   // A symbol named the same in two files must not collide.
   const dup = extractFindings({
-    unused_exports: [
-      { name: 'x', file: 'a.ts', line: 1 },
-      { name: 'x', file: 'b.ts', line: 1 },
+    findings: [
+      finding('unused-export', 'a.ts', 1, { export_name: 'x' }),
+      finding('unused-export', 'b.ts', 1, { export_name: 'x' }),
     ],
   });
   assert.equal(new Set(dup.map((f) => f.key)).size, 2);
@@ -84,7 +84,7 @@ test('diffFindings on a full baseline yields nothing (no spam on first run)', ()
 
 test('buildIssueTitle names the rule, symbol, and shortened path', () => {
   const finding = {
-    category: 'unused_exports',
+    category: 'unused-export',
     name: 'makeBarChart',
     file: 'backend/src/charts/bar.ts',
     line: 42,
@@ -98,7 +98,7 @@ test('buildIssueTitle names the rule, symbol, and shortened path', () => {
 
 test('buildIssueBody embeds an exact blob URL with file:line and the rule name', () => {
   const finding = {
-    category: 'unused_exports',
+    category: 'unused-export',
     name: 'makeBarChart',
     file: 'backend/src/charts/bar.ts',
     line: 42,
@@ -120,7 +120,7 @@ test('buildIssueBody embeds an exact blob URL with file:line and the rule name',
 
 test('buildIssueBody handles a finding without a line number (unused file)', () => {
   const finding = {
-    category: 'unused_file',
+    category: 'unused-file',
     name: 'backend/src/orphan.ts',
     file: 'backend/src/orphan.ts',
     line: null,

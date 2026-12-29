@@ -113,6 +113,12 @@ router.post('/register', registerRateLimiter, async (req, res, next) => {
       res.status(403).json({ error: 'Invite is invalid or expired' });
       return;
     }
+    // The app is on the open internet: past the first account, only someone
+    // already in it can let another person in.
+    if (!invite && userCount > 0) {
+      res.status(403).json({ error: 'You need an invite to create an account' });
+      return;
+    }
 
     const passwordData = await hashPassword(password);
     let createdUser!: User;

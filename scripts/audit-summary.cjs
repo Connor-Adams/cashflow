@@ -3,6 +3,7 @@
  * Builds a concise Markdown summary of the code-audit results for posting as a
  * pull-request comment. Sources:
  *   - reports/fallow-deadcode.json  (`fallow dead-code --format json`)
+ *   - reports/fallow-architecture.json (`fallow architecture --format json`)
  *   - reports/fallow-health.json    (`fallow health --format json`)
  *   - reports/jscpd/jscpd-report.json (`jscpd --reporters json`)
  *
@@ -13,6 +14,7 @@ const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
 const DEADCODE_JSON = path.join(ROOT, 'reports', 'fallow-deadcode.json');
+const ARCHITECTURE_JSON = path.join(ROOT, 'reports', 'fallow-architecture.json');
 const HEALTH_JSON = path.join(ROOT, 'reports', 'fallow-health.json');
 const JSCPD_JSON = path.join(ROOT, 'reports', 'jscpd', 'jscpd-report.json');
 
@@ -54,24 +56,25 @@ function deadcodeRows(summary) {
   return rows;
 }
 
-function renderUnusedFiles(files) {
-  if (!files || files.length === 0) return '';
-  const list = files.map((f) => `- \`${f.path}\``).join('\n');
+function renderUnusedFiles(findings) {
+  const files = (findings || []).filter((f) => f.rule === 'unused-file');
+  if (files.length === 0) return '';
+  const list = files.map((f) => `- \`${f.location.path}\``).join('\n');
   return `\n\n<details><summary>Unused files (${files.length})</summary>\n\n${list}\n\n</details>`;
 }
 
-function summarizeDeadcode(dc) {
-  if (!dc || !dc.summary) return MISSING('fallow dead-code');
-  const rows = deadcodeRows(dc.summary);
+function summarizeDeadcode(dc, architecture) {
+  if (!dc?.summary || !architecture?.summary) return MISSING('fallow dead-code');
+  const rows = deadcodeRows({ ...dc.summary, ...architecture.summary });
   if (rows.length === 0) return '✅ **No dead code found.**';
   const table = `| Category | Count |\n| :--- | ---: |\n${rows.join('\n')}`;
-  return table + renderUnusedFiles(dc.unused_files);
+  return table + renderUnusedFiles(dc.findings);
 }
 
 function maxCyclomatic(findings) {
   let max = 0;
   for (const f of findings || []) {
-    if (f.cyclomatic > max) max = f.cyclomatic;
+    if (f.details?.cyclomatic > max) max = f.details.cyclomatic;
   }
   return max;
 }
@@ -112,6 +115,7 @@ function healthBadge(h) {
 }
 
 const deadcode = readJson(DEADCODE_JSON);
+const architecture = readJson(ARCHITECTURE_JSON);
 const health = readJson(HEALTH_JSON);
 const jscpd = readJson(JSCPD_JSON);
 
@@ -120,7 +124,7 @@ const body = `${MARKER}
 
 ### 🧹 Dead code — [fallow](https://github.com/fallow-rs/fallow)
 
-${summarizeDeadcode(deadcode)}
+${summarizeDeadcode(deadcode, architecture)}
 
 ### 🧩 Complexity — [fallow](https://github.com/fallow-rs/fallow)
 
