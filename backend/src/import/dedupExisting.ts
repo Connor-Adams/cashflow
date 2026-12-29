@@ -73,6 +73,28 @@ export function aggressiveMerchantKey(v: string | null | undefined): string {
 }
 
 /**
+ * The foreign amount the Amex PDF reader writes after a merchant, such as
+ * " [UNITED STATES DOLLAR 8.44 @ 1.3981]" (pdf/amexCommon.ts). Amex's CSV export
+ * of the same statement leaves it out. The full shape is required, so brackets in
+ * a merchant's own name are never taken for one.
+ */
+const FOREIGN_AMOUNT_NOTE = /\s\[\p{Lu}[\p{Lu} .'-]* \d+\.\d{2} @ \d+(?:\.\d+)?\]$/u;
+
+/**
+ * True when one text is the other plus a foreign amount note. Two notes are two
+ * statement lines, so when both texts have one it still counts as a difference.
+ */
+function sameMerchantBesideForeignNote(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  const [left, right] = [String(a ?? ''), String(b ?? '')];
+  if (FOREIGN_AMOUNT_NOTE.test(left) === FOREIGN_AMOUNT_NOTE.test(right)) return false;
+  const key = aggressiveMerchantKey(left.replace(FOREIGN_AMOUNT_NOTE, ''));
+  return key !== '' && key === aggressiveMerchantKey(right.replace(FOREIGN_AMOUNT_NOTE, ''));
+}
+
+/**
  * Statement narratives that carry no merchant identity — a provider's own
  * bookkeeping label for a cash movement rather than a payee. Wealthsimple's
  * brokerage-layout statements word every cash row this way, which is why the
@@ -410,6 +432,21 @@ async function findExactMatch(args: DedupArgs): Promise<DedupOutcome> {
   return { kind: 'no-match' };
 }
 
+/** The row whose merchant is the incoming one, give or take how each file writes it. */
+function findMerchantDrift(
+  rows: Transaction[],
+  incomingMerchantRaw: string | undefined,
+): Transaction | undefined {
+  const incomingKey = aggressiveMerchantKey(incomingMerchantRaw);
+  return (
+    rows.find(
+      (row) =>
+        aggressiveMerchantKey(row.merchantRaw) === incomingKey ||
+        aggressiveMerchantKey(row.merchantClean) === incomingKey,
+    ) ?? rows.find((row) => sameMerchantBesideForeignNote(row.merchantRaw, incomingMerchantRaw))
+  );
+}
+
 async function findFuzzyMatch(args: DedupArgs): Promise<DedupOutcome> {
   const incomingRef = normalizeRef(args.sourceReference);
   const incomingIdentity = {
@@ -466,13 +503,13 @@ async function findFuzzyMatch(args: DedupArgs): Promise<DedupOutcome> {
   // aggressive normalization (lowercase + strip all non-alphanumerics) --
   // equals the incoming merchant's. Same date+amount+currency keeps this tight;
   // the aggressive key keeps genuinely-different merchants apart.
+  // Failing that, a row that differs only by an Amex foreign amount note.
   if (
     args.incomingStatus === 'posted' &&
     args.incomingDate &&
     typeof args.incomingAmount === 'number'
   ) {
-    const incomingKey = aggressiveMerchantKey(args.incomingMerchantRaw);
-    if (incomingKey !== '') {
+    if (aggressiveMerchantKey(args.incomingMerchantRaw) !== '') {
       const driftWhere: Record<string, unknown> = {
         accountId: args.accountId,
         status: 'posted',
@@ -489,11 +526,9 @@ async function findFuzzyMatch(args: DedupArgs): Promise<DedupOutcome> {
           transaction: args.t,
         }),
       );
-      const driftMatch = driftCandidates.find(
-        (row) =>
-          Number(row.amount) === args.incomingAmount &&
-          (aggressiveMerchantKey(row.merchantRaw) === incomingKey ||
-            aggressiveMerchantKey(row.merchantClean) === incomingKey),
+      const driftMatch = findMerchantDrift(
+        driftCandidates.filter((row) => Number(row.amount) === args.incomingAmount),
+        args.incomingMerchantRaw,
       );
       if (driftMatch) {
         // Keep this tier minimal: do NOT backfill source_reference here. Treat

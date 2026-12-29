@@ -10,7 +10,13 @@ import {
 } from '../models';
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { loadAllRules } from './applyRules';
-import { DROPPED_REPEATS_NOTE, ROWS_REMOVED_NOTE, findDroppedRepeats } from './droppedRepeats';
+import {
+  DROPPED_REPEATS_NOTE,
+  NEW_HOLDINGS_NOTE,
+  ROWS_REMOVED_NOTE,
+  findDroppedRepeats,
+  findNewHoldings,
+} from './droppedRepeats';
 import {
   findPriorImports,
   importedElsewhereWarnings,
@@ -435,8 +441,9 @@ type RemainingRows = {
   /** Rows left out because the first import dealt with them. They count as skipped. */
   leftOut: number;
   /**
-   * The most rows this import can add, when an earlier one stored the rest of the
-   * file. Finding more means some of those were removed since.
+   * The most cash and investment rows this import can add, when an earlier one
+   * stored the rest of the file. Finding more means some of those were removed
+   * since. Holdings are not counted: which ones are new is known.
    */
   atMost?: number;
   rowScope?: 'repeats';
@@ -448,8 +455,8 @@ class RowsRemovedSinceImport extends Error {}
 /**
  * What is left to import of a statement: all of it the first time or when the
  * parser now reads more of it, only the repeat charges an earlier import dropped
- * after that, or null when there is nothing. A bank feed has no file to upload
- * again, so it has no repeats.
+ * and the holdings it did not read after that, or null when there is nothing. A
+ * bank feed has no file to upload again, so it has neither.
  */
 async function remainingRows(
   statement: StatementPreview,
@@ -463,22 +470,31 @@ async function remainingRows(
   const covered = onlyDroppedRepeats || isAlreadyFullyImported(prior, statement);
   if (isFeed) return covered ? null : wholeFile;
   const repeats = await findDroppedRepeats(accountId, statement.transactions, droppableRepeats);
+  const { holdings, notReadBefore } = await findNewHoldings(accountId, statement.holdings, prior.id);
   if (!covered) {
+    const newHoldingsOnly = {
+      preview: { ...wholeFile.preview, holdings },
+      leftOut: statement.holdings.length - holdings.length,
+    };
     // An import that stored nothing proves nothing about what is in the ledger.
-    if ((prior.rowCount ?? 0) === 0) return wholeFile;
-    const newlyRead = parsedRowCount(statement) - rowsSeen(prior);
-    return { ...wholeFile, atMost: newlyRead + repeats.missing };
+    if ((prior.rowCount ?? 0) === 0) return newHoldingsOnly;
+    const newlyRead = parsedRowCount(statement) - rowsSeen(prior) - notReadBefore;
+    return { ...newHoldingsOnly, atMost: Math.max(0, newlyRead) + repeats.missing };
   }
-  if (repeats.missing === 0) return null;
+  if (repeats.missing === 0 && holdings.length === 0) return null;
+  const notes = [
+    ...(repeats.missing > 0 ? [DROPPED_REPEATS_NOTE] : []),
+    ...(holdings.length > 0 ? [NEW_HOLDINGS_NOTE] : []),
+  ];
   return {
     preview: {
       ...statement,
       transactions: repeats.rows,
       investmentActivities: [],
-      holdings: [],
-      warnings: [...statement.warnings, DROPPED_REPEATS_NOTE],
+      holdings,
+      warnings: [...statement.warnings, ...notes],
     },
-    leftOut: parsedRowCount(statement) - repeats.rows.length,
+    leftOut: parsedRowCount(statement) - repeats.rows.length - holdings.length,
     rowScope: 'repeats',
   };
 }
@@ -489,7 +505,7 @@ async function remainingRows(
  * A file imported before can still have rows to add, when the parser has learned
  * to read more of it. Those are added only if every other row is still there: a
  * row missing from the ledger may have been removed on purpose, and nothing says
- * which of the missing ones that is.
+ * which of the missing ones that is. Holdings are the exception (findNewHoldings).
  */
 export async function commitStatementImport(
   statement: StatementPreview,
@@ -877,7 +893,7 @@ async function importRemainingRows(
 
     const inserted =
       insertedTransactions + insertedInvestmentActivities + insertedHoldings;
-    if (remaining.atMost != null && inserted > remaining.atMost) {
+    if (remaining.atMost != null && inserted - insertedHoldings > remaining.atMost) {
       throw new RowsRemovedSinceImport();
     }
     const baseStatus =

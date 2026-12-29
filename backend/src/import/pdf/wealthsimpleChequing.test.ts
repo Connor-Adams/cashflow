@@ -174,3 +174,105 @@ test('WS chequing: a dated line it cannot read is reported, not skipped', () => 
     JSON.stringify(r.parseErrors),
   );
 });
+
+// ─── layout variants (all values below are made up) ──────────────────────────
+
+/** A statement with the given title, split account number and balances. */
+function variant(title: string, opening: string, closing: string, currency = 'CAD'): PdfLine[] {
+  return [
+    mk(title),
+    mk('Wealthsimple    Nov 1 - Nov 30, 2027'),
+    mk(' Sam Sample'),
+    mk(' Account number:   1 1000222'),
+    mk('NOV 1 BALANCE             NOV 30 BALANCE'),
+    mk(` ${opening}       ${closing}`),
+    mk(` DATE   POSTED DATE   DESCRIPTION   AMOUNT (${currency})   BALANCE (${currency})`),
+  ];
+}
+
+test('WS chequing: a month split by a kerning gap still parses', () => {
+  // Every November row prints "2027-1 1-…", so the whole month was lost.
+  const r = wealthsimpleChequingParser.parse(
+    [
+      ...variant('Chequing monthly statement', '$100.00', '$1,250.00'),
+      mk('2027-1 1-04   2027-1 1-05   Direct deposit from Example Employer   $1,200.00   $1,300.00'),
+      mk('2027-1 1-1 1   2027-1 1-12   Corner Shop   –$50.00   $1,250.00'),
+    ],
+    { defaultCurrency: 'CAD' },
+  );
+  assert.deepEqual(r.parseErrors, []);
+  assert.deepEqual(
+    r.transactions.map((t) => [t.date, t.merchantRaw, t.amount]),
+    [
+      ['2027-11-04', 'Direct deposit from Example Employer', 1200],
+      ['2027-11-11', 'Corner Shop', -50],
+    ],
+  );
+});
+
+test('WS chequing: one amount split in both its dollars and its cents parses', () => {
+  const r = wealthsimpleChequingParser.parse(
+    [
+      ...variant('Chequing monthly statement', '$3,000.00', '$2,1 1 1.1 1'),
+      mk('2027-11-02   2027-11-02   Corner Shop   –$88.89   $2,91 1.1 1'),
+      mk('2027-11-03   2027-11-03   Corner Shop   –$800.00   $2,1 1 1.1 1'),
+    ],
+    { defaultCurrency: 'CAD' },
+  );
+  assert.deepEqual(r.parseErrors, []);
+  assert.deepEqual(r.transactions.map((t) => t.amount), [-88.89, -800]);
+  assert.deepEqual(r.statementBalances, { opening: 3000, closing: 2111.11 });
+});
+
+test('WS chequing: an account number split by a kerning gap is read whole', () => {
+  const r = wealthsimpleChequingParser.parse(variant('Chequing monthly statement', '$0.00', '$0.00'), {
+    defaultCurrency: 'CAD',
+  });
+  assert.equal(r.header.accountSuffix, '0222');
+});
+
+for (const title of [
+  'Business chequing monthly statement',
+  'Cash monthly statement',
+  'USD savings monthly statement',
+  'USD chequing monthly statement',
+]) {
+  test(`WS chequing: sniffs the "${title}" title`, () => {
+    assert.equal(wealthsimpleChequingParser.sniff(variant(title, '$0.00', '$0.00')), true);
+  });
+}
+
+test('WS chequing: the older "($CAD)" column heading gives the currency', () => {
+  const r = wealthsimpleChequingParser.parse(variant('Cash monthly statement', '$0.00', '$0.00', '$CAD'), {
+    defaultCurrency: 'USD',
+  });
+  assert.equal(r.header.currency, 'CAD');
+});
+
+test('WS chequing: a USD statement never carries the CAD chequing label', () => {
+  // The label picks the account when the account id is unknown, so a shared one
+  // would put US dollars on the Canadian chequing account.
+  const usd = wealthsimpleChequingParser.parse(
+    [
+      ...variant('USD chequing monthly statement', '$10.00', '$12.50', 'USD'),
+      mk('2027-1 1-30   2027-1 1-30   Interest earned   $2.50   $12.50'),
+    ],
+    { defaultCurrency: 'CAD' },
+  );
+  assert.equal(usd.header.productLabel, 'Wealthsimple USD');
+  assert.equal(usd.header.currency, 'USD');
+  assert.equal(usd.transactions[0].currency, 'USD');
+  const cad = wealthsimpleChequingParser.parse(variant('Chequing monthly statement', '$0.00', '$0.00'), {
+    defaultCurrency: 'CAD',
+  });
+  assert.equal(cad.header.productLabel, 'Wealthsimple Chequing');
+});
+
+test('WS chequing: a statement that prints no account number is refused', () => {
+  // Older USD savings statements print none. An empty key would be stored as the
+  // account's number.
+  const lines = variant('USD savings monthly statement', '$0.00', '$0.00', 'USD').filter(
+    (l) => !l.text.includes('Account number'),
+  );
+  assert.throws(() => wealthsimpleChequingParser.parse(lines, { defaultCurrency: 'CAD' }), /account number/);
+});

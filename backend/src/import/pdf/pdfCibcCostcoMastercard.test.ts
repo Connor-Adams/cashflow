@@ -370,3 +370,89 @@ test('parse() returns a PdfStatementHeader — bundle/processor account match ne
   assert.equal(out.header.periodStart, '2025-12-13');
   assert.equal(out.header.periodEnd, '2026-01-12');
 });
+
+// ─── The bill on page 1 (made-up values in the real layout) ──────────────────
+
+const bill = (opts: { previous: string; total: string; due: PdfLine[] }): PdfLine[] => [
+  ...SYN_HEADER,
+  mkSyn(` Previous balance   ${opts.previous}`),
+  mkSyn('Payments   $0.00'),
+  mkSyn(` Total balance   =   ${opts.total}`),
+  mkSyn(' Your payment due this month'),
+  ...opts.due,
+];
+const parseLines = (lines: PdfLine[]) => cibcCostcoMastercardParser.parse(lines, { defaultCurrency: 'CAD' });
+const chargeOf = (amount: string) => [
+  mkSyn('Your new charges and credits', 2),
+  mkSyn(`Dec 13   Dec 15   CORNER SHOP   ON   Retail and Grocery   ${amount}`, 2),
+];
+
+test('the bill: balance, minimum payment and due date come from page 1', () => {
+  const out = parseLines([
+    ...bill({
+      previous: '$20.00',
+      total: '$1,020.00',
+      due: [
+        mkSyn('Minimum Payment                                 $10.00'),
+        mkSyn(' Please pay this amount by   Feb 02, 2026'),
+      ],
+    }),
+    ...chargeOf('1,000.00'),
+  ]);
+  assert.deepEqual(out.parseErrors, []);
+  assert.equal(out.header?.statementBalance, 1020);
+  assert.equal(out.header?.minimumPayment, 10);
+  assert.equal(out.header?.paymentDueDate, '2026-02-02');
+  assert.deepEqual(out.statementBalances, { opening: 20, closing: 1020 });
+});
+
+test('the bill: a CR balance is money the card owes back', () => {
+  const out = parseLines([
+    ...bill({ previous: '$15.00 CR', total: '$5.00 CR', due: [mkSyn('Minimum Payment   $0.00')] }),
+    ...chargeOf('10.00'),
+  ]);
+  assert.deepEqual(out.parseErrors, []);
+  assert.equal(out.header?.statementBalance, -5);
+  assert.deepEqual(out.statementBalances, { opening: -15, closing: -5 });
+});
+
+test('the bill: a past-due account owes the past-due part plus the remainder', () => {
+  const out = parseLines([
+    ...bill({
+      previous: '$20.00',
+      total: '$30.00',
+      due: [
+        mkSyn(' 1.   Minimum Payment past due                 Earned on net card purchases   +   1.00'),
+        mkSyn('$10.00'),
+        mkSyn(' Please pay this amount   immediately'),
+        mkSyn('+   $12.50'),
+        mkSyn(' Please pay this amount by   Feb 02, 2026'),
+        mkSyn('Total Minimum Payment due   =   $22.50'),
+      ],
+    }),
+    ...chargeOf('10.00'),
+  ]);
+  assert.equal(out.header?.minimumPayment, 22.5);
+  assert.equal(out.header?.paymentDueDate, '2026-02-02');
+});
+
+test('an interest reversal has no rate column and stays out of the printed interest total', () => {
+  const out = parseLines([
+    ...bill({ previous: '$20.00', total: '$20.40', due: [] }),
+    mkSyn('Your interest', 2),
+    mkSyn(' Jan 12   Jan 12   REGULAR PURCHASES   20.75%   0.50', 2),
+    mkSyn('Dec 12   Dec 13   INTEREST REVERSAL   -0.10***', 2),
+    mkSyn(' Total interest this period   $0.50', 2),
+  ]);
+  assert.deepEqual(out.parseErrors, []);
+  assert.deepEqual(out.warnings, []);
+  assert.deepEqual(out.transactions.map((t) => [t.date, t.merchantRaw, t.amount]), [
+    ['2026-01-12', 'REGULAR PURCHASES', -0.5],
+    ['2025-12-12', 'INTEREST REVERSAL', 0.1],
+  ]);
+});
+
+test('rows that do not reach the printed total balance block the import', () => {
+  const out = parseLines([...bill({ previous: '$20.00', total: '$1,020.00', due: [] }), ...chargeOf('100.00')]);
+  assert.ok(out.parseErrors.some((e) => e.blocking), JSON.stringify(out.parseErrors));
+});

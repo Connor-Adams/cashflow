@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { inferProfileId } from './inferProfile';
+import { mapCsvRow } from './mapRow';
 
 test('inferProfileId picks generic_simple for ISO bank CSV', () => {
   const headers = ['Date', 'Description', 'Amount'];
@@ -86,4 +87,60 @@ test('inferProfileId defaults to rbc for RBC headers without an Account Type col
   const headers = ['Transaction Date', 'Description 1', 'Description 2', 'CAD$'];
   const rows = [{ 'Transaction Date': '5/15/2026', 'Description 1': 'X', 'Description 2': '', 'CAD$': '-1.00' }];
   assert.equal(inferProfileId(headers, rows, 'CAD'), 'rbc');
+});
+
+// The two layouts Amex Canada exports: with and without "additional details".
+// Charges are printed positive, everything that lowers the balance negative.
+const AMEX_LAYOUTS = {
+  detailed: [
+    'Date', 'Date Processed', 'Description', 'Amount', 'Foreign Spend Amount',
+    'Commission', 'Exchange Rate', 'Additional Information', 'Merchant', 'Address',
+    'City / Province', 'Postal Code', 'Country', 'Reference',
+  ],
+  short: ['Date', 'Date Processed', 'Description', 'Amount'],
+};
+
+const AMEX_ROWS: Array<{ what: string; Description: string; Amount: string; stored: number }> = [
+  { what: 'charge', Description: 'CORNER CAFE TESTVILLE', Amount: '4.50', stored: -4.5 },
+  { what: 'charge over 1,000', Description: 'BIG STORE TESTVILLE', Amount: '1,234.56', stored: -1234.56 },
+  { what: 'charge worded like a credit', Description: 'DEPOSIT GRAND HOTEL', Amount: '80.00', stored: -80 },
+  { what: 'refund named after the shop', Description: 'BIG STORE TESTVILLE', Amount: '-30.00', stored: 30 },
+  { what: 'credit', Description: 'MEMBERSHIP FEE CREDIT', Amount: '-12.00', stored: 12 },
+  { what: 'payment', Description: 'PAYMENT RECEIVED - THANK YOU', Amount: '-500.00', stored: 500 },
+];
+
+function amexRow(headers: string[], cells: Record<string, string>): Record<string, string> {
+  return {
+    ...Object.fromEntries(headers.map((h) => [h, ''])),
+    Date: '15 Jan 2025',
+    'Date Processed': '16 Jan 2025',
+    ...cells,
+  };
+}
+
+for (const [layout, headers] of Object.entries(AMEX_LAYOUTS)) {
+  const records = AMEX_ROWS.map(({ Description, Amount }) =>
+    amexRow(headers, { Description, Amount }),
+  );
+
+  test(`inferProfileId picks generic_amex for the ${layout} Amex Canada export`, () => {
+    assert.equal(inferProfileId(headers, records, 'CAD'), 'generic_amex');
+    assert.equal(inferProfileId(headers, [], 'CAD'), 'generic_amex', 'with no rows to sample');
+  });
+
+  test(`the ${layout} Amex Canada export stores charges negative and credits positive`, () => {
+    const profileId = inferProfileId(headers, records, 'CAD');
+    for (const [i, { what, stored }] of AMEX_ROWS.entries()) {
+      const mapped = mapCsvRow(records[i], headers, profileId, 'CAD');
+      assert.ok('value' in mapped, what);
+      assert.equal(mapped.value.amount, stored, what);
+      assert.equal(mapped.value.date, '2025-01-15', what);
+    }
+  });
+}
+
+test('inferProfileId needs the whole Amex layout, not just a processing date', () => {
+  const headers = ['Date', 'Date Processed', 'Details', 'Amount'];
+  const rows = [{ Date: '2025-01-15', 'Date Processed': '2025-01-16', Details: 'Coffee', Amount: '-4.50' }];
+  assert.equal(inferProfileId(headers, rows, 'CAD'), 'generic_simple');
 });

@@ -101,7 +101,8 @@ export async function owedBalance(
     lastTxnDate,
   );
   if (source === 'statement') {
-    return { balance: Math.abs(Number(profile!.statementBalance)), balanceSource: 'statement' };
+    // Stored as owed, so a negative one is a card in credit: nothing to pay.
+    return { balance: Math.max(0, Number(profile!.statementBalance)), balanceSource: 'statement' };
   }
   return { balance: await currentOwed(account, asOf, fxLookup), balanceSource: 'live' };
 }

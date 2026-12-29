@@ -2,6 +2,15 @@ import type { PdfLine, PdfParser, PdfParseResult, PdfStatementHeader } from './t
 import type { TxnType } from '../enrichment/types';
 import { normalizeMerchant } from '../normalizeMerchant';
 import { MONTHS_SHORT, monthDayToIso, toIso, type Period } from './dateHelpers';
+import { cardReconciliationErrors } from './cardReconciliation';
+import { joinSplitDigits, joinSplitMonthDay } from './splitDigits';
+
+/**
+ * Wealthsimple credit card statement. Two page headers over one layout:
+ *
+ *   "Credit card statement" + "dddd dd** **** dddd"        to September 2026
+ *   "October statement"     + "Primary: **** **** **** dddd"  from October 2026
+ */
 
 // "Apr 15 — May 14, 2026"  (em/en dash). Start month/day, end month/day/year.
 const PERIOD_RE =
@@ -25,34 +34,45 @@ function parsePeriod(lines: PdfLine[]): Period {
   throw new Error('WS credit card: could not parse statement period');
 }
 
+const MONTH_TITLE_RE = /^[A-Z][a-z]+ statement$/;
+const MASKED_CARD_RE = /\b\d{4}\s+\d{2}\*{2}\s+\*{4}\s+(\d{4})\b/;
+const PRIMARY_CARD_RE = /^\s*Primary:\s*\*{4}\s+\*{4}\s+\*{4}\s+(\d{4})\b/;
+
 function parseLast4(lines: PdfLine[]): string {
   for (const l of lines) {
-    const m = /\b\d{4}\s+\d{2}\*{2}\s+\*{4}\s+(\d{4})\b/.exec(l.text);
+    const m = MASKED_CARD_RE.exec(l.text);
     if (m) return m[1];
   }
-  throw new Error('WS credit card: could not parse card last-4');
+  // A card replaced during the period prints one line per number, oldest first.
+  const cards = lines.map((l) => PRIMARY_CARD_RE.exec(l.text)?.[1]).filter((c) => c !== undefined);
+  const newest = cards.at(-1);
+  if (newest === undefined) throw new Error('WS credit card: could not parse card last-4');
+  return newest;
 }
 
-// "$1,234.56" → 1234.56; null when no money token present.
-function parseSummaryMoney(lines: PdfLine[], label: RegExp): number | null {
+/** Amount printed after `label`; negative when printed with a minus. Null when absent. */
+function parseSummaryMoney(lines: PdfLine[], label: string): number | null {
+  const re = new RegExp(String.raw`\b${label}\s+([–-]?)\$([\d,]+\.\d{2})`);
   for (const l of lines) {
-    const m = label.exec(l.text);
-    if (m) {
-      const n = Number(m[1].replace(/[,\s]/g, ''));
-      return Number.isFinite(n) ? n : null;
-    }
+    const m = re.exec(joinSplitDigits(l.text));
+    if (!m) continue;
+    const amount = Number(m[2].replace(/,/g, ''));
+    return m[1] === '' ? amount : -amount;
   }
   return null;
 }
 
-// "Jun 11, 2026" → "2026-06-11"; null when missing/unparseable.
-function parseSummaryDate(lines: PdfLine[], label: RegExp): string | null {
-  for (const l of lines) {
-    const m = label.exec(l.text);
-    if (!m) continue;
-    const month = MONTHS_SHORT[m[1]];
-    if (month === undefined) return null;
-    return toIso(Number(m[3]), month, Number(m[2]));
+const DUE_DATE_RE = /\b([A-Z][a-z]{2})\s+(\d{1,2}),\s+(\d{4})\b/;
+
+/** "PAYMENT DUE DATE" heads a column, with "Jun 11, 2026" on the line below. */
+function parseDueDate(lines: PdfLine[]): string | null {
+  for (const [i, l] of lines.entries()) {
+    if (!/payment due date/i.test(l.text)) continue;
+    for (const candidate of lines.slice(i, i + 2)) {
+      const m = DUE_DATE_RE.exec(joinSplitMonthDay(candidate.text));
+      const month = m ? MONTHS_SHORT[m[1]] : undefined;
+      if (m && month !== undefined) return toIso(Number(m[3]), month, Number(m[2]));
+    }
   }
   return null;
 }
@@ -66,9 +86,9 @@ export function parseWsCreditCardHeader(lines: PdfLine[]): PdfStatementHeader {
     periodStart: period.start,
     periodEnd: period.end,
     currency: 'CAD',
-    statementBalance: parseSummaryMoney(lines, /New balance\s+\$?([\d,]+\.\d{2})/),
-    minimumPayment: parseSummaryMoney(lines, /Minimum payment\s+\$?([\d,]+\.\d{2})/),
-    paymentDueDate: parseSummaryDate(lines, /Payment due date\s+([A-Z][a-z]{2})\s+(\d{1,2}),\s+(\d{4})/),
+    statementBalance: parseSummaryMoney(lines, 'New balance'),
+    minimumPayment: parseSummaryMoney(lines, 'Minimum payment'),
+    paymentDueDate: parseDueDate(lines),
   };
 }
 
@@ -104,14 +124,10 @@ export const wealthsimpleCreditCardParser: PdfParser = {
   id: 'wealthsimple_credit_card',
   label: 'Wealthsimple Credit Card',
   sniff: (lines) => {
-    let cc = false;
-    let ws = false;
-    for (const l of lines) {
-      if (l.text.includes('Credit card statement')) cc = true;
-      if (/Wealthsimple/.test(l.text)) ws = true;
-      if (cc && ws) return true;
-    }
-    return false;
+    const has = (re: RegExp): boolean => lines.some((l) => re.test(l.text.trim()));
+    if (!has(/Wealthsimple/)) return false;
+    // The month-only title says nothing about a card, so it needs one printed.
+    return has(/Credit card statement/) || (has(MONTH_TITLE_RE) && has(PRIMARY_CARD_RE));
   },
   parse: (lines, ctx): PdfParseResult => {
     const header = parseWsCreditCardHeader(lines);
@@ -126,6 +142,9 @@ export const wealthsimpleCreditCardParser: PdfParser = {
       const cols = l.text.trim().split(/\s{2,}/).map((c) => c.trim()).filter(Boolean);
       // A data row starts with two "Mon DD" date columns.
       if (cols.length < 4) continue;
+      // "Oct 1 1" would otherwise read as the 1st.
+      cols[0] = joinSplitMonthDay(cols[0]);
+      cols[1] = joinSplitMonthDay(cols[1]);
       if (!MONTH_DAY_RE.test(cols[0]) || !MONTH_DAY_RE.test(cols[1])) continue;
       if (!TYPE_RE.test(cols[2])) continue;
       idx += 1;
@@ -160,16 +179,12 @@ export const wealthsimpleCreditCardParser: PdfParser = {
       }
     }
 
-    const purchasesTotal = (() => {
-      for (const l of lines) {
-        // Bug 2 fix: allow spaces inside the dollar figure (pdfjs space artifacts).
-        const m = /Purchases\s+\$([\d,\s]+\.\d{2})/.exec(l.text);
-        if (m) return Number(m[1].replace(/[,\s]/g, ''));
-      }
-      return null;
-    })();
-    if (purchasesTotal != null) {
-      if (Math.abs(parsedPurchases - purchasesTotal) > 0.01) {
+    const opening = parseSummaryMoney(lines, 'Previous balance');
+    const closing = header.statementBalance ?? null;
+    parseErrors.push(...cardReconciliationErrors(opening, closing, transactions));
+    if (opening === null || closing === null) {
+      const purchasesTotal = parseSummaryMoney(lines, 'Purchases');
+      if (purchasesTotal !== null && Math.abs(parsedPurchases - purchasesTotal) > 0.01) {
         warnings.push(
           `Purchases total mismatch: parsed ${parsedPurchases.toFixed(2)} vs statement ${purchasesTotal.toFixed(2)}`,
         );
@@ -179,9 +194,7 @@ export const wealthsimpleCreditCardParser: PdfParser = {
     return {
       transactions,
       header,
-      ...(header.statementBalance != null
-        ? { statementBalances: { opening: null, closing: header.statementBalance } }
-        : {}),
+      ...(closing !== null ? { statementBalances: { opening, closing } } : {}),
       warnings,
       parseErrors,
     };

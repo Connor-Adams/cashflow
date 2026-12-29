@@ -1,5 +1,6 @@
 import type { PdfLine, PdfParser, PdfParseResult, PdfStatementHeader, StatementParseError } from './types';
 import { normalizeMerchant } from '../normalizeMerchant';
+import { cardReconciliationErrors } from './cardReconciliation';
 import { MONTHS_SHORT, parseLongDate, parseMoney, toIso, type Period } from './dateHelpers';
 
 /**
@@ -9,6 +10,7 @@ import { MONTHS_SHORT, parseLongDate, parseMoney, toIso, type Period } from './d
  *   Title:   "Signature® RBC Rewards® Visa‡"  (or other Visa product title)
  *   Account: "CONNOR ADAMS 4510 15** **** 5234"  (last 4 = account suffix)
  *   Period:  "STATEMENT FROM NOV 08 TO DEC 8, 2025"
+ *            "STATEMENT FROM DEC 14, 2026 TO JAN 11, 2027" across a year end
  *   Header:  "TRANSACTION DATE POSTING DATE ACTIVITY DESCRIPTION AMOUNT ($)"
  *
  * Row format (1-2 lines per txn):
@@ -25,7 +27,13 @@ import { MONTHS_SHORT, parseLongDate, parseMoney, toIso, type Period } from './d
  */
 
 const ACCOUNT_RE = /(45\d{2})\s+15\*{2}\s+\*{4}\s+(\d{4})/;
-const PERIOD_RE = /STATEMENT FROM\s+([A-Z]{3}\s+\d{1,2})\s+TO\s+([A-Z]{3}\s+\d{1,2},\s+\d{4})/i;
+const PERIOD_RE = /STATEMENT FROM\s+([A-Z]{3}\s+\d{1,2})(?:,\s+\d{4})?\s+TO\s+([A-Z]{3}\s+\d{1,2},\s+\d{4})/i;
+// The bill. Upper and lower case matter: "Total Account Balance" is also in the
+// fine print, and "NEW BALANCE" alone heads a column of the payment slip.
+const PREVIOUS_BALANCE_RE = /\bPREVIOUS ACCOUNT BALANCE\s+(-?\$[\d,]+\.\d{2})/;
+const NEW_BALANCE_RE = /\bNEW BALANCE\s+(-?\$[\d,]+\.\d{2})/;
+const MINIMUM_RE = /\bMinimum payment\s+(-?\$[\d,]+\.\d{2})/;
+const DUE_DATE_RE = /\bPayment due date\s+([A-Z]{3}\s+\d{1,2}),\s+(\d{4})/;
 const MONEY_TOKEN_RE = /-?\$[\d,]+\.\d{2}/;
 const MONEY_TOKEN_RE_G = /-?\$[\d,]+\.\d{2}/g;
 // Statement-total reconciliation: RBC Visa prints a "purchases" subtotal near
@@ -44,6 +52,19 @@ function parseShortMonthDay(raw: string, year: number): string | null {
   const month = MONTHS_SHORT[normalizeMonth(m[1])];
   if (month === undefined) return null;
   return toIso(year, month, Number(m[2]));
+}
+
+function firstMatch(lines: PdfLine[], re: RegExp): RegExpExecArray | null {
+  for (const l of lines) {
+    const m = re.exec(l.text);
+    if (m) return m;
+  }
+  return null;
+}
+
+function parseBillMoney(lines: PdfLine[], re: RegExp): number | null {
+  const m = firstMatch(lines, re);
+  return m ? parseMoney(m[1]) : null;
 }
 
 export function parseRbcVisaHeader(lines: PdfLine[]): PdfStatementHeader {
@@ -102,13 +123,38 @@ export function parseRbcVisaHeader(lines: PdfLine[]): PdfStatementHeader {
     }
   }
 
+  const due = firstMatch(page1, DUE_DATE_RE);
   return {
     accountSuffix,
     productLabel,
     accountType: 'credit_card',
     periodStart: period.start,
     periodEnd: period.end,
+    statementBalance: parseBillMoney(page1, NEW_BALANCE_RE),
+    minimumPayment: parseBillMoney(page1, MINIMUM_RE),
+    paymentDueDate: due ? parseShortMonthDay(due[1], Number(due[2])) : null,
   };
+}
+
+const COLUMN_HEADING_RE = /ACTIVITY DESCRIPTION/;
+
+/**
+ * Page 1 prints a side panel (contact details, minimum payment, balances) to
+ * the right of the transaction table, so its text shares lines with the rows.
+ * The table ends where its "AMOUNT ($)" heading ends; keep only what starts
+ * before that.
+ */
+function withoutSidePanel(lines: PdfLine[]): PdfLine[] {
+  let tableRight = Infinity;
+  return lines.map((l) => {
+    if (!l.items) return l;
+    if (COLUMN_HEADING_RE.test(l.text)) {
+      tableRight = Math.max(...l.items.filter((i) => /DESCRIPTION|AMOUNT/.test(i.str)).map((i) => i.x + i.width));
+    }
+    const items = l.items.filter((i) => i.x < tableRight);
+    if (items.length === l.items.length) return l;
+    return { ...l, items, text: items.map((i) => i.str).join('   ') };
+  });
 }
 
 type VisaRow = { date: string; description: string; amount: number };
@@ -124,8 +170,8 @@ export function parseRbcVisaActivity(
   // at "TOTAL ACCOUNT BALANCE" or "INTEREST RATE CHART".
   let inSection = false;
   const activityLines: PdfLine[] = [];
-  for (const l of lines) {
-    if (/ACTIVITY DESCRIPTION/.test(l.text)) {
+  for (const l of withoutSidePanel(lines)) {
+    if (COLUMN_HEADING_RE.test(l.text)) {
       inSection = true;
       continue;
     }
@@ -275,9 +321,14 @@ export const rbcVisaParser: PdfParser = {
       }
     }
 
+    const opening = parseBillMoney(lines, PREVIOUS_BALANCE_RE);
+    const closing = header.statementBalance ?? null;
+    parseErrors.push(...cardReconciliationErrors(opening, closing, transactions));
+
     return {
       transactions,
       header,
+      ...(closing !== null ? { statementBalances: { opening, closing } } : {}),
       warnings,
       parseErrors,
     };

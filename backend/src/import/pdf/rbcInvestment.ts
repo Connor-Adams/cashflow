@@ -203,6 +203,11 @@ function parseInvestmentDetails(
  *   numerics:  "4,717.78  42.9500  109.844  2,299.066  98,744.88"   (line above)
  *   date row:  " Dec 23 2025   Income Reinvested"                   (line below)
  *
+ * The split can also fall the other way, with the label alone on the line below:
+ *
+ *   date row:  " Apr 23 2027      410.00  41.0000  10.000  250.000  10,250.00"
+ *   label:     "Income Reinvested"
+ *
  * Skipped row labels (consume pendingNumerics so it doesn't bleed into the
  * next real activity): Opening Balance, Closing Balance, Income Record Date
  * Holdings, "(<per-unit-detail>)".
@@ -216,11 +221,14 @@ function parseInvestmentActivity(
   let currentFund: { name: string; symbol: string } | null = null;
   let pendingNumerics: number[] = [];
 
-  for (const { text } of iterSection(
-    lines,
-    /Your investment activity with Royal Mutual Funds Inc\./i,
-    /How to reach us|Information about your account|News you can use/i,
-  )) {
+  const section = [
+    ...iterSection(
+      lines,
+      /Your investment activity with Royal Mutual Funds Inc\./i,
+      /How to reach us|Information about your account|News you can use/i,
+    ),
+  ];
+  for (const [i, { text }] of section.entries()) {
     const fundHeading = FUND_HEADING_RE.exec(text);
     if (fundHeading) {
       currentFund = { name: fundHeading[1].trim(), symbol: fundHeading[2].trim() };
@@ -232,7 +240,7 @@ function parseInvestmentActivity(
     // Drop ^ anchor on Opening/Closing Balance because they sometimes appear
     // alone ("Opening Balance") and sometimes prefixed with a date
     // ("Mar 31 2025  Closing Balance") — both must be skipped.
-    if (/Opening Balance|Closing Balance|Income Record Date Holdings/i.test(text)) {
+    if (NOT_ACTIVITY_RE.test(text)) {
       pendingNumerics = [];
       continue;
     }
@@ -253,15 +261,18 @@ function parseInvestmentActivity(
       const moneyCols = inlineMoney.length > 0 ? inlineMoney : pendingNumerics;
       pendingNumerics = [];
 
-      const labelMatch = /^([A-Za-z][A-Za-z\s/]+?)\s+(-?[\d,]+\.\d{2,8}|$)/.exec(afterDate);
-      const txLabel = labelMatch ? labelMatch[1].trim() : afterDate.split(/\s{2,}/)[0];
+      const txLabel = /[A-Za-z]/.test(afterDate)
+        ? rowLabel(afterDate)
+        : (section[i + 1]?.text ?? '');
+      if (NOT_ACTIVITY_RE.test(txLabel)) continue;
 
       // Columns per RBC: amount, unit_price, units, total_units, total_value
       const [amount, unitPrice, units] = moneyCols;
       if (amount == null) continue;
+      const activityType = classifyActivityType(txLabel, units ?? 0);
 
       activities.push({
-        activityType: classifyActivityType(txLabel),
+        activityType,
         tradeDate,
         settlementDate: null,
         description: `${txLabel} — ${currentFund.name}`,
@@ -271,9 +282,10 @@ function parseInvestmentActivity(
           assetType: 'mutual_fund',
           currency: defaultCurrency,
         },
-        quantity: Number.isFinite(units) ? units : null,
+        // The type says which way a trade went, so its units are a count.
+        quantity: Number.isFinite(units) ? (isTrade(activityType) ? Math.abs(units) : units) : null,
         price: Number.isFinite(unitPrice) ? unitPrice : null,
-        amount: Number.isFinite(amount) ? amount : null,
+        amount: Number.isFinite(amount) ? tradeAmount(activityType, amount) : null,
         fees: null,
         currency: defaultCurrency,
         sourceReference: null,
@@ -294,8 +306,29 @@ function parseInvestmentActivity(
   return activities;
 }
 
-function classifyActivityType(label: string): NormalizedInvestmentActivity['activityType'] {
+type ActivityType = NormalizedInvestmentActivity['activityType'];
+
+const NOT_ACTIVITY_RE = /Opening Balance|Closing Balance|Income Record Date Holdings/i;
+
+/** The label at the start of a row that has one, without the figures after it. */
+function rowLabel(afterDate: string): string {
+  const m = /^([A-Za-z][A-Za-z\s/]+?)\s+(-?[\d,]+\.\d{2,8}|$)/.exec(afterDate);
+  return m ? m[1].trim() : afterDate.split(/\s{2,}/)[0];
+}
+
+const isTrade = (type: ActivityType): boolean => type === 'buy' || type === 'sell';
+
+/** Cash sign of a row: a buy takes cash, a sale brings it in. */
+function tradeAmount(type: ActivityType, amount: number): number {
+  if (!isTrade(type)) return amount;
+  return type === 'buy' ? -Math.abs(amount) : Math.abs(amount);
+}
+
+function classifyActivityType(label: string, units: number): ActivityType {
   const t = label.toLowerCase();
+  // Money moved within the plan, between this fund and another one or its
+  // savings deposit. Each side prints its own row; the units say which this is.
+  if (/switch/.test(t)) return units < 0 ? 'sell' : 'buy';
   if (/reinvest/.test(t)) return 'reinvestment';
   if (/income|dividend|distribution/.test(t)) return 'dividend';
   if (/interest/.test(t)) return 'interest';

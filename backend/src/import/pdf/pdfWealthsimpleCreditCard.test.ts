@@ -186,3 +186,95 @@ test('parse emits no statement balances when the New balance line is absent', ()
   );
   assert.equal(r.statementBalances, undefined);
 });
+
+// ─── October 2026 layout, and split digits (all values below are made up) ────
+
+/** Page 1 of a statement in the layout that names the month in its title. */
+function monthlyLayout(opts: { cards?: string[]; previous?: string; balance?: string; due?: string } = {}): PdfLine[] {
+  const balance = opts.balance ?? '$250.00';
+  return [
+    mk('October statement'),
+    mk(' Wealthsimple    Sep 15 — Oct 14, 2027'),
+    ...(opts.cards ?? ['1111']).map((last4) => mk(`Primary: **** **** **** ${last4}`)),
+    mk(' SAM SAMPLE'),
+    mk('STATEMENT BAL ANCE                                      PAYMENT DUE DATE'),
+    mk(` ${balance}                  ${opts.due ?? 'Nov 05, 2027'}`),
+    mk(' Statement date   October 15, 2027          Minimum payment   $10.00'),
+    mk(' Account summary'),
+    mk(` Previous balance   ${opts.previous ?? '$100.00'}`),
+    mk(` New balance   ${balance}`),
+    mk('Activity'),
+    mk(' SAM SAMPLE • Card ending in 1111'),
+    mk(' TRANS. DATE   POSTED DATE   TYPE   DETAILS   AMOUNT ($CAD)'),
+  ];
+}
+
+test('sniff accepts the "<Month> statement" title, but only with a masked card', () => {
+  assert.equal(wealthsimpleCreditCardParser.sniff(monthlyLayout()), true);
+  assert.equal(
+    wealthsimpleCreditCardParser.sniff([mk('October statement'), mk('Wealthsimple    Oct 1 - Oct 31, 2027')]),
+    false,
+  );
+});
+
+test('the month-titled layout gives card, balance, minimum and due date', () => {
+  const h = parseWsCreditCardHeader(monthlyLayout());
+  assert.equal(h.accountSuffix, '1111');
+  assert.equal(h.periodStart, '2027-09-15');
+  assert.equal(h.periodEnd, '2027-10-14');
+  assert.equal(h.statementBalance, 250);
+  assert.equal(h.minimumPayment, 10);
+  assert.equal(h.paymentDueDate, '2027-11-05');
+});
+
+test('a replaced card prints both numbers, and the newer one identifies the account', () => {
+  assert.equal(parseWsCreditCardHeader(monthlyLayout({ cards: ['1111', '2222'] })).accountSuffix, '2222');
+});
+
+test('rows of the month-titled layout reconcile with the printed balances', () => {
+  const r = wealthsimpleCreditCardParser.parse(
+    [
+      ...monthlyLayout(),
+      mk(' Sep 14   Sep 15   Purchase   CORNER SHOP   $200.00'),
+      mk('Oct 2   Oct 3   Purchase   SHOP ABROAD                               $50.00'),
+      mk(' 35.00 USD • 1.428571 exchange rate'),
+      mk('Oct 5   Oct 5   Payment   From chequing account   –$100.00'),
+    ],
+    { defaultCurrency: 'CAD' },
+  );
+  assert.deepEqual(r.parseErrors, []);
+  assert.deepEqual(r.warnings, []);
+  assert.deepEqual(r.transactions.map((t) => [t.date, t.amount]), [
+    ['2027-09-14', -200],
+    ['2027-10-02', -50],
+    ['2027-10-05', 100],
+  ]);
+  assert.deepEqual(r.statementBalances, { opening: 100, closing: 250 });
+});
+
+test('the 11th split by a kerning gap is not read as the 1st', () => {
+  const r = wealthsimpleCreditCardParser.parse(
+    [
+      ...monthlyLayout({ previous: '$1 1.1 1', balance: '$1 1 1.1 1', due: 'Nov 1 1, 2027' }),
+      mk('Oct 1 1   Oct 1 1   Purchase   CORNER SHOP   $100.00'),
+    ],
+    { defaultCurrency: 'CAD' },
+  );
+  assert.deepEqual(r.parseErrors, []);
+  assert.equal(r.transactions[0].date, '2027-10-11');
+  assert.equal(r.header?.paymentDueDate, '2027-11-11');
+  assert.deepEqual(r.statementBalances, { opening: 11.11, closing: 111.11 });
+});
+
+test('a card in credit has a negative balance', () => {
+  const h = parseWsCreditCardHeader(monthlyLayout({ balance: '–$25.00' }));
+  assert.equal(h.statementBalance, -25);
+});
+
+test('a statement whose rows do not reach the new balance is blocked', () => {
+  const r = wealthsimpleCreditCardParser.parse(
+    [...monthlyLayout(), mk('Oct 2   Oct 3   Purchase   CORNER SHOP   $50.00')],
+    { defaultCurrency: 'CAD' },
+  );
+  assert.ok(r.parseErrors.some((e) => e.blocking), JSON.stringify(r.parseErrors));
+});

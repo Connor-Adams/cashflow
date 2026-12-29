@@ -1,6 +1,7 @@
 import type { PdfLine, PdfParser, PdfParseResult } from './types';
 import { normalizeMerchant } from '../normalizeMerchant';
-import { monthDayToIso, parseLongDate, parsePeriod, type Period } from './dateHelpers';
+import { cardReconciliationErrors } from './cardReconciliation';
+import { MONTHS_SHORT, monthDayToIso, parseLongDate, parseMoney, parsePeriod, toIso, type Period } from './dateHelpers';
 
 export type CibcCostcoHeader = {
   statementDate: string;     // YYYY-MM-DD
@@ -69,12 +70,56 @@ export function parseCibcCostcoHeader(lines: PdfLine[]): CibcCostcoHeader {
   };
 }
 
+const MONEY = String.raw`(\$[\d,]+\.\d{2}(?:\s*CR\b)?)`;
+const PREVIOUS_BALANCE_RE = new RegExp(String.raw`^\s*Previous balance\s+${MONEY}`);
+const TOTAL_BALANCE_RE = new RegExp(String.raw`^\s*Total balance\s+=\s+${MONEY}`);
+// A past-due account splits its minimum in two and prints this total of both.
+const TOTAL_MINIMUM_RE = new RegExp(String.raw`Total Minimum Payment due\s+=\s+${MONEY}`);
+const MINIMUM_RE = new RegExp(String.raw`^\s*Minimum Payment\s+${MONEY}`);
+const DUE_DATE_RE = /Please pay this amount by\s+([A-Z][a-z]{2})\s+(\d{1,2}),\s+(\d{4})/;
+
+function firstMatch(lines: PdfLine[], re: RegExp): RegExpExecArray | null {
+  for (const l of lines) {
+    const m = re.exec(l.text);
+    if (m) return m;
+  }
+  return null;
+}
+
+/** The bill on page 1. Amounts are what is owed; "CR" (card in credit) is negative. */
+function parseBill(lines: PdfLine[]): {
+  previousBalance: number | null;
+  totalBalance: number | null;
+  minimumPayment: number | null;
+  paymentDueDate: string | null;
+} {
+  const page1 = lines.filter((l) => l.page === 1);
+  const money = (re: RegExp): number | null => {
+    const m = firstMatch(page1, re);
+    return m ? parseMoney(m[1]) : null;
+  };
+  const due = firstMatch(page1, DUE_DATE_RE);
+  const dueMonth = due ? MONTHS_SHORT[due[1]] : undefined;
+  return {
+    previousBalance: money(PREVIOUS_BALANCE_RE),
+    totalBalance: money(TOTAL_BALANCE_RE),
+    minimumPayment: money(TOTAL_MINIMUM_RE) ?? money(MINIMUM_RE),
+    paymentDueDate: due && dueMonth !== undefined ? toIso(Number(due[3]), dueMonth, Number(due[2])) : null,
+  };
+}
+
 export type CibcCostcoSection = 'payments' | 'interest' | 'charges';
+
+/**
+ * "INTEREST REVERSAL   -0.10***": an adjustment row. It has no rate column, and
+ * the statement leaves it out of "Total interest this period".
+ */
+const ADJUSTMENT_AMOUNT_RE = /\*{3}$/;
 
 type ParsedAmount = { magnitude: number; isCredit: boolean };
 
 function parseRowAmount(amountStr: string): ParsedAmount {
-  const cleaned = amountStr.replace(/[$,]/g, '').trim();
+  const cleaned = amountStr.replace(/[$,*]/g, '').trim();
   const crMatch = /^(-?)([\d.]+)\s*CR$/i.exec(cleaned);
   if (crMatch) return { magnitude: Number(crMatch[2]), isCredit: true };
   const n = Number(cleaned);
@@ -106,13 +151,14 @@ export function parseCibcCostcoRow(
 ): { date: string; merchantRaw: string; amount: number } {
   const line = rawLine.replace(/^\s+|\s+$/g, '');
   const cols = line.split(/\s{2,}/).map((c) => c.trim()).filter((c) => c.length > 0);
-  const minCols = section === 'payments' ? 3 : 5;
+  const hasExtraColumn = section !== 'payments' && !ADJUSTMENT_AMOUNT_RE.test(line);
+  const minCols = section === 'payments' ? 3 : hasExtraColumn ? 5 : 4;
   if (cols.length < minCols) {
     throw new Error(
       `CIBC Costco row has too few columns (need ${minCols}, got ${cols.length}) — likely a collapsed column gap: ${JSON.stringify(rawLine)}`,
     );
   }
-  const middleEnd = section === 'payments' ? cols.length - 1 : cols.length - 2;
+  const middleEnd = hasExtraColumn ? cols.length - 2 : cols.length - 1;
   const merchantRaw = cols.slice(2, middleEnd).join(' ').replace(/\s*Ý\s+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!merchantRaw) {
     throw new Error(`CIBC Costco row: empty merchant after column extraction: ${JSON.stringify(rawLine)}`);
@@ -222,6 +268,7 @@ export const cibcCostcoMastercardParser: PdfParser = {
           // is the only section whose rows map to positive cashflow amounts.
           // Summing absolute values would false-alarm on any CR credit and
           // could never catch a sign-flip bug.
+          if (ADJUSTMENT_AMOUNT_RE.test(line.text.trim())) continue;
           parsedSum += sec === 'payments' ? row.amount : -row.amount;
         } catch (err) {
           parseErrors.push({ rowIndex: i + 1, message: (err as Error).message });
@@ -238,6 +285,9 @@ export const cibcCostcoMastercardParser: PdfParser = {
       }
     });
 
+    const bill = parseBill(lines);
+    parseErrors.push(...cardReconciliationErrors(bill.previousBalance, bill.totalBalance, transactions));
+
     // Both bundle entry points require `header` to resolve the account and throw
     // "produced no header for account match" without it. Map this parser's own
     // vendor header onto the shared PdfStatementHeader shape; `productLabel`
@@ -252,7 +302,13 @@ export const cibcCostcoMastercardParser: PdfParser = {
         periodStart: header.periodStart,
         periodEnd: header.periodEnd,
         currency: ctx.defaultCurrency,
+        statementBalance: bill.totalBalance,
+        minimumPayment: bill.minimumPayment,
+        paymentDueDate: bill.paymentDueDate,
       },
+      ...(bill.totalBalance !== null
+        ? { statementBalances: { opening: bill.previousBalance, closing: bill.totalBalance } }
+        : {}),
       warnings,
       parseErrors,
     };

@@ -103,13 +103,23 @@ function refineRbcProfile(
   return 'rbc';
 }
 
+/**
+ * Headers only Amex uses. They settle a tie, because generic_simple reads an Amex
+ * file just as well but with the wrong sign rule: Amex prints refunds as negative
+ * amounts, and generic_simple would store those as charges.
+ */
 function amexHeaderSignals(headers: string[]): boolean {
   const hs = headerSet(headers);
   return (
-    hs.has('charge amount') ||
-    hs.has('appears on your statement as') ||
-    hs.has('simplified details') ||
-    hs.has('extended details')
+    hasAny(
+      hs,
+      'charge amount',
+      'appears on your statement as',
+      'simplified details',
+      'extended details',
+    ) ||
+    // Amex Canada, with or without its "additional details" columns.
+    hasAll(hs, 'date', 'date processed', 'description', 'amount')
   );
 }
 

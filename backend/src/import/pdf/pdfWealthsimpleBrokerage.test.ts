@@ -53,6 +53,15 @@ test('unknown code returns null', () => {
 // Sniff + header (Task 6)
 // ---------------------------------------------------------------------------
 
+test('brokerage sniff accepts a managed account, but not fine print that mentions managed accounts', () => {
+  const brand = mk('Wealthsimple Investments Inc.');
+  assert.equal(wealthsimpleBrokerageParser.sniff([brand, mk(' MANAGED ACCOUNT')]), true);
+  assert.equal(
+    wealthsimpleBrokerageParser.sniff([brand, mk('managed accounts holding securities are protected by CIPF')]),
+    false,
+  );
+});
+
 test('brokerage sniff requires order-execution + Wealthsimple, not Questrade', () => {
   assert.equal(
     wealthsimpleBrokerageParser.sniff([
@@ -227,7 +236,7 @@ test('brokerage parses self-directed (3-qty-col) Portfolio Equities holdings', (
   assert.equal(vfv.currency, 'CAD');
 });
 
-test('brokerage parses managed (2-qty-col) holdings incl. USD currency from suffix', () => {
+test('brokerage parses managed (2-qty-col) holdings incl. a USD security valued in CAD', () => {
   const lines: PdfLine[] = [
     mk('ORDER EXECUTION ONLY ACCOUNT', 1, 798.8),
     mk(' Account No.   Owner   Statement Period', 1, 762.2),
@@ -263,11 +272,12 @@ test('brokerage parses managed (2-qty-col) holdings incl. USD currency from suff
   const cloz = holdings.find((h) => h.security.symbol === 'CLOZ')!;
   assert.equal(cloz.security.name, 'Series Portfolios - Panagram Bbb-b Clo');
   assert.equal(cloz.quantity, 0.1123);
-  assert.equal(cloz.price, 27.08);
+  assert.equal(cloz.security.currency, 'USD'); // from "$27.08 USD" suffix
+  // The heading says market value is converted: 0.1123 x 27.08 USD x 1.4438.
+  assert.equal(cloz.currency, 'CAD');
   assert.equal(cloz.marketValue, 4.39);
   assert.equal(cloz.costBasis, 4.49);
-  assert.equal(cloz.currency, 'USD'); // from "$27.08 USD" suffix
-  assert.equal(cloz.security.currency, 'USD');
+  assert.equal(cloz.price, 39.09171861); // per unit, in the row's currency
 });
 
 // ---------------------------------------------------------------------------
@@ -363,6 +373,36 @@ test('brokerage parses DIV wrapping 2 continuation lines (received-on date)', ()
   const fee = acts.find((a) => a.activityType === 'fee')!;
   assert.equal(fee.amount, -0.02); // credit 0 − debit 0.02
   assert.equal(fee.tradeDate, '2025-02-28');
+});
+
+test('brokerage reads a description that starts on the next page, and stops before future settlements', () => {
+  const lines = [
+    mk('Wealthsimple Investments Inc.', 1, 100),
+    mk('ORDER EXECUTION ONLY ACCOUNT', 1, 90),
+    mk(' HQ1TEST00CAD   Test Person   2025-02-01 - 2025-02-28', 1, 80),
+    mk(' Self-directed TFSA Account', 1, 70),
+    mk(' Activity - Current period', 2, 403.1),
+    mk(' Date   Transaction   Description   Debit ($)   Credit ($)   Balance ($)', 2, 390),
+    mk('2025-02-27   DIV   $0.00   $3.30   $8.80', 2, 60),
+    mk(' 3/6', 3, 780),
+    mk('Activity - Current period', 3, 760),
+    mk(' Date   Transaction   Description   Debit ($)   Credit ($)   Balance ($)', 3, 750),
+    mk(' ACME - Acme Widgets Inc: Cash dividend distribution, received on', 3, 740),
+    mk('2025-02-27, record date of 2025-02-10', 3, 730),
+    mk(' Transactions for Future Settlement', 3, 700),
+    mk(' Settlement Date   Transaction   Description   To be Debited ($)   To be Credited ($)', 3, 690),
+    mk(' 2025-03-03   BUY   ACME - Acme Widgets Inc: Bought 0.0300 shares (executed at   $3.30   $0.00', 3, 680),
+    mk('2025-02-28)', 3, 670),
+  ];
+  const out = wealthsimpleBrokerageParser.parse(lines, { defaultCurrency: 'CAD' });
+  assert.equal(out.investmentActivities.length, 1);
+  const [dividend] = out.investmentActivities;
+  assert.equal(dividend.security?.symbol, 'ACME');
+  assert.equal(dividend.amount, 3.3);
+  assert.equal(
+    dividend.description,
+    'ACME - Acme Widgets Inc: Cash dividend distribution, received on 2025-02-27, record date of 2025-02-10',
+  );
 });
 
 test('brokerage emits DCTFEE on a cash account as a cash transaction, not an investment fee activity', () => {
