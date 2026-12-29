@@ -2493,6 +2493,16 @@ export interface CompletenessReportDto {
   gaps: CompletenessItemDto[]
 }
 
+/** A balance at the end of `asOfYear`, which the next year's return opens on. */
+export interface CarryforwardDto {
+  id: number
+  kind: string
+  asOfYear: number
+  amount: string
+  /** Typed in from a tax document, or worked out by closing the year. */
+  source: 'entered' | 'rolled'
+}
+
 /** The personal T1 / corp T2 return as the scenario and return routes serve it. */
 export interface TaxReturnDto {
   cached: boolean

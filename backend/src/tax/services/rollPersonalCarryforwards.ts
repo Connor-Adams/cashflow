@@ -1,6 +1,7 @@
 import { D, Decimal, maxZero, sumD } from '../util/decimal';
 import { ratesFor } from '../engine/brackets';
 import { taxableCapitalGains } from '../engine/capital-gains';
+import { fhsaRoomAvailable } from '../engine/fhsa';
 import type { TaxReturn, TaxYearFacts, RateTable } from '../engine/types';
 import { persistCarryforwards } from './persistCarryforwards';
 
@@ -87,13 +88,7 @@ export function computePersonalCarryforwards(
   // CRA: next year's participation room is next year's annual limit plus this
   // year's UNUSED room, and the carry-forward is itself capped at one annual
   // limit — so the most anyone can have available is two years' worth.
-  //
-  // `carryforwards.fhsaRoom` is what was available THIS year. Zero means the roll
-  // has never run for this entity, in which case this year's room was the annual
-  // limit.
-  const roomThisYear = facts.carryforwards.fhsaRoom.greaterThan(0)
-    ? facts.carryforwards.fhsaRoom
-    : fhsaAnnualLimit;
+  const roomThisYear = fhsaRoomAvailable(facts.carryforwards, r);
   const unusedThisYear = Decimal.min(maxZero(roomThisYear.minus(fhsaUsed)), fhsaAnnualLimit);
   const fhsaRoom = Decimal.min(fhsaAnnualLimit.plus(unusedThisYear), lifetimeRemaining);
 
@@ -119,6 +114,10 @@ export async function rollPersonalCarryforwards(
   r: RateTable,
 ): Promise<RollResult> {
   const balances = computePersonalCarryforwards(ret, facts, r);
-  await persistCarryforwards(entityId, year, balances);
-  return { written: Object.entries(balances).map(([kind, amount]) => ({ kind, amount })) };
+  const written = await persistCarryforwards(entityId, year, balances);
+  return {
+    written: Object.entries(balances)
+      .filter(([kind]) => written.has(kind))
+      .map(([kind, amount]) => ({ kind, amount })),
+  };
 }

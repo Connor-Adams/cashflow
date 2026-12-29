@@ -21,7 +21,7 @@ import { pickDefaultYear } from './tax/util/defaultYear'
 const TABS = [
   { value: 'overview', label: 'Overview' },
   { value: 'personal', label: 'Personal T1' },
-  { value: 'slips', label: 'Slips' },
+  { value: 'slips', label: 'Slips & room' },
   { value: 'reconciliation', label: 'Reconciliation' },
   { value: 'classify', label: 'Classify' },
   { value: 'classified', label: 'Classified' },

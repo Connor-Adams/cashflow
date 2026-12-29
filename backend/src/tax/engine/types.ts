@@ -86,6 +86,8 @@ export type PersonalCarryforwards = {
    * annual limit — a contributor who skipped a year has two years available.
    */
   fhsaRoom: Decimal;
+  /** Set when the room is on record, so that a zero means none is left. */
+  fhsaRoomKnown?: boolean;
 };
 
 export type CorpFiscalYear = {

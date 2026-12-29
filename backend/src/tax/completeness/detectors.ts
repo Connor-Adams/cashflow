@@ -477,7 +477,34 @@ export function detectCarryforwardsNotRolled(ctx: CompletenessContext): Complete
       + 'on contributions not yet made.',
     amount: null,
     taxEstimate: null,
-    fix: { surface: 'carryforwards', label: 'Roll carryforwards forward' },
+    fix: { surface: 'carryforwards', label: 'Enter balances' },
+    references: [],
+  }];
+}
+
+/**
+ * RRSP room worked out from the imported years alone.
+ *
+ * Room builds up from a person's first job, so a roll that started from nothing
+ * understates it, and the row it leaves keeps `detectCarryforwardsNotRolled`
+ * quiet. Only for someone the figure matters to: they hold an RRSP or put money
+ * into one this year. Entering the limit clears it, even a limit of zero.
+ */
+export function detectRrspRoomNeverEntered(ctx: CompletenessContext): CompletenessItem[] {
+  if (ctx.rrspRoomEntered) return [];
+  if (!ctx.holdsRrsp && ctx.facts.rrspContribs.length === 0) return [];
+  // No balance at all for last year is the gap above; one item is enough.
+  if (!ctx.carryforwardYears.includes(ctx.year - 1)) return [];
+  return [{
+    kind: 'rrsp_room_never_entered',
+    severity: 'gap',
+    title: 'RRSP room covers only the years imported here',
+    detail:
+      'Room from earlier years is missing, so this return may allow too small a deduction. '
+      + 'Your latest notice of assessment shows your real deduction limit.',
+    amount: null,
+    taxEstimate: null,
+    fix: { surface: 'carryforwards', label: 'Enter your limit' },
     references: [],
   }];
 }
@@ -547,6 +574,7 @@ export const DETECTORS: ReadonlyArray<(ctx: CompletenessContext) => Completeness
   detectDuplicatePairs,
   detectAcbWarnings,
   detectCarryforwardsNotRolled,
+  detectRrspRoomNeverEntered,
   detectProjectedRates,
   detectUnreconciledSlips,
 ];

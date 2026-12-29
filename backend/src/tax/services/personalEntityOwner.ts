@@ -76,3 +76,18 @@ export async function resolveEntityPerson(entity: Entity): Promise<User | null> 
   }
   return User.findByPk(userId);
 }
+
+/**
+ * The personal entity filed for this user, or null when the household's personal
+ * entities are all someone else's. `resolvePersonalEntity` answers with another
+ * member's in that case, which is fine to show and not to change.
+ */
+export async function resolveOwnPersonalEntity(
+  householdId: number,
+  userId: number,
+): Promise<Entity | null> {
+  const entity = await resolvePersonalEntity(householdId, userId);
+  if (!entity) return null;
+  const person = await resolveEntityPerson(entity);
+  return person?.id === userId ? entity : null;
+}

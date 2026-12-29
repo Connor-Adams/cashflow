@@ -29,6 +29,7 @@ import {
   Transaction,
   TransactionOrderLink,
 } from '../models';
+import { resolveHouseholdToday } from '../time/householdToday';
 import {
   memberTransaction,
   seedMemberAccount,
@@ -37,7 +38,8 @@ import {
 } from '../../test/helpers/twoMemberHousehold';
 
 const MONTH = '2026-11';
-const TODAY = new Date().toISOString().slice(0, 10);
+/** The app's today. In UTC it is already tomorrow from the evening on. */
+const TODAY = resolveHouseholdToday(null);
 
 let app: Express;
 let hh: TwoMemberHousehold;

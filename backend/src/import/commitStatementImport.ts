@@ -3,13 +3,15 @@ import {
   Account,
   AccountRatePeriod,
   HoldingSnapshot,
+  type ImportHistory,
   InvestmentActivity,
   Security,
   sequelize,
 } from '../models';
 import { findSolePartnerContactId } from '../contacts/solePartner';
 import { loadAllRules } from './applyRules';
-import { findPriorImports, importedElsewhereWarnings, openImportRun } from './importRun';
+import { DROPPED_REPEATS_NOTE, findDroppedRepeats } from './droppedRepeats';
+import { findPriorImports, importedElsewhereWarnings, openImportRun, rowsSeen } from './importRun';
 import { planCashRows } from './planCashRows';
 import { normalizeSourceRef } from './normalizeSourceRef';
 import { findExistingInvestmentByFuzzyMatch } from './fuzzyDedupInvestmentActivity';
@@ -379,6 +381,13 @@ export type CommitStatementImportOptions = {
    * after seeing the refusal.
    */
   acceptUnreconciled?: boolean;
+  /**
+   * When the file was imported before, add its dropped repeats and nothing else,
+   * even if the parser now reads rows it used to miss. For a plain upload, where
+   * nobody reviews the rows first: importing the whole file would also bring back
+   * the ones the user has deleted.
+   */
+  onlyDroppedRepeats?: boolean;
 };
 
 /**
@@ -402,19 +411,42 @@ export type CommitStatementImportDeps = {
  * ones. Otherwise a parser fix could never reach an already-imported statement.
  */
 function isAlreadyFullyImported(
-  prior: { rowCount?: number | null; skippedDuplicateCount?: number | null },
+  prior: ImportHistory,
   preview: StatementPreview,
 ): boolean {
-  const inserted = prior.rowCount ?? 0;
-  if (inserted <= 0) return false;
-  const priorRowsSeen = inserted + (prior.skippedDuplicateCount ?? 0);
-  const parsedRows =
-    preview.transactions.length + preview.investmentActivities.length + preview.holdings.length;
-  return parsedRows <= priorRowsSeen;
+  return (prior.rowCount ?? 0) > 0 && parsedRowCount(preview) <= rowsSeen(prior);
+}
+
+function parsedRowCount(preview: StatementPreview): number {
+  return (
+    preview.transactions.length + preview.investmentActivities.length + preview.holdings.length
+  );
+}
+
+/**
+ * The part of an already-imported statement still worth importing: the repeat
+ * charges its first import dropped. Null when there are none. A bank feed has no
+ * file to upload again, so it never has any.
+ */
+async function droppedRepeatsOnly(
+  preview: StatementPreview,
+  accountId: number,
+  droppableRepeats: number,
+): Promise<StatementPreview | null> {
+  if (preview.sourceTier === 'provisional') return null;
+  const repeats = await findDroppedRepeats(accountId, preview.transactions, droppableRepeats);
+  if (repeats.length === 0) return null;
+  return {
+    ...preview,
+    transactions: repeats,
+    investmentActivities: [],
+    holdings: [],
+    warnings: [...preview.warnings, DROPPED_REPEATS_NOTE],
+  };
 }
 
 export async function commitStatementImport(
-  preview: StatementPreview,
+  statement: StatementPreview,
   userId: number | null,
   householdId: number | null,
   options: CommitStatementImportOptions = {},
@@ -440,6 +472,7 @@ export async function commitStatementImport(
   usedProfileId?: string;
   profileInferred?: boolean;
 }> {
+  let preview = statement;
   // Reconciliation gate FIRST — before the account lookup, before the
   // already-imported short-circuit, before any write. A statement whose
   // arithmetic does not add up must leave no trace at all: no transactions,
@@ -460,13 +493,19 @@ export async function commitStatementImport(
   if (!account) {
     throw Object.assign(new Error('Account no longer exists'), { status: 404 });
   }
-  const { here: prior, elsewhere } = await findPriorImports({
+  const { here: prior, elsewhere, droppableRepeats } = await findPriorImports({
     contentHash: preview.contentHash,
     householdId: account.householdId,
     accountId: account.id,
     statuses: ['success', 'partial'],
   });
-  if (prior && isAlreadyFullyImported(prior, preview)) {
+  const alreadyImported =
+    prior != null &&
+    (options.onlyDroppedRepeats === true || isAlreadyFullyImported(prior, preview));
+  const repeatsOnly = alreadyImported
+    ? await droppedRepeatsOnly(preview, account.id, droppableRepeats)
+    : null;
+  if (alreadyImported && !repeatsOnly) {
     // Transactions are what this short-circuit exists to suppress, and it
     // still suppresses every one of them. Rate windows are not transactions:
     // they are idempotent reference data keyed by UNIQUE(account_id,
@@ -509,6 +548,13 @@ export async function commitStatementImport(
     };
   }
 
+  // Rows left out because the first import dealt with them. They count as skipped.
+  let skippedDuplicates = 0;
+  if (repeatsOnly) {
+    skippedDuplicates = parsedRowCount(preview) - parsedRowCount(repeatsOnly);
+    preview = repeatsOnly;
+  }
+
   const rules = await loadAllRules(account.householdId);
   const amazonOrdersCache = await loadAmazonOrdersCache(account.householdId ?? null);
   const householdAccountIds = await loadHouseholdAccountIds(account.id, account.householdId ?? null);
@@ -521,7 +567,6 @@ export async function commitStatementImport(
   let insertedTransactions = 0;
   let insertedInvestmentActivities = 0;
   let insertedHoldings = 0;
-  let skippedDuplicates = 0;
   /** What this run wants the user to check, besides what the parser found. */
   const planWarnings: string[] =
     preview.usedProfileId === WS_ACTIVITIES_EXPORT_PROFILE
@@ -556,6 +601,7 @@ export async function commitStatementImport(
         // from the preview record (CSV preview path) or are null for PDF.
         accountId: account.id,
         profileId: preview.usedProfileId ?? null,
+        ...(repeatsOnly ? { rowScope: 'repeats' as const } : {}),
       },
       t,
     );
