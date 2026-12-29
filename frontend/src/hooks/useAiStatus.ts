@@ -27,5 +27,3 @@ export function useAiStatus(): AiStatus | null {
 
   return status
 }
-
-export type { AiStatus }

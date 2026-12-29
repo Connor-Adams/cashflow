@@ -269,6 +269,7 @@ jobs:
           # manager can leak into the JSON on stdout — Yarn 4 dropped the
           # `yarn --silent` flag this script used to rely on.
           ./node_modules/.bin/fallow dead-code --format json > reports/fallow-deadcode.json || true
+          ./node_modules/.bin/fallow architecture --format json > reports/fallow-architecture.json || true
           ./node_modules/.bin/fallow health --format json > reports/fallow-health.json || true
 
       - name: Duplicate code (jscpd)

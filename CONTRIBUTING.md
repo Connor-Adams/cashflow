@@ -88,7 +88,7 @@ The CI `code-audit` job **posts a sticky pull-request comment** — a whole-repo
 
 ```bash
 yarn audit:code   # fallow audit (changed files) + jscpd
-yarn deadcode     # fallow dead-code — unused files, exports, types, deps
+yarn deadcode     # fallow dead-code + architecture — unused files, exports, types, deps; import cycles
 yarn health       # fallow health — complexity / CRAP / maintainability
 yarn dupes        # jscpd — writes reports/jscpd/html/
 ```
@@ -108,11 +108,11 @@ What the ratchet does **not** do:
 - **Complexity never blocks.** The CRAP / cyclomatic backlog is large and out of scope; complexity stays visible-but-advisory in the snapshot and in `fallow health`.
 - It does not gate the non-zeroable dead-code categories (`unused_enum_members`, `unresolved_imports`, `private_type_leaks`) — those are reported, not enforced.
 
-If a PR trips the ratchet, fix the finding (preferred), add a scoped `// fallow-ignore-*` suppression for a deliberate keep, or — only for an intentional ceiling change — adjust `DUP_CEILING` downward with justification. A complementary gate in `fallow.yml` blocks *new* dead code introduced by the PR (`fail-on-issues: true`, diff-scoped) and only warns on new duplication and complexity; the `code-audit` ratchet additionally guards against whole-repo regressions.
+If a PR trips the ratchet, fix the finding (preferred), add a scoped `// fallow-ignore-*` suppression for a deliberate keep, or — only for an intentional ceiling change — adjust `DUP_CEILING` downward with justification. A complementary gate in `fallow.yml` blocks *new* dead code introduced by the PR (`findings-gate: true`, diff-scoped) and only warns on new duplication and complexity; the `code-audit` ratchet additionally guards against whole-repo regressions.
 
 ### New findings become issues on `main`
 
-The per-PR sticky comment is a leading indicator; it is overwritten on the next push and never becomes work. So a second path makes findings durable (cashflow issue #386): when a commit lands on `main`, [`.github/workflows/audit-issues.yml`](.github/workflows/audit-issues.yml) runs `fallow dead-code` and [`scripts/audit-issues.cjs`](scripts/audit-issues.cjs), which **diffs the current findings against the committed baseline** at [`audit-baseline.json`](audit-baseline.json) and files **one `chore` issue per NEW finding** (labels `chore`, `code-audit`, `audit:dead-code`; body links the exact `file#Lline` via a commit-pinned blob URL).
+The per-PR sticky comment is a leading indicator; it is overwritten on the next push and never becomes work. So a second path makes findings durable (cashflow issue #386): when a commit lands on `main`, [`.github/workflows/audit-issues.yml`](.github/workflows/audit-issues.yml) runs `fallow dead-code`, `fallow architecture` and [`scripts/audit-issues.cjs`](scripts/audit-issues.cjs), which **diffs the current findings against the committed baseline** at [`audit-baseline.json`](audit-baseline.json) and files **one `chore` issue per NEW finding** (labels `chore`, `code-audit`, `audit:dead-code`; body links the exact `file#Lline` via a commit-pinned blob URL).
 
 - Findings already in `audit-baseline.json` are **not** re-filed — no spam on the first run, and no duplicate when the same finding persists across commits.
 - After resolving a finding, drop its key from `audit-baseline.json` (or regenerate the whole file with `node scripts/audit-issues.cjs --baseline` after a clean audit) so the category stays honest.

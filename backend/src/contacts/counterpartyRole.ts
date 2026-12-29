@@ -15,7 +15,6 @@ import type { CounterpartyRole } from '@cashflow/shared';
 // validator can never drift apart. Re-exported here because every backend call
 // site already imports the vocabulary from this module.
 export { COUNTERPARTY_ROLES };
-export type { CounterpartyRole };
 
 const ROLE_SET: ReadonlySet<string> = new Set(COUNTERPARTY_ROLES);
 

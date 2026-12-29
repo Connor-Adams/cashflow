@@ -20,14 +20,14 @@
     "coverage": "yarn workspace cashflow-backend run test:coverage && yarn workspace frontend run test:coverage",
     "ci": "yarn test:workflows && yarn workspace @cashflow/shared run test && yarn workspace cashflow-backend run typecheck && yarn workspace cashflow-backend run test && yarn workspace cashflow-backend run test:integration && yarn workspace cashflow-backend run build && yarn workspace frontend run test && yarn workspace frontend run build && yarn workspace frontend run lint && yarn workspace frontend run lint:palette",
     "test:workflows": "node --test test/*.test.cjs",
-    "deadcode": "fallow dead-code",
+    "deadcode": "fallow dead-code && fallow architecture",
     "health": "fallow health",
     "dupes": "jscpd",
     "audit:code": "fallow audit; jscpd"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
-    "fallow": "3.33.1",
+    "fallow": "4.0.1",
     "husky": "^9.1.7",
     "jscpd": "^4.2.4",
     "lint-staged": "^16.4.0"
