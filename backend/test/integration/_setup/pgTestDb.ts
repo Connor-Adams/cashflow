@@ -45,6 +45,16 @@ function urlWithDb(adminUrl: string, dbName: string): string {
   return u.toString();
 }
 
+async function dropDatabase(databaseName: string): Promise<void> {
+  const admin = new pg.Client({ connectionString: ADMIN_URL });
+  await admin.connect();
+  try {
+    await admin.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+  } finally {
+    await admin.end();
+  }
+}
+
 export async function setupPgTestDb(testName: string): Promise<PgTestDb> {
   const databaseName = makeDbName(testName);
   const admin = new pg.Client({ connectionString: ADMIN_URL });
@@ -58,11 +68,22 @@ export async function setupPgTestDb(testName: string): Promise<PgTestDb> {
   const databaseUrl = urlWithDb(ADMIN_URL, databaseName);
   process.env.DATABASE_URL = databaseUrl;
 
-  execFileSync('yarn', ['db:migrate'], {
-    cwd: backendRoot,
-    env: { ...process.env, DATABASE_URL: databaseUrl, NODE_ENV: 'development' },
-    stdio: 'pipe',
-  });
+  try {
+    execFileSync('yarn', ['db:migrate'], {
+      cwd: backendRoot,
+      env: { ...process.env, DATABASE_URL: databaseUrl, NODE_ENV: 'development' },
+      stdio: 'pipe',
+    });
+  } catch (migrateError) {
+    // The caller never receives `databaseName` when setup throws, so its
+    // `after()` hook can't drop this database. Drop it here or it leaks.
+    try {
+      await dropDatabase(databaseName);
+    } catch (dropError) {
+      console.error(`Could not drop ${databaseName} after failed setup:`, dropError);
+    }
+    throw migrateError;
+  }
 
   return { databaseUrl, databaseName };
 }
@@ -75,13 +96,7 @@ export async function teardownPgTestDb(db: PgTestDb): Promise<void> {
     /* sequelize may already be closed or never imported */
   }
 
-  const admin = new pg.Client({ connectionString: ADMIN_URL });
-  await admin.connect();
-  try {
-    await admin.query(`DROP DATABASE IF EXISTS "${db.databaseName}" WITH (FORCE)`);
-  } finally {
-    await admin.end();
-  }
+  await dropDatabase(db.databaseName);
 
   // Defensive: Node's test runner isolates per-file by default in v22, but
   // unset DATABASE_URL anyway so a misconfigured runner can't bleed Postgres
