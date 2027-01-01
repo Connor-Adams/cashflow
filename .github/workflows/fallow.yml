@@ -23,7 +23,7 @@ jobs:
           fetch-depth: 0
 
       - name: Run Fallow audit
-        uses: fallow-rs/fallow@e36b983adf074a1382fb1041fa1a40068986a69d # v4.0.1
+        uses: fallow-rs/fallow@79cb25b6b597cb95599d61d7afc10c332c29ffbb # v4.1.0
         with:
           command: audit
           # Summary comment is rendered by the ci.yml `code-audit` job (see
